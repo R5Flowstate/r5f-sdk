@@ -33,6 +33,9 @@ void GlobalNonRewind_LevelShutdown();
 // wire array. Returns false for an out-of-range slot.
 bool GlobalNonRewind_GetSlotMisc(int slot, float* outRespawnTime, int* outMusicPack);
 
+// Writes the registered defaults of SNDC_GLOBAL_NON_REWIND vars over the engine's entity init.
+void GlobalNonRewind_ApplyRegisteredDefaults();
+
 // Replays values scripts set before the non-rewind entity existed. Call after its default init.
 void GlobalNonRewind_ApplyPendingToEntity();
 #endif // !CLIENT_DLL

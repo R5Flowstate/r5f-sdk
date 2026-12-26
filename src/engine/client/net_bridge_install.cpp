@@ -8,16 +8,18 @@
 #include "core/stdafx.h"
 #include "engine/client/discord_presence.h"
 #include <thread>
+#include <mutex>
 
 #include "engine/client/net_observer.h"
 #include "engine/client/net_bridge_internal.h"
+#include "engine/client/net_bridge_rate.h"
 #include "core/bridge_stats.h"
 #include "engine/client/bridge_join_auth.h"
 #include "engine/client/demo_bridge.h"
 #include "engine/client/bridge_connect_password.h"
 #include "engine/sys_integrity.h"
 #include "rtech/pak/pak_lobby_world.h"
-#include "rtech/pak/mapedit_paks_cl.h"
+#include "slop/mapedit/client/mapedit_paks_cl.h"
 #include "engine/mdl_precache_client_grow.h"
 #include "tier0/memvalidate.h"
 #include "tier0/commandline.h"
@@ -31,6 +33,8 @@
 #include "engine/client/client.h"
 #include "engine/client/cl_rcon.h"
 #include "engine/client/cl_rcon_launcher.h"
+#include "engine/client/local_lobby.h"
+#include "engine/client/mod_manager.h"
 #include "engine/server/sv_rcon.h"
 #include "windows/id3dx.h"
 #include "ebisusdk/EbisuSDK.h"
@@ -48,6 +52,7 @@
 // injection (CSquirrelVM::ExecuteFunction) surface for the dedi(dedi)->client(S21) ScriptRemote lane.
 #include "game/client/c_baseentity.h"
 #include "game/client/mantle_boost.h"
+#include "game/client/trigger_cannon.h"
 #include "game/client/pred_authority.h"
 #include "game/client/cliententitylist.h"
 #include "game/client/melee_activity_trace.h"
@@ -82,7 +87,7 @@ extern CGlobalVarsBase* gpGlobals;
 #pragma warning(disable: 4456 4459)
 #include "engine/client/net_bridge_split.h"
 #if defined(SDK_WIP)
-#include "game/client/portal/c_prop_portal.h"
+#include "slop/portal/client/c_prop_portal.h"
 #endif // SDK_WIP
 
 
@@ -314,6 +319,9 @@ bool        s_bridgeActive  = false;     // true after bridge handshake complete
 // transitions are driven by PollReceive's non-blocking recvfrom.
 
 bool s_connAcceptDone = false;
+static volatile LONG s_connAcceptClaim = 0;
+static volatile LONG s_connAcceptEngineDone = 0;
+static void S21Bridge_ResetConnAcceptClaim(void);
 static volatile LONG s_needNativeConnected = 0;
 static volatile LONG s_nativeConnectedTries = 0;
 BridgeHsStage s_hsStage         = BridgeHsStage::Idle;
@@ -486,6 +494,56 @@ volatile long s_splitSessionGen = 1;
 volatile long s_splitQueueGen[SPLIT_QUEUE_SIZE] = {};
 volatile long s_splitSlotGen[4] = {};
 static SRWLOCK s_s2cQueueLock = SRWLOCK_INIT;
+static volatile LONG s_s2cQueueDrops = 0;
+static volatile LONG s_s2cQueueIn = 0;
+static volatile LONG s_s2cQueueOut = 0;
+
+//-----------------------------------------------------------------------------
+// Purpose: a standing S2C backlog delays every snapshot by depth / arrival rate;
+// past the server's snapshot history it forces full updates forever. Called from
+// the keepalive worker every 50 ms; reports once a second while a backlog stands.
+//-----------------------------------------------------------------------------
+static void S21Bridge_ReportS2CQueue(void)
+{
+	static ULONGLONG s_nWindowStartMs = 0;
+	static long s_nMaxDepth = 0;
+	static LONG s_nDropsSeen = 0, s_nInSeen = 0, s_nOutSeen = 0;
+	// Also reached from the PSO-cache pump on the main thread.
+	static volatile LONG s_nBusy = 0;
+	if (InterlockedExchange(&s_nBusy, 1))
+		return;
+
+	const long nDepth = (s_splitQueueHead - s_splitQueueTail + SPLIT_QUEUE_SIZE) % SPLIT_QUEUE_SIZE;
+	if (nDepth > s_nMaxDepth)
+		s_nMaxDepth = nDepth;
+
+	const ULONGLONG nNowMs = GetTickCount64();
+	if (!s_nWindowStartMs)
+		s_nWindowStartMs = nNowMs;
+	if (nNowMs - s_nWindowStartMs < 1000)
+	{
+		InterlockedExchange(&s_nBusy, 0);
+		return;
+	}
+
+	const LONG nDrops = s_s2cQueueDrops - s_nDropsSeen;
+	const LONG nIn = s_s2cQueueIn - s_nInSeen;
+	const LONG nOut = s_s2cQueueOut - s_nOutSeen;
+	const double flSec = (nNowMs - s_nWindowStartMs) / 1000.0;
+
+	// nOut == 0 with a backlog is a stalled main thread (map load): show any depth then.
+	if (s_nMaxDepth >= 64 || nDrops > 0 || (nOut == 0 && s_nMaxDepth > 0))
+		Warning(eDLL_T::ENGINE,
+			"[S2C-QUEUE] backlog %ld datagrams (max %ld of %d), in %.0f/s out %.0f/s, %ld dropped\n",
+			nDepth, s_nMaxDepth, SPLIT_QUEUE_SIZE, nIn / flSec, nOut / flSec, static_cast<long>(nDrops));
+
+	s_nWindowStartMs = nNowMs;
+	s_nMaxDepth = 0;
+	s_nDropsSeen += nDrops;
+	s_nInSeen += nIn;
+	s_nOutSeen += nOut;
+	InterlockedExchange(&s_nBusy, 0);
+}
 
 static void S21Bridge_EnqueueS2C_NoLock(const char* buf, int len)
 {
@@ -501,11 +559,16 @@ static void S21Bridge_EnqueueS2C_NoLock(const char* buf, int len)
 	const long next = (head + 1) % SPLIT_QUEUE_SIZE;
 	if (next == s_splitQueueTail)
 	{
+		// Full: the oldest datagram goes. Netchan treats it as loss either way, and the
+		// newest one carries the live world; keeping the old prefix decodes a stale one.
 		static long s_qfull = 0;
+		InterlockedIncrement(&s_s2cQueueDrops);
 		if (++s_qfull <= 8)
-			Warning(eDLL_T::ENGINE, "[BRIDGE] S2C queue full, drop %d bytes\n", len);
-		return;
+			Warning(eDLL_T::ENGINE, "[BRIDGE] S2C queue full, dropped the oldest datagram (%d bytes)\n",
+				s_splitQueue[s_splitQueueTail].len);
+		s_splitQueueTail = (s_splitQueueTail + 1) % SPLIT_QUEUE_SIZE;
 	}
+	InterlockedIncrement(&s_s2cQueueIn);
 	if (gen != s_splitSessionGen)
 		return;
 	s_splitQueue[head].len = len;
@@ -580,6 +643,7 @@ bool S21Bridge_TryDequeueS2C(void* buf, int cap, int* pLen)
 			memcpy(buf, s_splitQueue[tail].data, static_cast<size_t>(n));
 		s_splitQueueTail = (tail + 1) % SPLIT_QUEUE_SIZE;
 		ReleaseSRWLockExclusive(&s_s2cQueueLock);
+		InterlockedIncrement(&s_s2cQueueOut);
 		if (n > 0 && n <= cap)
 		{
 			*pLen = n;
@@ -606,12 +670,79 @@ static void S21Bridge_StampNetChanReceived(void)
 		*reinterpret_cast<double*>(a);
 }
 
+static bool S21Bridge_ConnAcceptNet(const char* mapName, const char* gameMode);
+
+static ULONGLONG S21Bridge_ConnectSentAgeMs(void)
+{
+	// ConnectSent stores the deadline as now + 15000.
+	const ULONGLONG now = GetTickCount64();
+	if (s_hsStageDeadline == 0 || now + 15000 < s_hsStageDeadline)
+		return 0;
+	return now + 15000 - s_hsStageDeadline;
+}
+
+static bool S21Bridge_PeekQueuedConnAccept(char* mapBuf, size_t nMapCap, char* modeBuf, size_t nModeCap)
+{
+	unsigned char raw[SPLIT_QUEUE_PKT_MAX];
+	int nLen = 0;
+
+	AcquireSRWLockExclusive(&s_s2cQueueLock);
+	long idx = s_splitQueueTail;
+	int nGuard = 0;
+	while (idx != s_splitQueueHead && nGuard++ < SPLIT_QUEUE_SIZE)
+	{
+		if (s_splitQueueGen[idx] == s_splitSessionGen)
+		{
+			const int len = s_splitQueue[idx].len;
+			const unsigned char* r = reinterpret_cast<const unsigned char*>(s_splitQueue[idx].data);
+			if (len >= 6 && len <= static_cast<int>(sizeof(raw))
+				&& r[0] == 0xFF && r[1] == 0xFF && r[2] == 0xFF && r[3] == 0xFF
+				&& r[4] == 0x4A)
+			{
+				nLen = len;
+				memcpy(raw, r, static_cast<size_t>(len));
+				break;
+			}
+		}
+		idx = (idx + 1) % SPLIT_QUEUE_SIZE;
+	}
+	ReleaseSRWLockExclusive(&s_s2cQueueLock);
+
+	if (nLen < 6)
+		return false;
+
+	mapBuf[0] = '\0';
+	modeBuf[0] = '\0';
+	const size_t nBody = static_cast<size_t>(nLen - 5);
+	Bridge_CopyBoundedCString(reinterpret_cast<const char*>(raw + 5), nBody, mapBuf, nMapCap);
+	const size_t nMap = strnlen(mapBuf, nMapCap);
+	const size_t nModeOff = nMap + 1;
+	if (nModeOff < nBody)
+		Bridge_CopyBoundedCString(reinterpret_cast<const char*>(raw + 5) + nModeOff,
+			nBody - nModeOff, modeBuf, nModeCap);
+	return true;
+}
+
 void S21Bridge_PumpWhileStalled(void)
 {
 	if (!s_bridgeActive)
 		return;
 
 	const int n = S21Bridge_DrainSocketToQueue();
+	if (s_hsStage == BridgeHsStage::ConnectSent)
+	{
+		char mapBuf[64];
+		char modeBuf[64];
+		if (S21Bridge_PeekQueuedConnAccept(mapBuf, sizeof(mapBuf), modeBuf, sizeof(modeBuf)))
+		{
+			const ULONGLONG stalled = S21Bridge_ConnectSentAgeMs();
+			if (S21Bridge_ConnAcceptNet(mapBuf, modeBuf))
+				Warning(eDLL_T::ENGINE,
+					"[BRIDGE] CONNACCEPT handled off-thread (main stalled %llu ms)\n",
+					stalled);
+		}
+	}
+	S21Bridge_ReportS2CQueue();
 	if (n <= 0 || !s_bridgeActive)
 		return;
 
@@ -699,6 +830,7 @@ struct StubRecvTableEntry {
 	uintptr_t   ptr;      // VirtualAlloc'd RecvTable pointer
 };
 static std::vector<StubRecvTableEntry> s_pendingStubs;
+static std::recursive_mutex s_stubMu;
 static std::unordered_map<std::string, uintptr_t> s_stubRecvTables;
 static bool s_stubsRegistered = false;
 static size_t s_registeredStubCount = 0;
@@ -713,6 +845,7 @@ static constexpr int kMaxStubChildDataTables = 64;
 
 bool S21Bridge_CanRecordStub(const char* name)
 {
+	std::lock_guard<std::recursive_mutex> lock(s_stubMu);
 	if (!name || !Bridge_IsBareMapName(name))
 		return false;
 	if (s_pendingStubs.size() >= kMaxStubRecvTables)
@@ -722,6 +855,7 @@ bool S21Bridge_CanRecordStub(const char* name)
 
 void S21Bridge_RecordStub(const char* name, uintptr_t ptr)
 {
+	std::lock_guard<std::recursive_mutex> lock(s_stubMu);
 	if (!S21Bridge_CanRecordStub(name))
 	{
 		static int s_stubCapLog = 0;
@@ -737,6 +871,7 @@ void S21Bridge_RecordStub(const char* name, uintptr_t ptr)
 
 uintptr_t S21Bridge_FindStub(const char* name)
 {
+	std::lock_guard<std::recursive_mutex> lock(s_stubMu);
 	auto it = s_stubRecvTables.find(std::string(name));
 	if (it == s_stubRecvTables.end()) return 0;
 	return it->second;
@@ -883,6 +1018,7 @@ uintptr_t S21Bridge_BuildStubRecvTable(
 // Register stubs in the engine RecvTable list after Phase 4.5. Once, main thread.
 void S21Bridge_RegisterStubsInList()
 {
+	std::lock_guard<std::recursive_mutex> lock(s_stubMu);
 	if (s_pendingStubs.empty()) {
 		BridgeStubDiag("[STUB-REG] no pending stubs, skip\n");
 		return;
@@ -1080,6 +1216,9 @@ int      s_dbTransferCount   = 0;             // How many transfers completed
 uint8_t*      s_pendingSignonBuf    = nullptr;  // net thread writes (lazy 4MB)
 int           s_pendingSignonSize   = 0;
 volatile bool s_pendingSignonReady  = false;
+uint16_t s_dbPendingAckId = 0;
+uint16_t s_dbPendingAckNr = 0;
+volatile LONG s_dbPendingAckValid = 0;
 static uint8_t*      s_processingSignonBuf = nullptr;  // main thread working copy (lazy 4MB)
 
 // Defer net_SignonState(NEW=3) until SendTables exist so case 3 is not skipped
@@ -2691,6 +2830,9 @@ static LONG __fastcall Hook_IDXGISwapChain_Present(void* self, unsigned int sync
 		}
 	}
 
+	if (!s_origSwapChainPresent)
+		return 0;
+
 	const LONG r = s_origSwapChainPresent(self, syncInterval, flags);
 
 	if (bForced)
@@ -2928,6 +3070,8 @@ static void __fastcall Hook_HostStateFrame(__int64 a1, double a2, float a3)
 {
 	// CHostState::FrameUpdate is skipped; pump RCON and presence here instead.
 	RCON_LauncherClient_Think();
+	LocalLobby_Think();
+	ModManager_MainThink();
 	RCONClient()->RunFrame();
 	CDiscordPresence::Update();
 
@@ -2949,6 +3093,8 @@ static void __fastcall Hook_HostStateFrameEarly(__int64 a1, double a2, float a3)
 		Warning(eDLL_T::CLIENT, "[EARLY-PIPE] host-console pump alive (first frame)\n");
 
 	RCON_LauncherClient_Think();
+	LocalLobby_Think();
+	ModManager_MainThink();
 	RCONClient()->RunFrame();
 	CDiscordPresence::Update();
 
@@ -4707,6 +4853,7 @@ static void S21Bridge_ResetClockAckState(void)
 	InterlockedExchange(&s_ackFullReqLog, 0);
 	InterlockedExchange(&s_ackInvariantLog, 0);
 	SDK_Log("[CLK-HEALTH] clock/ack monitors re-armed for new connection\n");
+	NetRate_Reset();
 }
 
 // Offsets match CClockDriftMgr in engine/clockdriftmgr.h (+0x78 tsAvg, +0x8C srv, +0x90 cli).
@@ -4897,6 +5044,45 @@ static void ClockDrift_ApplyDemoScale(const __int64 a1)
 		pDrift->m_serverFrameTimeScaleAverage = fminf(fmaxf(0.1f, flAvg), 1.0f);
 }
 
+static void ClockDrift_AdoptTick(const __int64 a1, const LONG tick)
+{
+	InterlockedExchange(&s_clockDriftLastTick, tick);
+	InterlockedExchange(&s_clockDriftPendingTick, kClockDriftTickNone);
+	InterlockedExchange64(&s_clockDriftPendingMgr, 0);
+	if (!a1)
+		return;
+	reinterpret_cast<ClockDriftView_t*>(a1)->m_nServerTick = static_cast<int>(tick);
+}
+
+static void ClockDrift_RepairSample(const __int64 a1)
+{
+	if (!a1)
+		return;
+	ClockDriftView_t* const pDrift = reinterpret_cast<ClockDriftView_t*>(a1);
+	const int nIdx = pDrift->m_serverFrameTimeScaleIndex;
+	if (nIdx < 0 || nIdx >= 24)
+		return;
+	float& flSample = pDrift->m_serverFrameTimeScales[(nIdx + 23) % 24];
+	if (std::isfinite(flSample) && flSample > 0.0f)
+		return;
+	flSample = 1.0f;
+
+	float sorted[24];
+	memcpy(sorted, pDrift->m_serverFrameTimeScales, sizeof(sorted));
+	std::sort(sorted, sorted + 24);
+	float flSum = 0.0f;
+	for (int i = 2; i < 20; ++i)
+		flSum += sorted[i];
+	if (!(flSum > 0.0f) || !std::isfinite(flSum))
+	{
+		pDrift->m_serverFrameTimeScaleAverage = 1.0f;
+		return;
+	}
+	const float flAvg = 18.0f / flSum;
+	if (std::isfinite(flAvg))
+		pDrift->m_serverFrameTimeScaleAverage = fminf(fmaxf(0.1f, flAvg), 1.0f);
+}
+
 static void ClockDrift_FlushPending(void)
 {
 	const LONG tick = InterlockedExchange(&s_clockDriftPendingTick, kClockDriftTickNone);
@@ -4912,7 +5098,9 @@ static void ClockDrift_FlushPending(void)
 
 	s_origClockDrift(mgrBits, static_cast<__int64>(static_cast<unsigned int>(tick)),
 		s_clockDriftPendingA3, s_clockDriftPendingA4);
+	ClockDrift_RepairSample(mgrBits);
 	ClockDrift_ApplyDemoScale(mgrBits);
+	NetRate_OnServerTick(reinterpret_cast<ClockDriftView_t*>(mgrBits), static_cast<int>(tick));
 	if (bridge_clk_health.GetBool())
 		S21Bridge_ClockHealthSample(mgrBits);
 }
@@ -4921,21 +5109,35 @@ static void ClockDrift_FlushPending(void)
 static __int64 __fastcall Hook_ClockDrift(__int64 a1, __int64 a2, __int64 a3, __int64 a4)
 {
 	const LONG tick = static_cast<LONG>(static_cast<unsigned int>(a2));
-	const LONG prev = InterlockedExchange(&s_clockDriftLastTick, tick);
-	if (tick == prev)
+
+	// A feed that does not advance the tick gives the drift sample a zero or
+	// negative server delta. Jumps of more than two seconds, either way, are a
+	// new tick space and are adopted without sampling.
+	const LONG prev = s_clockDriftLastTick;
+	const float flInterval = S21Bridge_IntervalPerTick();
+	const LONG nNewSpaceTicks = static_cast<LONG>(2.0f / (flInterval > 0.0f ? flInterval : 0.05f));
+	if (prev != kClockDriftTickNone && tick <= prev && prev - tick < nNewSpaceTicks)
 	{
 		const LONG d = InterlockedIncrement(&s_clockDriftDedup);
 		if (d <= 20 || (d % 1000) == 0)
-			SDK_Log("[CLKDRIFT] dropped duplicate tick=%ld feed (#%ld) -- "
-				"prevents dGame=0 NaN that collapses tsAvg to 0.1\n",
-				tick, d);
+			SDK_Log("[CLKDRIFT] dropped stale tick=%ld feed (latest %ld, #%ld)\n", tick, prev, d);
 		if (bridge_clk_health.GetBool())
 			S21Bridge_ClockHealthSample(a1);
+		return 0;
+	}
+	if (prev != kClockDriftTickNone && tick != prev
+		&& ((tick < prev) ? (prev - tick) : (tick - prev)) > nNewSpaceTicks)
+	{
+		ClockDrift_AdoptTick(a1, tick);
+		static volatile LONG s_clkAdopt = 0;
+		if (InterlockedIncrement(&s_clkAdopt) <= 8)
+			Warning(eDLL_T::CLIENT, "[CLKDRIFT] adopted tick space tick=%ld prev=%ld\n", tick, prev);
 		return 0;
 	}
 
 	if (!bridge_clk_coalesce.GetBool())
 	{
+		InterlockedExchange(&s_clockDriftLastTick, tick);
 		InterlockedIncrement(&s_clkHealthAccepted);
 		s_clkHealthLastAcceptedTick = tick;
 		s_clkHealthEverAccepted = true;
@@ -4943,7 +5145,9 @@ static __int64 __fastcall Hook_ClockDrift(__int64 a1, __int64 a2, __int64 a3, __
 			QueryPerformanceCounter(&s_clkHealthLastAcceptedQpc);
 
 		const __int64 r = s_origClockDrift ? s_origClockDrift(a1, a2, a3, a4) : 0;
+		ClockDrift_RepairSample(a1);
 		ClockDrift_ApplyDemoScale(a1);
+		NetRate_OnServerTick(reinterpret_cast<ClockDriftView_t*>(a1), static_cast<int>(tick));
 		if (bridge_clk_health.GetBool())
 			S21Bridge_ClockHealthSample(a1);
 		return r;
@@ -4959,6 +5163,7 @@ static __int64 __fastcall Hook_ClockDrift(__int64 a1, __int64 a2, __int64 a3, __
 			return 0;
 		if (InterlockedCompareExchange(&s_clockDriftPendingTick, tick, old) != old)
 			continue;
+		InterlockedExchange(&s_clockDriftLastTick, tick);
 		if (old != kClockDriftTickNone)
 		{
 			const LONG c = InterlockedIncrement(&s_clockDriftCoalesced);
@@ -6746,6 +6951,74 @@ static void CC_DumpPlaylistOverrides(const CCommand& args)
 static ConCommand bridge_playlist_overrides_dump("bridge_playlist_overrides_dump", CC_DumpPlaylistOverrides,
 	"Lists the playlist var overrides received from the server.", FCVAR_DEVELOPMENTONLY);
 
+static constexpr int kBridgeDetourThreadCap = 256;
+
+static int Bridge_DetourUpdateOtherThreads(HANDLE* const phKeep, const int nCap)
+{
+	if (!phKeep || nCap <= 0)
+		return 0;
+
+	const HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+	if (hSnap == INVALID_HANDLE_VALUE)
+	{
+		Warning(eDLL_T::ENGINE, "[APPLY-PIPE] thread snapshot failed -- other threads stay live through commit\n");
+		return 0;
+	}
+
+	const DWORD nPid = GetCurrentProcessId();
+	const DWORD nSelf = GetCurrentThreadId();
+	THREADENTRY32 te;
+	te.dwSize = sizeof(te);
+	int nKeep = 0;
+	bool bCapped = false;
+
+	for (BOOL b = Thread32First(hSnap, &te); b; b = Thread32Next(hSnap, &te))
+	{
+		if (te.th32OwnerProcessID != nPid || te.th32ThreadID == nSelf)
+			continue;
+		if (nKeep >= nCap)
+		{
+			bCapped = true;
+			break;
+		}
+
+		const HANDLE hThread = OpenThread(
+			THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION,
+			FALSE, te.th32ThreadID);
+		if (!hThread)
+			continue;
+
+		DWORD nExit = 0;
+		if (!GetExitCodeThread(hThread, &nExit) || nExit != STILL_ACTIVE)
+		{
+			CloseHandle(hThread);
+			continue;
+		}
+
+		if (DetourUpdateThread(hThread) != NO_ERROR)
+		{
+			CloseHandle(hThread);
+			continue;
+		}
+		phKeep[nKeep++] = hThread;
+	}
+	CloseHandle(hSnap);
+
+	if (bCapped)
+		Warning(eDLL_T::ENGINE, "[APPLY-PIPE] thread update capped at %d\n", nCap);
+
+	return nKeep;
+}
+
+static void Bridge_DetourReleaseThreads(HANDLE* const phKeep, const int nKeep)
+{
+	for (int i = 0; i < nKeep; ++i)
+	{
+		if (phKeep[i])
+			CloseHandle(phKeep[i]);
+	}
+}
+
 void Bridge_InstallApplyPipeHooks(void)
 {
 	if (s_origClProcessFrame) return;
@@ -6826,6 +7099,8 @@ void Bridge_InstallApplyPipeHooks(void)
 		return;
 	}
 	DetourUpdateThread(GetCurrentThread());
+	HANDLE hOther[kBridgeDetourThreadCap] = {};
+	const int nOther = Bridge_DetourUpdateOtherThreads(hOther, kBridgeDetourThreadCap);
 	const auto rA = s_origClProcessFrame ? DetourAttach(reinterpret_cast<PVOID*>(&s_origClProcessFrame),      reinterpret_cast<PVOID>(&Hook_ClProcessFrame)) : (LONG)NO_ERROR;
 	const auto rB = s_origTransitionEntity ? DetourAttach(reinterpret_cast<PVOID*>(&s_origTransitionEntity),    reinterpret_cast<PVOID>(&Hook_TransitionEntity)) : (LONG)NO_ERROR;
 	const auto rC = s_origPropApplyLoop ? DetourAttach(reinterpret_cast<PVOID*>(&s_origPropApplyLoop),       reinterpret_cast<PVOID>(&Hook_PropApplyLoop)) : (LONG)NO_ERROR;
@@ -6865,6 +7140,7 @@ void Bridge_InstallApplyPipeHooks(void)
 	if (rSP != NO_ERROR) Warning(eDLL_T::CLIENT, "[SEQ-PICK] DetourAttach failed err=%ld\n", rSP);
 	if (rA != NO_ERROR || rB != NO_ERROR || rC != NO_ERROR || rD != NO_ERROR || rE != NO_ERROR || rF != NO_ERROR || rG != NO_ERROR || rH != NO_ERROR || rI != NO_ERROR || rJ != NO_ERROR || rK != NO_ERROR || rL != NO_ERROR || rM != NO_ERROR || rN != NO_ERROR || rO != NO_ERROR || rP != NO_ERROR || rQ != NO_ERROR || rR != NO_ERROR || rANS != NO_ERROR || rOIF != NO_ERROR || rT != NO_ERROR || rZ != NO_ERROR || rAA != NO_ERROR) {
 		DetourTransactionAbort();
+		Bridge_DetourReleaseThreads(hOther, nOther);
 		s_origClProcessFrame = nullptr; s_origTransitionEntity = nullptr;
 		s_origPropApplyLoop = nullptr; s_origClProcessSnapshotWT = nullptr;
 		s_origClWriteMoveCmds = nullptr; s_origParseDeltaHeader = nullptr;
@@ -6886,6 +7162,7 @@ void Bridge_InstallApplyPipeHooks(void)
 		return;
 	}
 	DetourTransactionCommit();
+	Bridge_DetourReleaseThreads(hOther, nOther);
 	s_bHostFrameHooked = s_origHostFrame != nullptr;
 
 	const int nSkippedHook = (!s_origClProcessFrame) + (!s_origTransitionEntity) + (!s_origPropApplyLoop)
@@ -7465,8 +7742,17 @@ static const char* FindConnectVerb(const char* pText)
 		return nullptr;
 
 	bool atLine = true;
+	bool inQuote = false;
 	for (const char* s = pText; *s; ++s)
 	{
+		if (*s == '"')
+		{
+			inQuote = !inQuote;
+			atLine = false;
+			continue;
+		}
+		if (inQuote)
+			continue;
 		if (*s == ' ' || *s == '\t')
 			continue;
 		if (atLine && strncmp(s, "connect", 7) == 0
@@ -7685,6 +7971,8 @@ void S21Bridge_OnDataBlockComplete(const uint8_t* rawBuf, int rawSize);
 
 static void Hook_Cbuf_Execute(void)
 {
+	S21Bridge_DrainDeferredPortal();
+
 	// Drain deferred signon DataBlock on the main thread. Copy, clear flag, then process.
 	if (s_pendingSignonReady)
 	{
@@ -7706,6 +7994,7 @@ static void Hook_Cbuf_Execute(void)
 		else
 		{
 			s_pendingSignonReady = false;
+			InterlockedExchange(&s_dbPendingAckValid, 0);
 		}
 	}
 
@@ -8152,6 +8441,18 @@ static int WSAAPI Hook_recvfrom(SOCKET s, char* buf, int len, int flags,
 {
 	int ret = s_origRecvfrom(s, buf, len, flags, from, fromlen);
 
+	// Stock ProcessDataBlock is unclamped; the bridge socket owns 0x4F.
+	if (ret >= 5 && buf)
+	{
+		const unsigned char* const rDrop = reinterpret_cast<const unsigned char*>(buf);
+		if (rDrop[0] == 0xFF && rDrop[1] == 0xFF && rDrop[2] == 0xFF && rDrop[3] == 0xFF
+			&& rDrop[4] == 0x4F)
+		{
+			WSASetLastError(WSAEWOULDBLOCK);
+			return SOCKET_ERROR;
+		}
+	}
+
 	// Reformat S2C_CHALLENGE in place. Decryption is already off while the bridge is active.
 	if (ret >= 9 && buf)
 	{
@@ -8445,9 +8746,12 @@ static bool S21Bridge_StartHandshake()
 
     // Fresh connect: drop stale CONNACCEPT map from a prior session.
     g_bridgeConnMapName[0] = '\0';
-    s_connAcceptDone = false;
+    S21Bridge_ResetConnAcceptClaim();
     PakLobby_OnSessionReset();
     MantleBoostClient_OnSessionReset();
+    TriggerCannonClient_OnSessionReset();
+    s_scriptNamesTable = nullptr;
+    S21Bridge_DropDeferredPortal();
     s_challengeSock = INVALID_SOCKET;
     InterlockedExchange(&s_dest04Injected, 0);
 
@@ -8523,21 +8827,79 @@ static bool S21Bridge_StartHandshake()
     return true;
 }
 
-// CONNACCEPT (ffffffff 4A): queue SignonState(CONNECTED)+UserInfo; send immediately.
-void S21Bridge_OnConnAccept(const char* mapName, const char* gameMode)
+static void S21Bridge_ResetConnAcceptClaim(void)
 {
-    if (s_connAcceptDone)
-        return;
+    InterlockedExchange(&s_connAcceptClaim, 0);
+    InterlockedExchange(&s_connAcceptEngineDone, 0);
+    s_connAcceptDone = false;
+}
+
+// Network half. Safe on the keepalive thread: no engine objects.
+static bool S21Bridge_ConnAcceptNet(const char* mapName, const char* gameMode)
+{
     if (s_hsStage != BridgeHsStage::ConnectSent && !s_bridgeActive)
-        return;
+        return false;
+    if (InterlockedCompareExchange(&s_connAcceptClaim, 1, 0) != 0)
+        return false;
     s_connAcceptDone = true;
 
     SDK_Log("[NET-OBS] HANDSHAKE: *** S2C_CONNACCEPT *** map='%s' mode='%s'\n",
         mapName ? mapName : "(null)", gameMode ? gameMode : "(null)");
     Msg(eDLL_T::ENGINE, "[BRIDGE] CONNACCEPT map='%s' -- queuing CONNECTED\n",
         mapName && mapName[0] ? mapName : "?");
-    // Write map name into CClientState. +0x17C m_szLevelFileName, +0x1BC m_szLevelBaseName.
-    // g_pClientState is null here; the live object is the DX11/DX12 singleton.
+
+    AcquireSRWLockExclusive(&s_c2sTxLock);
+    S21Bridge_QueueSignon(2, 0);
+    s_lastSentSignonState = 2;
+    S21Bridge_ClearUserInfo();
+
+    uint8_t initPkt[8192];
+    int initLen = S21Bridge_BuildS3Packet(
+        initPkt, sizeof(initPkt), ++s_c2sSeqCounter, 0);
+    int initSent = 0;
+    uint32_t seqConn = s_c2sSeqCounter;
+    const bool bConnSend = initLen > 0 && s_bridgeSocket != INVALID_SOCKET && s_origSendto;
+    if (bConnSend)
+        initSent = S21Bridge_TxRaw(initPkt, initLen);
+
+    S21Bridge_ArmUserInfo();
+    const int uiLen = S21Bridge_BuildS3Packet(
+        initPkt, sizeof(initPkt), ++s_c2sSeqCounter, 0);
+    int uiSent = 0;
+    const uint32_t seqUi = s_c2sSeqCounter;
+    const bool bUiSend = uiLen > 0 && s_bridgeSocket != INVALID_SOCKET && s_origSendto;
+    if (bUiSend)
+        uiSent = S21Bridge_TxRaw(initPkt, uiLen);
+    ReleaseSRWLockExclusive(&s_c2sTxLock);
+
+    if (bConnSend)
+    {
+        Msg(eDLL_T::ENGINE,
+            "[BRIDGE] CONNECTED c2s len=%d sent=%d seq=%u sock=%d\n",
+            initLen, initSent, seqConn,
+            s_bridgeSocket != INVALID_SOCKET ? 1 : 0);
+    }
+    else if (!Demo_IsPlaying())
+    {
+        Warning(eDLL_T::ENGINE,
+            "[BRIDGE] CONNECTED c2s FAILED len=%d sock=%d sendto=%p\n",
+            initLen, s_bridgeSocket != INVALID_SOCKET ? 1 : 0,
+            reinterpret_cast<void*>(s_origSendto));
+    }
+    if (bUiSend)
+    {
+        Msg(eDLL_T::ENGINE,
+            "[BRIDGE] USERINFO c2s len=%d sent=%d seq=%u\n",
+            uiLen, uiSent, seqUi);
+    }
+
+    InterlockedExchange(&s_needNativeConnected, 1);
+    InterlockedExchange(&s_nativeConnectedTries, 0);
+    return true;
+}
+
+static void S21Bridge_ConnAcceptEngine(const char* mapName)
+{
     if (!s_clientStatePtr)
         s_clientStatePtr = NetObs_ClientStateSingletonSlotAddr();
     const char* pszUse = (mapName && Bridge_IsBareMapName(mapName)) ? mapName : "mp_lobby";
@@ -8547,6 +8909,7 @@ void S21Bridge_OnConnAccept(const char* mapName, const char* gameMode)
             mapName);
     }
 
+    // +0x17C level file, +0x1BC level base. The live object is the singleton slot.
     if (s_clientStatePtr)
     {
         char* pLevelFile = reinterpret_cast<char*>(s_clientStatePtr + 0x17C);
@@ -8558,53 +8921,20 @@ void S21Bridge_OnConnAccept(const char* mapName, const char* gameMode)
             "levelFile='%s' levelBase='%s'\n", pLevelFile, pLevelBase);
     }
 
-    // Capture the clean map name for Bridge_GetLevelBaseName (the CClientState
-    // field above gets partially re-stomped by the engine; this copy does not).
-    {
-        extern char g_bridgeConnMapName[64];
-        strncpy(g_bridgeConnMapName, pszUse, sizeof(g_bridgeConnMapName) - 1);
-        g_bridgeConnMapName[sizeof(g_bridgeConnMapName) - 1] = '\0';
-    }
+    strncpy(g_bridgeConnMapName, pszUse, sizeof(g_bridgeConnMapName) - 1);
+    g_bridgeConnMapName[sizeof(g_bridgeConnMapName) - 1] = '\0';
+    // PollReceive drops a queued 0x4A unless the stage is still ConnectSent.
+    s_hsStage = BridgeHsStage::Idle;
+}
 
-    // Queue unreliable net_SignonState(CONNECTED=2). The reliable subchannel
-    // path caused server state regression in earlier testing -- keep it off.
-    S21Bridge_QueueSignon(2, 0);
-    s_lastSentSignonState = 2;
-    S21Bridge_ClearUserInfo();
-
-    uint8_t initPkt[8192];
-    int initLen = S21Bridge_BuildS3Packet(
-        initPkt, sizeof(initPkt), ++s_c2sSeqCounter, 0);
-    if (initLen > 0 && s_bridgeSocket != INVALID_SOCKET && s_origSendto)
-    {
-        const int initSent = S21Bridge_TxRaw(initPkt, initLen);
-        Msg(eDLL_T::ENGINE,
-            "[BRIDGE] CONNECTED c2s len=%d sent=%d seq=%u sock=%d\n",
-            initLen, initSent, s_c2sSeqCounter,
-            s_bridgeSocket != INVALID_SOCKET ? 1 : 0);
-    }
-    else if (!Demo_IsPlaying())
-    {
-        Warning(eDLL_T::ENGINE,
-            "[BRIDGE] CONNECTED c2s FAILED len=%d sock=%d sendto=%p\n",
-            initLen, s_bridgeSocket != INVALID_SOCKET ? 1 : 0,
-            reinterpret_cast<void*>(s_origSendto));
-    }
-
-    S21Bridge_ArmUserInfo();
-    initLen = S21Bridge_BuildS3Packet(
-        initPkt, sizeof(initPkt), ++s_c2sSeqCounter, 0);
-    if (initLen > 0 && s_bridgeSocket != INVALID_SOCKET && s_origSendto)
-    {
-        const int uiSent = S21Bridge_TxRaw(initPkt, initLen);
-        Msg(eDLL_T::ENGINE,
-            "[BRIDGE] USERINFO c2s len=%d sent=%d seq=%u\n",
-            initLen, uiSent, s_c2sSeqCounter);
-    }
-
-    InterlockedExchange(&s_needNativeConnected, 1);
-    InterlockedExchange(&s_nativeConnectedTries, 0);
-    s_hsStage = BridgeHsStage::Idle; // handshake complete, drain loop takes over
+void S21Bridge_OnConnAccept(const char* mapName, const char* gameMode)
+{
+    S21Bridge_ConnAcceptNet(mapName, gameMode);
+    if (InterlockedCompareExchange(&s_connAcceptClaim, 1, 1) != 1)
+        return;
+    if (InterlockedCompareExchange(&s_connAcceptEngineDone, 1, 0) != 0)
+        return;
+    S21Bridge_ConnAcceptEngine(mapName);
 }
 
 // Stage 2 -> Idle. Called on S2C_CONNREJECT (ffffffff 4B). Logs the reason,
@@ -8631,6 +8961,7 @@ static void S21Bridge_ResetAllState()
     s_lastBridgeC2STime   = 0.0;
     S21Bridge_ClearPendingSignon();
     s_pendingSignonReady  = false;
+    InterlockedExchange(&s_dbPendingAckValid, 0);
     s_pendingSignonSize   = 0;
     s_lastSentSignonState = -1;
     S21Bridge_ClearUserInfo();
@@ -8673,6 +9004,7 @@ static void S21Bridge_ResetAllState()
     for (int i = 0; i < 4; ++i)
         s_splitSlotGen[i] = 0;
     S21Bridge_ResetSplitReassembly();
+    S21Bridge_SendTableAccReset();
     memset(s_relaySendTime, 0, sizeof(s_relaySendTime));
     s_outBytesAcc = 0;
     S21Bridge_FlowStatsReset();
@@ -8686,9 +9018,12 @@ static void S21Bridge_ResetAllState()
     memset(s_ackXlate, 0, sizeof(s_ackXlate));
     PredAuth_ResetSession();
     InterlockedExchange(&s_dest04Injected, 0);
-    s_connAcceptDone = false;
+    S21Bridge_ResetConnAcceptClaim();
     PakLobby_OnSessionReset();
     MantleBoostClient_OnSessionReset();
+    TriggerCannonClient_OnSessionReset();
+    s_scriptNamesTable = nullptr;
+    S21Bridge_DropDeferredPortal();
     InterlockedExchange(&s_needNativeConnected, 0);
     InterlockedExchange(&s_nativeConnectedTries, 0);
     s_bridgePdefReady = false;
@@ -8708,13 +9043,18 @@ void S21Bridge_RememberChallengeMap(const char* pszMap)
 
 static void S21Bridge_OnSessionEnded(const char* reason)
 {
+	LocalLobby_OnSessionEnded(reason);
 	DemoPlay_OnSessionEnded();
 	Bridge_NotifyConnectSessionEnded();
-	s_connAcceptDone = false;
+	S21Bridge_ResetConnAcceptClaim();
 	PakLobby_OnSessionReset();
 	MapEditPaks_UnloadAll("session ended");
 	S21Bridge_ResetS3TableNames();
 	MantleBoostClient_OnSessionReset();
+	TriggerCannonClient_OnSessionReset();
+	s_scriptNamesTable = nullptr;
+	S21Bridge_DropDeferredPortal();
+	InterlockedExchange(&s_dbPendingAckValid, 0);
 	if (!s_bridgeActive && s_hsStage == BridgeHsStage::Idle
 		&& s_bridgeSocket == INVALID_SOCKET)
 		return;
@@ -9343,6 +9683,9 @@ static char Hook_CBaseClient_SetSignonState(__int64 a1, unsigned int state, int 
         s_deferredSignon3 = false;
         s_deferredSignon3Bits = 0;
         s_deferredSignon3Spawn = -1;
+        s_scriptNamesTable = nullptr;
+        TriggerCannonClient_OnSessionReset();
+        S21Bridge_DropDeferredPortal();
         SDK_Log("[BRIDGE-SIGNON] CHANGELEVEL(10) -- reset C2S monotonic + "
             "SendTable/defer-3 gates for re-signon\n");
         // Level teardown wipes weapon const-types dataStruct counts without
@@ -9638,6 +9981,15 @@ const int s_S3ToS21[69] = {
 
 void S21Bridge_SendDataBlockAck()
 {
+	uint16_t ackId = s_dbTransferId;
+	uint16_t ackNr = s_dbTransferNr;
+	if (s_dbPendingAckValid)
+	{
+		ackId = s_dbPendingAckId;
+		ackNr = s_dbPendingAckNr;
+		InterlockedExchange(&s_dbPendingAckValid, 0);
+	}
+
 	if (!s_origSendto || s_bridgeSocket == INVALID_SOCKET)
 		return;
 
@@ -9654,11 +10006,11 @@ void S21Bridge_SendDataBlockAck()
 	ackBuf[pos++] = 0x50;
 
 	// WriteShort: transferId + 1 (signals "all blocks received, transfer complete")
-	uint16_t tid = (uint16_t)(s_dbTransferId + 1);
+	uint16_t tid = (uint16_t)(ackId + 1);
 	memcpy(ackBuf + pos, &tid, 2); pos += 2;
 
 	// WriteShort: transferNr
-	uint16_t tnr = (uint16_t)s_dbTransferNr;
+	uint16_t tnr = ackNr;
 	memcpy(ackBuf + pos, &tnr, 2); pos += 2;
 
 	// WriteBit: per-block ACK flag = 0 (no per-block bitmap needed, transferId+1
@@ -9669,7 +10021,7 @@ void S21Bridge_SendDataBlockAck()
 	const int ackErr = (ackResult <= 0) ? WSAGetLastError() : 0;
 
 	SDK_Log("[BRIDGE-DB] sent ACK: transferId=%d(+1=%d) transferNr=%d sendto=%d wsa=%d\n",
-		s_dbTransferId, tid, s_dbTransferNr, ackResult, ackErr);
+		ackId, tid, ackNr, ackResult, ackErr);
 }
 
 void S21Bridge_OnDataBlockComplete(const uint8_t* rawBuf, int rawSize)
@@ -11982,4 +12334,17 @@ void NetObserver_PushClientConvars()
 	// That's fine -- the hook logs once and then calls the real function.
 	Cbuf_AddText(ECommandTarget_t::CBUF_FIRST_PLAYER, script, cmd_source_t::kCommandSrcCode);
 	Cbuf_Execute();
+}
+
+//-----------------------------------------------------------------------------
+// The unhooked ws2_32 entry, for code in this process that is not the bridge.
+//-----------------------------------------------------------------------------
+void* Bridge_GetRawSocketFn(const char* pszName)
+{
+	if (!V_strcmp(pszName, "WSASocketW"))  return reinterpret_cast<void*>(s_origWSASocketW);
+	if (!V_strcmp(pszName, "sendto"))      return reinterpret_cast<void*>(s_origSendto);
+	if (!V_strcmp(pszName, "WSASendTo"))   return reinterpret_cast<void*>(s_origWSASendTo);
+	if (!V_strcmp(pszName, "recvfrom"))    return reinterpret_cast<void*>(s_origRecvfrom);
+	if (!V_strcmp(pszName, "WSARecvFrom")) return reinterpret_cast<void*>(s_origWSARecvFrom);
+	return nullptr;
 }

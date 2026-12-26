@@ -55,6 +55,17 @@ static float s_flTracedVmStart = 0.f;
 static float s_flTracedVmStartCyc = 0.f;
 static float s_flTracedVmRate = 0.f;
 
+void MeleeActivityTrace_Clear(void)
+{
+	s_pTracedVm = 0;
+	s_flTracedVmUntil = 0.f;
+	s_nTracedVmLines = 0;
+	s_nTracedVmSeq = -1;
+	s_flTracedVmStart = 0.f;
+	s_flTracedVmStartCyc = 0.f;
+	s_flTracedVmRate = 0.f;
+}
+
 static uintptr_t MeleeTrace_Rva(const void* const pRet)
 {
 	return reinterpret_cast<uintptr_t>(pRet) - g_GameDll.GetModuleBase();
@@ -105,6 +116,8 @@ static char Hook_StartCustomActivity_Internal(void* weapon, uint16_t activity, u
 		? reinterpret_cast<uintptr_t>(C_WeaponX__GetWeaponViewmodel(weapon)) : 0;
 	int vmSeq = -1;
 	float vmStart = 0.f, vmStartCyc = 0.f, vmRate = 0.f;
+	if (pVm != s_pTracedVm)
+		MeleeActivityTrace_Clear();
 	if (pVm)
 	{
 		vmSeq      = *reinterpret_cast<const uint16_t*>(pVm + kAnimSequence);
@@ -140,13 +153,18 @@ static char Hook_StartCustomActivity_Internal(void* weapon, uint16_t activity, u
 // start cycle, rate, sequence) whenever it changes, and the cycle it renders.
 void MeleeActivityTrace_OnFrame(void)
 {
-	if (!s_pTracedVm || !sdk_melee_trace.GetBool())
+	if (!sdk_melee_trace.GetBool())
+	{
+		MeleeActivityTrace_Clear();
+		return;
+	}
+	if (!s_pTracedVm)
 		return;
 
 	const float ct = PredNative_CurTime();
-	if (ct > s_flTracedVmUntil || s_nTracedVmLines >= kVmTraceLines)
+	if (ct < s_flTracedVmStart || ct > s_flTracedVmUntil || s_nTracedVmLines >= kVmTraceLines)
 	{
-		s_pTracedVm = 0;
+		MeleeActivityTrace_Clear();
 		return;
 	}
 
@@ -189,6 +207,7 @@ static int64_t Hook_OnCustomActivityFinished(void* weapon)
 			static_cast<unsigned>(*reinterpret_cast<const uint16_t*>(pWeapon + kWeaponCustomFlags)),
 			static_cast<unsigned long long>(MeleeTrace_Rva(_ReturnAddress())));
 	}
+	MeleeActivityTrace_Clear();
 	return C_WeaponX__OnCustomActivityFinished(weapon);
 }
 
@@ -199,6 +218,7 @@ static void Hook_PlayerMelee_EndAttack(void* player)
 		MeleeTrace_FirstFire();
 		MeleeTrace_PlayerLine("END-ATTACK", reinterpret_cast<uintptr_t>(player), _ReturnAddress());
 	}
+	MeleeActivityTrace_Clear();
 	C_Player__PlayerMelee_EndAttack(player);
 }
 
@@ -210,6 +230,7 @@ static void Hook_PlayerMelee_ClearActiveAttackState(void* player)
 		MeleeTrace_FirstFire();
 		MeleeTrace_PlayerLine("CLEAR-ATTACK", reinterpret_cast<uintptr_t>(player), _ReturnAddress());
 	}
+	MeleeActivityTrace_Clear();
 	C_Player__PlayerMelee_ClearActiveAttackState(player);
 }
 

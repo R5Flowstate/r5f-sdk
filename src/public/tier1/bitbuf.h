@@ -109,6 +109,10 @@ enum EBitCoordType
 	kCW_Integral
 };
 
+// Integer width of ReadBitCoord/WriteBitCoord; must match the engine's own coord codec.
+void BitBuf_SetCoordIntegerBits(const int nBits);
+int BitBuf_GetCoordIntegerBits(void);
+
 //-----------------------------------------------------------------------------
 class CBitBuffer
 {
@@ -191,7 +195,7 @@ public:
 	FORCEINLINE int	ReadOneBit(void);
 
 	FORCEINLINE int ReadChar(void)  { return ReadSBitLong(sizeof(char) << 3); }
-	FORCEINLINE int ReadByte(void)  { return ReadSBitLong(sizeof(unsigned char) << 3); }
+	FORCEINLINE int ReadByte(void)  { return ReadUBitLong(sizeof(unsigned char) << 3); }
 	FORCEINLINE int ReadShort(void) { return ReadUBitLong(sizeof(short) << 3); }
 	FORCEINLINE int ReadWord(void)  { return ReadUBitLong(sizeof(unsigned short) << 3); }
 	FORCEINLINE int ReadLong(void)  { return ReadUBitLong(sizeof(int32) << 3); }

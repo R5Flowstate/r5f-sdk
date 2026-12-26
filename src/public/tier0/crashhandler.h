@@ -141,4 +141,15 @@ private:
 
 extern CCrashHandler g_CrashHandler;
 
+void CrashHandler_SetModuleNotify(void (*fn)(HMODULE));
+
+// Between enter and leave this thread's faults go to the caller's own __except: this
+// handler is a vectored one and would end the process first.
+void CrashHandler_GuardCall(bool bEnter);
+
+// Set by the server when engine mods are in use.
+extern int (*g_pfnCrashModLines)(const void* pFault, const void* const* ppFrames, int nFrames, char* pOut, size_t nCap);
+extern bool (*g_pfnCrashModSuspect)(const void* pFault, char* pName, size_t nCap);
+extern bool (*g_pfnCrashModded)(void);
+
 #endif // CRASHHANDLER_H

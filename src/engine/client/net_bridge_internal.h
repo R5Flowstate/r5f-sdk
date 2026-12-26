@@ -438,6 +438,9 @@ inline uintptr_t NetObs_ResolveEHandle(uint32_t eh)
 // S2C ScriptRemote frame magic (dedi net_ScriptMessage 68, isTyped=0). Must match the dedi.
 static constexpr uint32_t BRIDGE_S2C_SCRIPTREMOTE_MAGIC = 0x53523244u;
 static constexpr uint32_t BRIDGE_S2C_MANTLEBOOST_MAGIC = 0x3156424Du;
+#ifndef BRIDGE_S2C_SCRIPTTEXT_FN
+#define BRIDGE_S2C_SCRIPTTEXT_FN "CodeCallback_ServerScriptText" // must match scriptremotefunctions_shared.h
+#endif
 
 //-----------------------------------------------------------------------------
 // Cross-TU shared symbols (defined in net_observer.cpp unless noted).

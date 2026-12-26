@@ -225,7 +225,10 @@ vector<CMemory> CMemory::FindAllCallReferences(const uintptr_t sectionBase, cons
 			CMemory memAddr = CMemory(&pTextStart[i]);
 			if (!memAddr.Offset(0x1).CheckOpCodes({ 0x00, 0x00, 0x00, 0x00 })) // Check if its not a dynamic resolved call.
 			{
-				if (memAddr.FollowNearCall() == *this)
+				// Most E8 bytes are not calls; resolve silently instead of through the fail-loud chain step.
+				int32_t nRel;
+				memcpy(&nRel, &pTextStart[i + 1], sizeof(nRel));
+				if (reinterpret_cast<uintptr_t>(&pTextStart[i]) + 5 + nRel == ptr)
 					referencesInfo.push_back(memAddr);
 			}
 		}
@@ -369,8 +372,10 @@ void CMemory::HookVirtualMethod(const uintptr_t virtualTable, const void* pHookM
 	// Calculate delta to next virtual method.
 	const uintptr_t virtualMethod = virtualTable + (methodIndex * sizeof(ptrdiff_t));
 
-	// Preserve original function.
+	// Preserve original function. Publish it before the slot store so a caller
+	// that races the write still has a target.
 	const uintptr_t originalFunction = *reinterpret_cast<uintptr_t*>(virtualMethod);
+	*ppOriginalMethod = reinterpret_cast<void*>(originalFunction);
 
 	// Set page for current virtual method to execute n read n write.
 	VirtualProtect(reinterpret_cast<void*>(virtualMethod), sizeof(virtualMethod), PAGE_EXECUTE_READWRITE, &oldProt);
@@ -380,9 +385,6 @@ void CMemory::HookVirtualMethod(const uintptr_t virtualTable, const void* pHookM
 
 	// Restore original page.
 	VirtualProtect(reinterpret_cast<void*>(virtualMethod), sizeof(virtualMethod), oldProt, &oldProt);
-
-	// Move original function into argument.
-	*ppOriginalMethod = reinterpret_cast<void*>(originalFunction);
 }
 
 //-----------------------------------------------------------------------------

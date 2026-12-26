@@ -18,6 +18,8 @@
 #include "game/shared/util_shared.h"
 #include "game/server/baseentity.h"
 #include "engine/enginetrace.h"
+#include "vscript/languages/squirrel_re/include/sqvm.h"
+#include "vscript/languages/squirrel_re/include/squirrel.h"
 #include "player_damage_obstacle.h"
 
 static ConVar bridge_obstacle_gate("bridge_obstacle_gate", "1",
@@ -28,6 +30,11 @@ static ConVar bridge_obstacle_gate("bridge_obstacle_gate", "1",
 static ConVar bridge_obstacle_tap("bridge_obstacle_tap", "0",
 	FCVAR_DEVELOPMENTONLY,
 	"Log one [OBSTACLE] line per blocked bolt touch or melee hit.");
+
+static ConVar bridge_melee_flat_trace_key("bridge_melee_flat_trace_key", "1",
+	FCVAR_RELEASE | FCVAR_GAMEDLL,
+	"Add hitWithFlatTrace to the PlayerMelee_AttackTrace result (1 only when the "
+	"level fallback trace made the hit).");
 
 typedef const float* (__fastcall* PFN_CBaseEntity_GetAbsOrigin)(void* pEntity);
 static PFN_CBaseEntity_GetAbsOrigin v_ObstacleGetAbsOrigin = nullptr;
@@ -55,6 +62,7 @@ static bool s_bLiveWarned = false;
 static bool s_bMeleeLiveWarned = false;
 static bool s_bTurretWarned = false;
 static bool s_bHelperWarned = false;
+static bool s_bMeleeHitFlat = false;
 
 //-----------------------------------------------------------------------------
 // Purpose: player test through the IsPlayer virtual (slot 93)
@@ -300,6 +308,16 @@ static __int64 __fastcall Hook_PlayerMelee_AttackTraces(__int64 player, float* p
 {
 	const __int64 result = v_PlayerMelee_AttackTraces(player, pPos, pDir, a4, pFilter, pTr);
 
+	// The forward and cone traces follow the view pitch; only the last-resort trace is level.
+	s_bMeleeHitFlat = false;
+	if ((result & 0xFF) && pTr && pPos && pDir && fabsf(pDir[2]) > 0.001f && pTr->endpos.z == pTr->startpos.z)
+	{
+		const bool bMoved = pTr->endpos.x != pTr->startpos.x || pTr->endpos.y != pTr->startpos.y;
+		const bool bOffsetStart = pTr->startpos.x != pPos[0] || pTr->startpos.y != pPos[1]
+			|| pTr->startpos.z != pPos[2];
+		s_bMeleeHitFlat = bMoved || bOffsetStart;
+	}
+
 	if (!bridge_obstacle_gate.GetBool() || !pTr)
 		return result;
 
@@ -342,6 +360,38 @@ static __int64 __fastcall Hook_PlayerMelee_AttackTraces(__int64 player, float* p
 	return result;
 }
 
+//-----------------------------------------------------------------------------
+// Purpose: melee scripts read 'hitWithFlatTrace' to decide whether the hit and
+// its launch follow the view pitch; the S3 native leaves the key out.
+//-----------------------------------------------------------------------------
+static __int64 __fastcall Hook_Script_PlayerMelee_AttackTrace(void* v)
+{
+	s_bMeleeHitFlat = false;
+	const __int64 result = v_Script_PlayerMelee_AttackTrace(v);
+	if (result != 1 || !bridge_melee_flat_trace_key.GetBool())
+		return result;
+
+	HSQUIRRELVM const vm = reinterpret_cast<HSQUIRRELVM>(v);
+	sq_pushstring(vm, "hitWithFlatTrace", -1);
+	sq_pushbool(vm, s_bMeleeHitFlat ? SQTrue : SQFalse);
+	if (SQ_FAILED(sq_newslot(vm, -3)))
+	{
+		static bool s_bSlotWarned = false;
+		if (!s_bSlotWarned)
+		{
+			s_bSlotWarned = true;
+			Warning(eDLL_T::SERVER, "[MELEE-TRACE] could not add hitWithFlatTrace to the trace result\n");
+		}
+		return result;
+	}
+
+	static volatile LONG s_nLogged = 0;
+	if (s_bMeleeHitFlat && InterlockedIncrement(&s_nLogged) <= 16)
+		Msg(eDLL_T::SERVER, "[MELEE-TRACE] hit by the level fallback trace (hitWithFlatTrace 1)\n");
+
+	return result;
+}
+
 ///////////////////////////////////////////////////////////////////////////////
 void VPlayerDamageObstacle::GetFun(void) const
 {
@@ -368,6 +418,15 @@ void VPlayerDamageObstacle::GetFun(void) const
 	if (!v_PlayerMelee_AttackTraces)
 		Warning(eDLL_T::SERVER,
 			"[OBSTACLE] PlayerMelee attack-trace pattern unresolved -- melee gate disabled\n");
+
+	// Server PlayerMelee_AttackTrace native; the client twin reserves 0x328 of stack.
+	Module_FindPattern(g_GameDll,
+		"40 55 41 56 48 8D AC 24 B8 FD FF FF 48 81 EC 48 03 00 00 48 8B 41 58 4C 8B F1 81 78 10 01 00 00 01")
+		.GetPtr(v_Script_PlayerMelee_AttackTrace);
+
+	if (!v_Script_PlayerMelee_AttackTrace)
+		Warning(eDLL_T::SERVER,
+			"[MELEE-TRACE] PlayerMelee_AttackTrace native unresolved -- hitWithFlatTrace not reported\n");
 }
 
 void VPlayerDamageObstacle::GetVar(void) const
@@ -392,5 +451,7 @@ void VPlayerDamageObstacle::Detour(const bool bAttach) const
 		DetourSetup(&v_CCrossbowBolt_BoltTouch, &Hook_CCrossbowBolt_BoltTouch, bAttach);
 	if (v_PlayerMelee_AttackTraces)
 		DetourSetup(&v_PlayerMelee_AttackTraces, &Hook_PlayerMelee_AttackTraces, bAttach);
+	if (v_Script_PlayerMelee_AttackTrace)
+		DetourSetup(&v_Script_PlayerMelee_AttackTrace, &Hook_Script_PlayerMelee_AttackTrace, bAttach);
 }
 ///////////////////////////////////////////////////////////////////////////////

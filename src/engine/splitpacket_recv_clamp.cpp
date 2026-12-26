@@ -16,7 +16,7 @@
 static char (*v_NET_DoWeHaveAllParts)(int sock, void* packet) = nullptr;
 
 static ConVar sdk_splitpacket_recv_clamp("sdk_splitpacket_recv_clamp", "1",
-	FCVAR_RELEASE,
+	FCVAR_DEVELOPMENTONLY,
 	"Drop split fragments whose index*splitSize misses the reassembly buffer. 0 = stock (OOB).");
 
 static constexpr int kSplitHdr = 12;

@@ -25,6 +25,8 @@ inline __int64 (*C_GameMovement__AirMove)(void* ctx, float flFrameTime, char a3)
 // point for the lurch.
 bool TriggerCannonClient_IsFlightLocked(const void* pPlayer);
 
+void TriggerCannonClient_OnSessionReset(void);
+
 ///////////////////////////////////////////////////////////////////////////////
 class VTriggerCannonClient : public IDetour
 {

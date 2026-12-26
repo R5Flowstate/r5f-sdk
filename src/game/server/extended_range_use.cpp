@@ -11,10 +11,14 @@
 #include "tier1/cvar.h"
 #include "mathlib/mathlib.h"
 #include "baseentity.h"
+#include "arsenal_prop.h"
+#include "script_error_guard.h"
 #include "vscript/languages/squirrel_re/vsquirrel.h"
 #include "vscript/languages/squirrel_re/include/squirrel.h"
 #include "vscript/languages/squirrel_re/include/sqobject.h"
 #include "vscript/languages/squirrel_re/include/sqarray.h"
+#include "pred_watch.h"
+#include "game/shared/sdk_entity_state.h"
 #include <cmath>
 
 //-----------------------------------------------------------------------------
@@ -37,9 +41,6 @@ static constexpr ptrdiff_t ENT_OFF_USABLE_DIST_OV = 0x62C; // m_usableDistanceOv
 static constexpr uint32_t USABLE_FROM_EXTENDED_RANGE   = 0x20;
 static constexpr uint32_t USABLE_NO_LOS_REQUIREMENT    = 0x40;
 static constexpr uint32_t USABLE_USE_DISTANCE_OVERRIDE = 0x2000;
-
-// Instance/entity type bits on SQObject._type
-static constexpr unsigned SQ_INSTANCE_ENTITY_MASK = 0x408000;
 
 // SQ entity userdata: bound CBaseEntity* at instance+0x50
 static constexpr ptrdiff_t SQ_ENTITY_USERPTR_OFF = 0x50;
@@ -75,6 +76,8 @@ static CMemory s_pAlwaysSortGate;
 // Set for the duration of FindPlayerUseCandidate so the sort hook knows the
 // sort belongs to a use search.
 static CBaseEntity* s_pUseSearchPlayer = nullptr;
+static const Vector3D* s_pUseSearchEye = nullptr;
+static const QAngle* s_pUseSearchAngles = nullptr;
 
 // Resolved once per VM lifetime; cleared when the VM goes away so a rebuilt
 // script VM re-resolves instead of calling through a dead handle.
@@ -115,7 +118,7 @@ static float ExtendedUse_ConeCos2(const float deg)
 
 static CBaseEntity* ExtendedUse_EntityFromSQObject(const SQObject& el)
 {
-	if ((el._type & SQ_INSTANCE_ENTITY_MASK) == 0 || !el._unVal.pInstance)
+	if (el._type != OT_ENTITY || !el._unVal.pInstance)
 		return nullptr;
 
 	return *reinterpret_cast<CBaseEntity**>(
@@ -135,6 +138,34 @@ static bool ExtendedUse_AlreadyInList(const uint8_t* const pEnum, CBaseEntity* c
 			return true;
 	}
 	return false;
+}
+
+//-----------------------------------------------------------------------------
+// The client only offers an arsenal when the player aims at a free console.
+// Candidates failing that test leave the list, as if never enumerated.
+//-----------------------------------------------------------------------------
+static void ExtendedUse_FilterArsenals(uint8_t* const pEnum)
+{
+	if (!s_pUseSearchEye || !s_pUseSearchAngles)
+		return;
+
+	uint8_t* const pCand = pEnum + ENUM_OFF_CANDIDATES;
+	int* const pCount = reinterpret_cast<int*>(pEnum + ENUM_OFF_CANDIDATE_COUNT);
+	const int n = (*pCount < ENUM_CANDIDATE_CAP) ? *pCount : ENUM_CANDIDATE_CAP;
+
+	int kept = 0;
+	for (int i = 0; i < n; ++i)
+	{
+		uint8_t* const entry = pCand + ENUM_CANDIDATE_STRIDE * i;
+		const CBaseEntity* const pEnt = *reinterpret_cast<CBaseEntity* const*>(entry);
+		if (ArsenalProp_IsArsenal(pEnt) && !ArsenalProp_CanUse(pEnt, *s_pUseSearchEye, *s_pUseSearchAngles))
+			continue;
+		if (kept != i)
+			memcpy(pCand + ENUM_CANDIDATE_STRIDE * kept, entry, ENUM_CANDIDATE_STRIDE);
+		++kept;
+	}
+	if (kept != n)
+		*pCount = kept;
 }
 
 //-----------------------------------------------------------------------------
@@ -180,19 +211,10 @@ static void ExtendedUse_InjectScriptEntities(void* const pEnumRaw)
 	ScriptVariant_t args[1];
 	args[0] = hPlayer;
 	ScriptVariant_t ret;
-	// Player-reachable and runs every use search: an uncaught VM error here
-	// schedules HS_GAME_SHUTDOWN, which the player reads as a random kick.
-	const ScriptStatus_t status = g_pServerScript->ExecuteFunction(
-		s_hCallback, args, 1, &ret, nullptr);
-	if (status != SCRIPT_DONE)
-	{
-		static uint32_t s_nErr = 0;
-		if (++s_nErr <= 8 || (s_nErr % 200) == 0)
-			Warning(eDLL_T::SERVER,
-				"[EXT-USE] CodeCallback_GetExtendedRangeUseEntitiesForPlayer SCRIPT_ERROR "
-				"(#%u) -- injection skipped for this search\n", s_nErr);
+	// Player-reachable and runs every use search.
+	if (!ScriptErrorGuard_Execute(s_hCallback, args, 1, &ret,
+		"CodeCallback_GetExtendedRangeUseEntitiesForPlayer"))
 		return;
-	}
 	if (ret.m_type != FIELD_HSCRIPT || !ret.m_hScript)
 		return;
 
@@ -233,7 +255,7 @@ static void ExtendedUse_InjectScriptEntities(void* const pEnumRaw)
 	for (SQInteger i = 0; i < nWalk; ++i)
 	{
 		const SQObjectPtr& el = pArr->_values[i];
-		if ((el._type & SQ_INSTANCE_ENTITY_MASK) == 0)
+		if (el._type != OT_ENTITY)
 			continue;
 
 		CBaseEntity* const pEnt = ExtendedUse_EntityFromSQObject(el);
@@ -321,9 +343,20 @@ static void* __fastcall Hook_FindPlayerUseCandidate(CBaseEntity* player,
 	unsigned char sortReverse)
 {
 	s_pUseSearchPlayer = player;
+	s_pUseSearchEye = eyePos;
+	s_pUseSearchAngles = eyeAng;
 	void* const result = v_FindPlayerUseCandidate(player, eyePos, eyeAng,
 		maxDistance, sortReverse);
 	s_pUseSearchPlayer = nullptr;
+	s_pUseSearchEye = nullptr;
+	s_pUseSearchAngles = nullptr;
+
+	static uint32_t s_nLastPick = INVALID_EHANDLE_INDEX;
+	const uint32_t nPick = result ? SDKEntityState_GetHandle(result).m_Index : INVALID_EHANDLE_INDEX;
+	if (nPick != s_nLastPick && PredWatch_ShouldLog())
+		Msg(eDLL_T::SERVER, "[USE-PICK] pick %08X -> %08X radius %.0f view %.2f %.2f\n",
+			s_nLastPick, nPick, maxDistance, eyeAng ? eyeAng->x : 0.0f, eyeAng ? eyeAng->y : 0.0f);
+	s_nLastPick = nPick;
 	return result;
 }
 
@@ -354,8 +387,7 @@ static void __fastcall Hook_UseCandidateSort(void* pStart, void* pEnd, __int64 c
 	CBaseEntity* const pSearchPlayer = s_pUseSearchPlayer;
 	s_pUseSearchPlayer = nullptr;
 
-	if (!pSearchPlayer || !bridge_ext_use.GetBool() ||
-		!v_FindUseCandidates_EnumEntity)
+	if (!pSearchPlayer)
 	{
 		v_UseCandidateSort(pStart, pEnd, count, reverse);
 		return;
@@ -373,7 +405,10 @@ static void __fastcall Hook_UseCandidateSort(void* pStart, void* pEnd, __int64 c
 		return;
 	}
 
-	ExtendedUse_InjectScriptEntities(pEnum);
+	if (bridge_ext_use.GetBool() && v_FindUseCandidates_EnumEntity)
+		ExtendedUse_InjectScriptEntities(pEnum);
+
+	ExtendedUse_FilterArsenals(pEnum);
 
 	const int newCount = *reinterpret_cast<int*>(pEnum + ENUM_OFF_CANDIDATE_COUNT);
 	void* const pNewEnd = static_cast<uint8_t*>(pStart) + ENUM_CANDIDATE_STRIDE * newCount;

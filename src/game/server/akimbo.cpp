@@ -13,12 +13,16 @@
 #include "game/shared/vscript_gamedll_defs.h"
 #include "public/globalvars_base.h"
 #include "akimbo.h"
+#include "weapon_clip_probe.h"
+#include "weapon_shot_count.h"
 #include "energize.h"
 #include "weapon_select_mirror.h"
 #include "bridge_zoom_gate.h"
 #include "game/shared/activitymodifier.h"
 #include "game/shared/activity.h"
+#include "game/shared/activity_s3_to_s21.h"
 #include "vscript_server_natives.h"
+#include "script_error_guard.h"
 #include "game/shared/sdk_entity_state.h"
 #include "game/shared/dt_extend.h"
 #include "game/shared/player_extend_sidecar.h"
@@ -30,14 +34,16 @@
 #include "public/tier1/sdk_parse.h"
 #include "public/game/shared/weapon_types.h"
 #include "weapon_ammo_pool_mod.h"
+#include "weapon_mods_ext.h"
+#include "pluginsystem/modsystem.h"
 
 #include <unordered_map>
 #include <string>
 #include <vector>
-#include <fstream>
+#include <sstream>
 #include <cstddef>
 
-extern CGlobalVars* gpGlobals;
+#include "game/server/game_globals.h"
 
 static ConVar bridge_akimbo("bridge_akimbo", "1",
 	FCVAR_RELEASE | FCVAR_GAMEDLL,
@@ -66,11 +72,32 @@ static constexpr uintptr_t kActiveWeaponsOffset = 0x16CC; // activeWeapons[3]
 static constexpr uintptr_t kSelectedWeaponsOffset = 0x16D8; // m_selectedWeapons[2] int8
 static constexpr uintptr_t kLatestPrimaryWeaponsOffset = 0x16DC; // m_latestPrimaryWeapons[2]
 
+static constexpr uintptr_t kWeaponNextReadyTimeOffset = 0x11F8;
+static constexpr uintptr_t kWeaponNextPrimaryAttackTimeOffset = 0x11FC;
+static constexpr uintptr_t kWeaponPendingReloadOffset = 0x1297; // m_playerData.m_pendingReloadAttempt
+static constexpr uintptr_t kWeaponSemiAutoRechamberOffset = 0x1296; // m_playerData.m_semiAutoNeedsRechamber
+static constexpr uintptr_t kWeaponReloadEndRequiredOffset = 0x129E; // m_playerData, segmented end sequence required
+static constexpr uintptr_t kWeaponReloadStartedEmptyOffset = 0x129F; // m_playerData.m_reloadStartedEmpty
+static constexpr uintptr_t kWeaponReloadCanRestartOffset = 0x12A1; // m_playerData.m_segmentedReloadCanRestartLoop
+static constexpr uintptr_t kWeaponReloadFireLockedOffset = 0x12A2; // m_playerData.m_segmentedReloadLoopFireLocked
+static constexpr uintptr_t kWeaponReloadMilestoneOffset = 0x12EC; // m_playerData.m_reloadMilestone
+static constexpr uintptr_t kWeaponFullReloadStartOffset = 0x12F8; // m_playerData.m_fullReloadStartTime
+static constexpr uintptr_t kWeaponReloadTimesOffset = 0x1C4C; // modValues reload_time, late1..late5
+static constexpr uintptr_t kWeaponReloadEmptyTimesOffset = 0x1C64; // modValues reloadempty_time, late1..late5
+static constexpr uintptr_t kWeaponNeedsReloadCheckOffset = 0x1530; // m_needsEmptyCycleCheck follows
+static constexpr uintptr_t kWeaponBurstCountOffset = 0x155C;
+static constexpr uintptr_t kWeaponBurstIndexOffset = 0x1560;
+static constexpr uintptr_t kWeaponModBurstFireCountOffset = 0x1814;   // burst_fire_count with mods applied
+static constexpr uintptr_t kWeaponAttackTimeThisFrameOffset = 0x1200; // m_attackTimeThisFrame
+static constexpr uintptr_t kWeaponFrameShotCountOffset = 0x29BC;      // shots this frame may take
+static constexpr uintptr_t kWeaponAllowEmptyFireOffset = 0x197D; // modValues allowEmptyFire
+static constexpr int kWeapStateAttack = 9;
+
 static constexpr int8_t kSelectedSlotInvalid = -1;
 static constexpr int8_t kSelectedSlotEmpty = -3;
 
 static constexpr size_t MAX_AKIMBO_CONFIGS = 64;
-static constexpr size_t MAX_AKIMBO_MODS = 32;
+static constexpr size_t MAX_AKIMBO_MODS = WEAPON_MODS_FILE_WORDS * 32;
 
 struct AkimboWeaponConfig
 {
@@ -83,6 +110,7 @@ struct AkimboWeaponConfig
 struct AkimboWeaponState
 {
 	bool disabled = false;
+	bool reloadStartedPaired = false; // the last reload began with both hands up
 	uint32_t modBitfieldDisabled = 0;
 };
 
@@ -94,16 +122,34 @@ typedef void (__fastcall* FillClipAmmoFromStock_t)(__int64 weapon, __int64 unuse
 typedef char (__fastcall* WeaponSwitch_t)(void* player, unsigned int hand, __int64 weapon);
 typedef float (__fastcall* WeaponFireInterval_t)(__int64 weapon);
 
+typedef char (__fastcall* CheckForBurstFire_t)(void* weapon);
+typedef void (__fastcall* EndBurstFire_t)(void* weapon);
+typedef bool (__fastcall* HasAmmoForAttack_t)(void* weapon);
+
 static ChargeAndPrimaryAttack_t v_ChargeAndPrimaryAttack = nullptr;
+static CheckForBurstFire_t v_CheckForBurstFire = nullptr;
+static void (__fastcall* v_WeaponStampShotClock)(void* weapon) = nullptr;
+static void* s_pShotClockThunk = nullptr;
+static EndBurstFire_t v_EndBurstFire = nullptr;
+static HasAmmoForAttack_t v_HasAmmoForAttack = nullptr;
 static DualWieldPartnerRaise_t v_DualWieldPartnerRaise = nullptr;
 static DeployWeapon_t v_DeployWeapon = nullptr;
+typedef char (__fastcall* SetIdealWeaponActivity_t)(void* pWeapon, unsigned int activity);
+static SetIdealWeaponActivity_t v_SetIdealWeaponActivity = nullptr;
 static HolsterInternal_t v_HolsterInternal = nullptr;
 typedef char (__fastcall* SwitchToOffhand_t)(void* player, __int64 offhand);
 static SwitchToOffhand_t v_SwitchToOffhand = nullptr;
-static bool Weapon_IsOffhand(const void* pWeapon);
 static FillClipAmmoFromStock_t v_FillClipAmmoFromStock = nullptr;
 static WeaponSwitch_t v_WeaponSwitch = nullptr;
 static WeaponFireInterval_t v_WeaponFireInterval = nullptr;
+typedef char (__fastcall* WeaponReload_t)(__int64 weapon);
+static WeaponReload_t v_WeaponReload = nullptr;
+typedef float (__fastcall* WeaponSequenceDuration_t)(void* pWeapon, int nSequence);
+static WeaponSequenceDuration_t v_WeaponSequenceDuration = nullptr;
+typedef __int64 (__fastcall* WeaponStudioHdr_t)(void* pWeapon);
+static WeaponStudioHdr_t v_WeaponStudioHdr = nullptr;
+typedef int (__fastcall* StudioSequenceActivity_t)(__int64 pStudioHdr, int nSequence, int* pnWeight);
+static StudioSequenceActivity_t v_StudioSequenceActivity = nullptr;
 typedef __int64 (__fastcall* WeaponTranslateActivity_t)(__int64 weapon, unsigned int act);
 static WeaponTranslateActivity_t v_WeaponTranslateActivity = nullptr;
 typedef char (__fastcall* WeaponInfoFindMod_t)(const char* modName, void* pWeaponInfo, unsigned int* pIndex);
@@ -156,12 +202,14 @@ static std::unordered_map<uint64_t, AkimboWeaponConfig> s_configCache;
 
 static inline const char* GetWeaponClassNameRaw(void* pWeapon)
 {
-	return pWeapon ? (const char*)((uintptr_t)pWeapon + WEAPON_CLASSNAME_OFFSET) : "";
+	if (!pWeapon || !DTExtend_EntityHasSendTable(pWeapon, "DT_WeaponX"))
+		return "";
+	return (const char*)((uintptr_t)pWeapon + WEAPON_CLASSNAME_OFFSET);
 }
 
 static inline WeaponInventory* GetInventory(void* pPlayer)
 {
-	if (!pPlayer)
+	if (!pPlayer || !ServerScript_EntityIsPlayer(pPlayer))
 		return nullptr;
 	return reinterpret_cast<WeaponInventory*>(
 		reinterpret_cast<uint8_t*>(pPlayer) + kServerInventoryOffset);
@@ -188,10 +236,11 @@ static AkimboWeaponConfig LoadAkimboConfigFromFile(const std::string& weaponClas
 		return config;
 	}
 
-	std::ifstream file("platform/scripts/weapons/" + weaponClassName + ".txt");
-	if (!file.is_open())
+	std::string fileText;
+	if (!ModSystem_ReadWeaponFile(weaponClassName.c_str(), fileText))
 		return config;
 
+	std::istringstream file(fileText);
 	std::string line;
 	int depth = 0;
 	bool inMods = false;
@@ -308,7 +357,9 @@ static bool Akimbo_SetWeaponFloat(void* pWeapon, const char* propName, float val
 
 static bool Akimbo_GetWeaponInt(void* pWeapon, const char* propName, int* pOut)
 {
-	const int off = pWeapon ? DTExtend_FindNativePropOffset(pWeapon, propName) : -1;
+	if (!pWeapon || !DTExtend_EntityHasSendTable(pWeapon, "DT_WeaponX"))
+		return false;
+	const int off = DTExtend_FindNativePropOffset(pWeapon, propName);
 	if (off <= 0)
 		return false;
 
@@ -318,7 +369,9 @@ static bool Akimbo_GetWeaponInt(void* pWeapon, const char* propName, int* pOut)
 
 static bool Akimbo_SetWeaponInt(void* pWeapon, const char* propName, int value)
 {
-	const int off = pWeapon ? DTExtend_FindNativePropOffset(pWeapon, propName) : -1;
+	if (!pWeapon || !DTExtend_EntityHasSendTable(pWeapon, "DT_WeaponX"))
+		return false;
+	const int off = DTExtend_FindNativePropOffset(pWeapon, propName);
 	if (off <= 0)
 		return false;
 
@@ -329,7 +382,9 @@ static bool Akimbo_SetWeaponInt(void* pWeapon, const char* propName, int value)
 
 static bool Akimbo_GetWeaponBool(void* pWeapon, const char* propName, bool* pOut)
 {
-	const int off = pWeapon ? DTExtend_FindNativePropOffset(pWeapon, propName) : -1;
+	if (!pWeapon || !DTExtend_EntityHasSendTable(pWeapon, "DT_WeaponX"))
+		return false;
+	const int off = DTExtend_FindNativePropOffset(pWeapon, propName);
 	if (off <= 0)
 		return false;
 
@@ -339,7 +394,9 @@ static bool Akimbo_GetWeaponBool(void* pWeapon, const char* propName, bool* pOut
 
 static bool Akimbo_SetWeaponBool(void* pWeapon, const char* propName, bool value)
 {
-	const int off = pWeapon ? DTExtend_FindNativePropOffset(pWeapon, propName) : -1;
+	if (!pWeapon || !DTExtend_EntityHasSendTable(pWeapon, "DT_WeaponX"))
+		return false;
+	const int off = DTExtend_FindNativePropOffset(pWeapon, propName);
 	if (off <= 0)
 		return false;
 
@@ -348,9 +405,33 @@ static bool Akimbo_SetWeaponBool(void* pWeapon, const char* propName, bool value
 	return true;
 }
 
+template <typename T>
+static T WeaponField(const void* pWeapon, uintptr_t off)
+{
+	return *reinterpret_cast<const T*>(reinterpret_cast<const uint8_t*>(pWeapon) + off);
+}
+
+template <typename T>
+static void SetWeaponField(void* pWeapon, uintptr_t off, T value)
+{
+	T* const p = reinterpret_cast<T*>(reinterpret_cast<uint8_t*>(pWeapon) + off);
+	if (*p == value)
+		return;
+	*p = value;
+	MarkEntityEdictDirty(pWeapon);
+}
+
+static bool BurstInProgress(const void* pWeapon)
+{
+	return WeaponField<int>(pWeapon, kWeaponBurstCountOffset) > 0
+		&& WeaponField<int>(pWeapon, kWeaponBurstIndexOffset) >= 1;
+}
+
 static int GetWeaponDisabledFlags(void* pPlayer)
 {
-	const int off = pPlayer ? DTExtend_FindNativePropOffset(pPlayer, "m_weaponDisabledFlags") : -1;
+	if (!pPlayer || !ServerScript_EntityIsPlayer(pPlayer))
+		return 0;
+	const int off = DTExtend_FindNativePropOffset(pPlayer, "m_weaponDisabledFlags");
 	if (off <= 0)
 		return 0;
 
@@ -405,7 +486,7 @@ static int Inv_GetIndex(void* pPlayer, void* pWeapon)
 
 static void* GetOwner(void* pWeapon)
 {
-	if (!pWeapon)
+	if (!pWeapon || !DTExtend_EntityHasSendTable(pWeapon, "DT_WeaponX"))
 		return nullptr;
 
 	const uint32_t eh = *reinterpret_cast<const uint32_t*>(
@@ -415,7 +496,7 @@ static void* GetOwner(void* pWeapon)
 
 static void* GetActive(void* pPlayer, int hand)
 {
-	if (!pPlayer || hand < 0 || hand > 2)
+	if (!pPlayer || hand < 0 || hand > 2 || !ServerScript_EntityIsPlayer(pPlayer))
 		return nullptr;
 
 	const uint32_t eh = *reinterpret_cast<const uint32_t*>(
@@ -439,9 +520,9 @@ static bool Weapon_IsEnabled(void* pPlayer, void* pWeapon)
 		discarded = false;
 	if (!allowed || discarded)
 		return false;
-	if (pPlayer && (GetWeaponDisabledFlags(pPlayer) & 3) != 0)
+	if (pPlayer && ServerScript_EntityIsPlayer(pPlayer) && (GetWeaponDisabledFlags(pPlayer) & 3) != 0)
 		return false;
-	if (pPlayer && AkimboBridge_IsAlthand(pWeapon)
+	if (pPlayer && ServerScript_EntityIsPlayer(pPlayer) && AkimboBridge_IsAlthand(pWeapon)
 		&& *reinterpret_cast<const int*>(reinterpret_cast<const uint8_t*>(pPlayer) + kPlayerContextActionOffset) == kContextActionZipline)
 		return false;
 	return true;
@@ -471,7 +552,11 @@ static bool InvokeGlobalClosure(const char* closureName, ScriptVariant_t* args, 
 		return false;
 	}
 
-	return g_pServerScript->ExecuteFunction(hFunc, args, nArgs, pReturn, nullptr) != SCRIPT_ERROR;
+	ScriptErrorGuard_s guard;
+	ScriptErrorGuard_Begin(guard);
+	const bool bStatusError = g_pServerScript->ExecuteFunction(hFunc, args, nArgs, pReturn, nullptr) == SCRIPT_ERROR;
+	const bool bPendingCleared = ScriptErrorGuard_End(guard);
+	return !bStatusError && !bPendingCleared;
 }
 
 bool AkimboBridge_IsAkimboWeapon(void* pWeapon)
@@ -552,6 +637,22 @@ int AkimboBridge_GetDisabledFromPlayerData(const void* pPlayerData)
 	return AkimboBridge_IsDisabled(pWeapon) ? 1 : 0;
 }
 
+int AkimboBridge_GetReloadStartedPairedFromPlayerData(const void* pPlayerData)
+{
+	if (!pPlayerData)
+		return 0;
+
+	void* const pWeapon = reinterpret_cast<void*>(
+		const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(pPlayerData) - kWeaponPlayerDataOffset));
+	const AkimboWeaponState* const st = s_akimboWeaponServer.Find(pWeapon);
+	return (st && st->reloadStartedPaired) ? 1 : 0;
+}
+
+bool AkimboBridge_AltHandUsesAttack(void)
+{
+	return s_altHandInputPatched;
+}
+
 uint32_t AkimboBridge_GetModBitfieldDisabled(const void* pWeapon)
 {
 	if (!pWeapon)
@@ -594,6 +695,15 @@ static bool IsOpticMod(void* pWeapon, const char* modName)
 	return strncmp(modName, "optic_", 6) == 0;
 }
 
+bool Weapon_GetFireInterval(void* pWeapon, float& interval)
+{
+	if (!pWeapon || !v_WeaponFireInterval)
+		return false;
+
+	interval = v_WeaponFireInterval(reinterpret_cast<__int64>(pWeapon));
+	return true;
+}
+
 int WeaponMods_FindBit(const void* pWeapon, const char* pszModName)
 {
 	if (!pWeapon || !pszModName || !v_WeaponInfoFindMod)
@@ -601,23 +711,15 @@ int WeaponMods_FindBit(const void* pWeapon, const char* pszModName)
 	void* const pInfo = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(pWeapon) + kWeaponInfoOffset);
 	if (!pInfo)
 		return -1;
-	unsigned int index = 0;
-	if (!v_WeaponInfoFindMod(pszModName, pInfo, &index) || index >= 32)
-		return -1;
-	return static_cast<int>(index);
+	return WeaponModsExt_FindFileIndex(pInfo, pszModName);
 }
 
 static int GetModBitIndex(void* pWeapon, const AkimboWeaponConfig& config, size_t txtIndex)
 {
 	void* const pInfo = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(pWeapon) + kWeaponInfoOffset);
 	if (v_WeaponInfoFindMod && pInfo)
-	{
-		unsigned int index = 0;
-		if (!v_WeaponInfoFindMod(config.modNames[txtIndex].c_str(), pInfo, &index) || index >= 32)
-			return -1;
-		return static_cast<int>(index);
-	}
-	return txtIndex < 32 ? static_cast<int>(txtIndex) : -1;
+		return WeaponModsExt_FindFileIndex(pInfo, config.modNames[txtIndex].c_str());
+	return txtIndex < WEAPON_MODS_FILE_WORDS * 32 ? static_cast<int>(txtIndex) : -1;
 }
 
 // Recalc the modded settings (masked) and push the mod bodygroups onto the
@@ -645,7 +747,7 @@ static void SetOpticModDisabledOne(void* pWeapon, bool disabled)
 
 	// Every optic the weapon can take is flagged, not just the one attached,
 	// so an optic picked up while dual wielding comes in disabled.
-	uint32_t bits = 0;
+	uint32_t fileBits[WEAPON_MODS_FILE_WORDS] = {};
 	if (disabled)
 	{
 		for (size_t i = 0; i < config.modNames.size(); ++i)
@@ -653,10 +755,12 @@ static void SetOpticModDisabledOne(void* pWeapon, bool disabled)
 			if (!IsOpticMod(pWeapon, config.modNames[i].c_str()))
 				continue;
 			const int bit = GetModBitIndex(pWeapon, config, i);
-			if (bit >= 0)
-				bits |= (1u << bit);
+			if (bit >= 0 && bit < WEAPON_MODS_FILE_WORDS * 32)
+				fileBits[bit / 32] |= 1u << (bit % 32);
 		}
 	}
+	const uint32_t bits = WeaponModsExt_MaskFromFileBits(
+		*reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(pWeapon) + kWeaponInfoOffset), fileBits);
 
 	AkimboWeaponState& st = s_akimboWeaponServer[pWeapon];
 	if (st.modBitfieldDisabled == bits)
@@ -694,12 +798,24 @@ static void* MirrorModPartner(void* pWeapon, const char* pszModName)
 	return other != pWeapon ? other : nullptr;
 }
 
+// Mods past the engine's slots are held by the weapon mod layer; the engine does not find them by name.
+static __int64 EngineAddMod(void* pWeapon, const char* pszModName)
+{
+	return WeaponModsExt_TrySetNamedMod(pWeapon, pszModName, true) ? 0 : v_WeaponAddMod(pWeapon, pszModName);
+}
+
+static void EngineRemoveMod(void* pWeapon, const char* pszModName)
+{
+	if (!WeaponModsExt_TrySetNamedMod(pWeapon, pszModName, false))
+		v_WeaponRemoveMod(pWeapon, pszModName);
+}
+
 static __int64 __fastcall Hook_WeaponAddMod(void* pWeapon, const char* pszModName)
 {
-	const __int64 result = v_WeaponAddMod(pWeapon, pszModName);
+	const __int64 result = EngineAddMod(pWeapon, pszModName);
 	if (void* const other = MirrorModPartner(pWeapon, pszModName))
 	{
-		v_WeaponAddMod(other, pszModName);
+		EngineAddMod(other, pszModName);
 		if (bridge_akimbo_diag.GetBool())
 			Msg(eDLL_T::SERVER, "[Akimbo] mod +%s weapon=%p -> partner=%p\n", pszModName, pWeapon, other);
 	}
@@ -708,10 +824,10 @@ static __int64 __fastcall Hook_WeaponAddMod(void* pWeapon, const char* pszModNam
 
 static void __fastcall Hook_WeaponRemoveMod(void* pWeapon, const char* pszModName)
 {
-	v_WeaponRemoveMod(pWeapon, pszModName);
+	EngineRemoveMod(pWeapon, pszModName);
 	if (void* const other = MirrorModPartner(pWeapon, pszModName))
 	{
-		v_WeaponRemoveMod(other, pszModName);
+		EngineRemoveMod(other, pszModName);
 		if (bridge_akimbo_diag.GetBool())
 			Msg(eDLL_T::SERVER, "[Akimbo] mod -%s weapon=%p -> partner=%p\n", pszModName, pWeapon, other);
 	}
@@ -722,14 +838,16 @@ static void SetState(void* pPlayer, int newState)
 	if (!pPlayer)
 		return;
 
-	void* const main = GetActive(pPlayer, 0);
-	const uint32_t mainHandle = main ? SDKEntityState_GetHandle(main).Raw() : 0xFFFFFFFFu;
-	AkimboPlayerState& plState = s_akimboPlayerServer[pPlayer];
-
 	// A swap between two akimbo pairs keeps the state number, but the new
 	// pair still needs its state mods and optic mask.
 	const int oldState = GetAkimboState(pPlayer);
-	if (oldState == newState && (newState == AKIMBO_STATE_NONE || plState.stateMain == mainHandle))
+	if (oldState == newState && newState == AKIMBO_STATE_NONE)
+		return;
+
+	void* const main = GetActive(pPlayer, 0);
+	const uint32_t mainHandle = main ? SDKEntityState_GetHandle(main).Raw() : 0xFFFFFFFFu;
+	AkimboPlayerState& plState = s_akimboPlayerServer[pPlayer];
+	if (oldState == newState && plState.stateMain == mainHandle)
 		return;
 	plState.stateMain = mainHandle;
 
@@ -827,10 +945,12 @@ void AkimboBridge_UpdateState(void* pPlayer)
 		return;
 
 	void* const other = AkimboBridge_IsAkimboWeapon(main) ? AkimboBridge_GetOtherWeapon(main) : nullptr;
+	const int preState = GetAkimboState(pPlayer);
+	if (!other && preState == AKIMBO_STATE_NONE)
+		return;
+
 	void* const alt = GetActive(pPlayer, 1);
 	const int flags = GetWeaponDisabledFlags(pPlayer) & 3;
-
-	const int preState = GetAkimboState(pPlayer);
 
 	if (!other)
 		SetState(pPlayer, AKIMBO_STATE_NONE);
@@ -1008,6 +1128,10 @@ static __int64 __fastcall Hook_ChargeAndPrimaryAttack(__int64 weapon, __int64 a2
 	}
 	if (althand != shouldAlt)
 		return 0;
+
+	void* const other = AkimboBridge_GetOtherWeapon(pWeapon);
+	if (other && !BurstInProgress(pWeapon))
+		SetWeaponField<uint8_t>(other, kWeaponPendingReloadOffset, 0);
 	SetBccI32(owner, offsetof(BCCExtendWire, m_akimboShouldAltFire), shouldAlt ? 0 : 1);
 
 	float readyBefore = 0.0f;
@@ -1015,8 +1139,176 @@ static __int64 __fastcall Hook_ChargeAndPrimaryAttack(__int64 weapon, __int64 a2
 
 	const __int64 result = v_ChargeAndPrimaryAttack(weapon, a2, a3);
 	if (result)
+	{
 		CouplePartnerAttackTime(pWeapon, readyBefore);
+		// The pair shares one burst: the partner's next shot continues this count.
+		if (other && WeaponField<int>(pWeapon, kWeaponBurstCountOffset) > 0)
+		{
+			SetWeaponField<int>(other, kWeaponBurstIndexOffset, WeaponField<int>(pWeapon, kWeaponBurstIndexOffset));
+			// The alt hand's turn comes after the main's, so it already sees this shot.
+			if (!althand)
+				WeaponShotCount_SetTurnActive(other, WeaponField<int>(other, kWeaponBurstIndexOffset) > 0);
+		}
+	}
 	return result;
+}
+
+// A dual-wield burst is driven by the main hand and alternates hands shot by
+// shot; the fire gate above picks which hand takes each round.
+static void __fastcall Hook_EndBurstFire(void* pWeapon);
+
+static char Akimbo_CheckForBurstFire(void* pWeapon)
+{
+	if (!bridge_akimbo.GetBool() || !pWeapon || !v_EndBurstFire || !v_HasAmmoForAttack)
+		return v_CheckForBurstFire(pWeapon);
+
+	void* const owner = GetOwner(pWeapon);
+	if (!owner || GetAkimboState(owner) != AKIMBO_STATE_ACTIVE)
+		return v_CheckForBurstFire(pWeapon);
+	if (AkimboBridge_IsAlthand(pWeapon))
+		return 0;
+	void* const other = AkimboBridge_GetOtherWeapon(pWeapon);
+	if (!other)
+		return v_CheckForBurstFire(pWeapon);
+
+	if ((!BurstInProgress(pWeapon) && !BurstInProgress(other))
+		|| (WeaponField<int>(pWeapon, kWeaponStateOffset) != kWeapStateAttack
+			&& WeaponField<int>(other, kWeaponStateOffset) != kWeapStateAttack))
+	{
+		SetWeaponField<int>(pWeapon, kWeaponBurstIndexOffset, 0);
+		return 0;
+	}
+
+	const auto canFire = [](void* w) {
+		return WeaponField<uint8_t>(w, kWeaponAllowEmptyFireOffset) != 0 || v_HasAmmoForAttack(w);
+	};
+	if (!canFire(pWeapon) && !canFire(other))
+	{
+		SetWeaponField<uint8_t>(pWeapon, kWeaponNeedsReloadCheckOffset, 1);
+		SetWeaponField<uint8_t>(pWeapon, kWeaponNeedsReloadCheckOffset + 1, 1);
+		Hook_EndBurstFire(pWeapon);
+		Hook_EndBurstFire(other);
+		return 0;
+	}
+
+	if (gpGlobals->curTime < fmaxf(WeaponField<float>(pWeapon, kWeaponNextReadyTimeOffset),
+		WeaponField<float>(pWeapon, kWeaponNextPrimaryAttackTimeOffset)))
+		return 0;
+
+	const int count = WeaponField<int>(pWeapon, kWeaponBurstCountOffset);
+	if (WeaponField<int>(pWeapon, kWeaponBurstIndexOffset) < count
+		&& !Hook_ChargeAndPrimaryAttack(reinterpret_cast<__int64>(pWeapon), 1, 0)
+		&& !Hook_ChargeAndPrimaryAttack(reinterpret_cast<__int64>(other), 1, 0))
+	{
+		Hook_EndBurstFire(pWeapon);
+		Hook_EndBurstFire(other);
+		return 0;
+	}
+
+	if (WeaponField<int>(pWeapon, kWeaponBurstIndexOffset) >= count)
+	{
+		Hook_EndBurstFire(pWeapon);
+		Hook_EndBurstFire(other);
+	}
+	return 1;
+}
+
+// An akimbo weapon out of its paired burst (one hand busy or stowed) times its shots from the
+// current command, never from the carried time of the previous shot. The paired burst carries it.
+// Every engine reader of the carried time needs the frame's shot count above 0.
+static void __fastcall Hook_WeaponStampShotClock(void* pWeapon)
+{
+	if (!bridge_akimbo.GetBool() || WeaponField<int>(pWeapon, kWeaponModBurstFireCountOffset) > 0
+		|| !AkimboBridge_IsAkimboWeapon(pWeapon))
+	{
+		v_WeaponStampShotClock(pWeapon);
+		return;
+	}
+	SetWeaponField<int>(pWeapon, kWeaponFrameShotCountOffset, 0);
+	SetWeaponField<float>(pWeapon, kWeaponAttackTimeThisFrameOffset, 0.0f);
+}
+
+// A caller keeps the command time in xmm3 across this call, so the hook is entered through a
+// thunk that saves every volatile register the engine body leaves alone.
+static void* Akimbo_BuildShotClockThunk(void)
+{
+	static const uint8_t s_head[] =
+	{
+		0x41, 0x52, 0x41, 0x53,             // push r10 ; push r11
+		0x48, 0x83, 0xEC, 0x68,             // sub rsp, 68h
+		0x0F, 0x11, 0x54, 0x24, 0x20,       // movups [rsp+20h], xmm2
+		0x0F, 0x11, 0x5C, 0x24, 0x30,       // movups [rsp+30h], xmm3
+		0x0F, 0x11, 0x64, 0x24, 0x40,       // movups [rsp+40h], xmm4
+		0x0F, 0x11, 0x6C, 0x24, 0x50,       // movups [rsp+50h], xmm5
+		0x48, 0xB8                          // mov rax, imm64
+	};
+	static const uint8_t s_tail[] =
+	{
+		0xFF, 0xD0,                         // call rax
+		0x0F, 0x10, 0x54, 0x24, 0x20,       // movups xmm2, [rsp+20h]
+		0x0F, 0x10, 0x5C, 0x24, 0x30,       // movups xmm3, [rsp+30h]
+		0x0F, 0x10, 0x64, 0x24, 0x40,       // movups xmm4, [rsp+40h]
+		0x0F, 0x10, 0x6C, 0x24, 0x50,       // movups xmm5, [rsp+50h]
+		0x48, 0x83, 0xC4, 0x68,             // add rsp, 68h
+		0x41, 0x5B, 0x41, 0x5A, 0xC3        // pop r11 ; pop r10 ; ret
+	};
+
+	uint8_t* const pThunk = static_cast<uint8_t*>(VirtualAlloc(nullptr, 128, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+	if (!pThunk)
+		return nullptr;
+	const uint64_t nHook = reinterpret_cast<uint64_t>(&Hook_WeaponStampShotClock);
+	memcpy(pThunk, s_head, sizeof(s_head));
+	memcpy(pThunk + sizeof(s_head), &nHook, sizeof(nHook));
+	memcpy(pThunk + sizeof(s_head) + sizeof(nHook), s_tail, sizeof(s_tail));
+	DWORD oldProtect = 0;
+	if (!VirtualProtect(pThunk, 128, PAGE_EXECUTE_READ, &oldProtect))
+		return nullptr;
+	FlushInstructionCache(GetCurrentProcess(), pThunk, 128);
+	return pThunk;
+}
+
+static char __fastcall Hook_CheckForBurstFire(void* pWeapon)
+{
+	const char bHandled = Akimbo_CheckForBurstFire(pWeapon);
+	if (bHandled)
+		WeaponShotCount_KeepCountThisFrame(pWeapon);
+	return bHandled;
+}
+
+static void __fastcall Hook_EndBurstFire(void* pWeapon)
+{
+	v_EndBurstFire(pWeapon);
+	WeaponShotCount_SetTurnActive(pWeapon, false);
+}
+
+// The pair reloads on the main hand's milestone and finishes a stage only once both hands are
+// ready. The engine frame reads the weapon's own fields, so the alt hand borrows the main's.
+bool AkimboBridge_BeginWeaponFrame(void* pWeapon, AkimboFrameMilestone_t& saved)
+{
+	if (!bridge_akimbo.GetBool() || !pWeapon || !AkimboBridge_IsAkimboWeapon(pWeapon))
+		return false;
+	void* const owner = GetOwner(pWeapon);
+	void* const other = owner && GetAkimboState(owner) == AKIMBO_STATE_ACTIVE ? AkimboBridge_GetOtherWeapon(pWeapon) : nullptr;
+	if (!other || other == pWeapon)
+		return false;
+
+	int* const pMilestone = reinterpret_cast<int*>(reinterpret_cast<uint8_t*>(pWeapon) + kWeaponReloadMilestoneOffset);
+	const int nPair = AkimboBridge_IsAlthand(pWeapon) ? WeaponField<int>(other, kWeaponReloadMilestoneOffset) : *pMilestone;
+	const bool bPartnerBusy = gpGlobals->curTime < WeaponField<float>(other, kWeaponNextReadyTimeOffset)
+		&& gpGlobals->curTime >= WeaponField<float>(pWeapon, kWeaponNextReadyTimeOffset);
+	saved.nOwn = *pMilestone;
+	saved.nBorrowed = bPartnerBusy ? 0 : nPair;
+	if (saved.nBorrowed == saved.nOwn)
+		return false;
+	*pMilestone = saved.nBorrowed;
+	return true;
+}
+
+void AkimboBridge_EndWeaponFrame(void* pWeapon, const AkimboFrameMilestone_t& saved)
+{
+	int* const pMilestone = reinterpret_cast<int*>(reinterpret_cast<uint8_t*>(pWeapon) + kWeaponReloadMilestoneOffset);
+	if (*pMilestone == saved.nBorrowed)
+		*pMilestone = saved.nOwn;
 }
 
 // The engine raise only runs on its immediate switch path; the SetActiveWeapon
@@ -1078,6 +1370,57 @@ static bool ResolveAkimboReloadActs(void)
 	else
 		Msg(eDLL_T::SERVER, "[Akimbo] akimbo reload activities %d..%d\n", s_reloadActTo[0], s_reloadActTo[kAkimboReloadActs - 1]);
 	return s_reloadActsOk;
+}
+
+// The engine times a reload from the weapon's reload settings, but only for the reload
+// activities it knows; the paired ones would run at raw clip length. Same rule as the client:
+// the full reload takes the setting, a late one the larger of its setting and what is left.
+static float __fastcall Hook_WeaponSequenceDuration(void* pWeapon, int nSequence)
+{
+	const float flEngine = v_WeaponSequenceDuration(pWeapon, nSequence);
+	if (!bridge_akimbo.GetBool() || !pWeapon || nSequence < 0 || !AkimboBridge_IsAkimboWeapon(pWeapon)
+		|| !ResolveAkimboReloadActs())
+		return flEngine;
+
+	const __int64 pStudioHdr = v_WeaponStudioHdr(pWeapon);
+	if (!pStudioHdr || flEngine <= 0.0f)
+		return flEngine;
+
+	const int nActivity = v_StudioSequenceActivity(pStudioHdr, nSequence, nullptr);
+	int nIndex = 0;
+	while (nIndex < kAkimboReloadActs && s_reloadActTo[nIndex] != nActivity)
+		++nIndex;
+	if (nIndex == kAkimboReloadActs)
+		return flEngine;
+
+	constexpr int nStages = kAkimboReloadActs / 2;
+	const uintptr_t nTimes = nIndex < nStages ? kWeaponReloadTimesOffset : kWeaponReloadEmptyTimesOffset;
+	const int nStage = nIndex % nStages;
+	const float flFull = WeaponField<float>(pWeapon, nTimes);
+	if (nStage == 0)
+		return flFull > 0.0f ? flFull : flEngine;
+
+	const float flSpent = fmaxf(0.0f, gpGlobals->curTime - WeaponField<float>(pWeapon, kWeaponFullReloadStartOffset));
+	const float flLeft = fmaxf(0.0f, flFull - flSpent);
+	const float flLate = WeaponField<float>(pWeapon, nTimes + nStage * sizeof(float));
+	return fmaxf(flLeft, flLate > 0.0f ? flLate : flEngine);
+}
+
+typedef char (__fastcall* WeaponDisabledHands_t)(void* pPlayer);
+static WeaponDisabledHands_t v_WeaponDisabledHands = nullptr;
+static constexpr char kDisabledHandMain = 1;
+static constexpr char kDisabledHandAlt = 2;
+
+// Climbs and slings take one hand. The dedi frees the main hand when an alt weapon is up;
+// the client frees the alt hand when both hands hold the akimbo pair. The other path to a
+// result of 1 is a burst running on the alt hand.
+static char __fastcall Hook_WeaponDisabledHands(void* pPlayer)
+{
+	const char nHands = v_WeaponDisabledHands(pPlayer);
+	if (nHands != kDisabledHandMain || !Bridge_ClientIsS30() || !AkimboBridge_IsDualWielding(pPlayer)
+		|| BurstInProgress(GetActive(pPlayer, 1)))
+		return nHands;
+	return kDisabledHandAlt;
 }
 
 static __int64 __fastcall Hook_WeaponTranslateActivity(__int64 weapon, unsigned int act)
@@ -1194,7 +1537,9 @@ static thread_local int s_fillDepth = 0;
 
 static void __fastcall Hook_FillClipAmmoFromStock(__int64 weapon, __int64 unused)
 {
+	const int clipBefore = WeaponClipProbe_GetClip(reinterpret_cast<void*>(weapon));
 	v_FillClipAmmoFromStock(weapon, unused);
+	WeaponClipProbe_OnFillClip(reinterpret_cast<void*>(weapon), clipBefore, _ReturnAddress());
 
 	if (!bridge_akimbo.GetBool() || !weapon || s_fillDepth > 0)
 		return;
@@ -1216,6 +1561,172 @@ static void __fastcall Hook_FillClipAmmoFromStock(__int64 weapon, __int64 unused
 
 	if (GetAkimboState(owner) == AKIMBO_STATE_ACTIVE)
 		BalanceClipAmmo(owner, pWeapon);
+}
+
+static constexpr uintptr_t kWeaponAmmoInClipOffset = 0x1224;
+static constexpr uintptr_t kWeaponClipSizeOffset = 0x1AC8; // modValues ammo_clip_size
+
+static thread_local int s_reloadDepth = 0;
+
+static char Akimbo_RunReload(void* pWeapon, const bool bPaired)
+{
+	const char bStarted = v_WeaponReload(reinterpret_cast<__int64>(pWeapon));
+	if (bStarted)
+	{
+		AkimboWeaponState& st = s_akimboWeaponServer[pWeapon];
+		if (st.reloadStartedPaired != bPaired)
+		{
+			st.reloadStartedPaired = bPaired;
+			MarkEntityEdictDirty(pWeapon);
+		}
+	}
+	return bStarted;
+}
+
+template <typename T>
+static T& WeaponFieldRef(void* pWeapon, uintptr_t off)
+{
+	return *reinterpret_cast<T*>(reinterpret_cast<uint8_t*>(pWeapon) + off);
+}
+
+// What a reload press writes on the pressed weapon alone, before it is accepted or refused.
+static void Akimbo_BeginReloadRequest(void* pWeapon, const void* pMain)
+{
+	SetWeaponField<uint8_t>(pWeapon, kWeaponPendingReloadOffset, 0);
+	SetWeaponField<uint8_t>(pWeapon, kWeaponReloadCanRestartOffset, 1);
+	SetWeaponField<uint8_t>(pWeapon, kWeaponReloadFireLockedOffset, 1);
+	if (!WeaponField<int>(pMain, kWeaponReloadMilestoneOffset) && !WeaponField<uint8_t>(pWeapon, kWeaponReloadEndRequiredOffset))
+		SetWeaponField<uint8_t>(pWeapon, kWeaponReloadStartedEmptyOffset, 0);
+}
+
+// One hand of a paired reload. The pair is empty only when both clips are, and the main
+// hand's milestone and empty flag decide the stage for both. The engine reload also repeats
+// the press writes on its own weapon; the client only clears the pending press here.
+static char Akimbo_RunPairedReload(void* pWeapon, const void* pMain, const bool bPairEmpty)
+{
+	int& nClip = WeaponFieldRef<int>(pWeapon, kWeaponAmmoInClipOffset);
+	int& nMilestone = WeaponFieldRef<int>(pWeapon, kWeaponReloadMilestoneOffset);
+	uint8_t& bPending = WeaponFieldRef<uint8_t>(pWeapon, kWeaponPendingReloadOffset);
+	uint8_t& bCanRestart = WeaponFieldRef<uint8_t>(pWeapon, kWeaponReloadCanRestartOffset);
+	uint8_t& bFireLocked = WeaponFieldRef<uint8_t>(pWeapon, kWeaponReloadFireLockedOffset);
+	uint8_t& bStartedEmpty = WeaponFieldRef<uint8_t>(pWeapon, kWeaponReloadStartedEmptyOffset);
+
+	const int nOwnMilestone = nMilestone;
+	const uint8_t bOwnPending = bPending;
+	const uint8_t bOwnCanRestart = bCanRestart;
+	const uint8_t bOwnFireLocked = bFireLocked;
+	const uint8_t bOwnStartedEmpty = bStartedEmpty;
+
+	const int nPairMilestone = WeaponField<int>(pMain, kWeaponReloadMilestoneOffset);
+	const uint8_t bPairStartedEmpty = WeaponField<uint8_t>(pMain, kWeaponReloadStartedEmptyOffset);
+	const bool bEmptyReload = bPairEmpty || (bPairStartedEmpty && nPairMilestone)
+		|| WeaponField<uint8_t>(pWeapon, kWeaponSemiAutoRechamberOffset);
+
+	const bool bMask = !bPairEmpty && nClip == 0;
+	if (bMask)
+		nClip = 1;
+	nMilestone = nPairMilestone;
+	bStartedEmpty = bPairStartedEmpty;
+
+	const char bStarted = Akimbo_RunReload(pWeapon, true);
+
+	if (bMask && nClip == 1)
+		nClip = 0;
+	nMilestone = nOwnMilestone;
+	if (!bStarted)
+		bPending = bOwnPending;
+	bCanRestart = bOwnCanRestart;
+	bFireLocked = bOwnFireLocked;
+	if (!bStarted || !bEmptyReload || !bStartedEmpty)
+		bStartedEmpty = bOwnStartedEmpty;
+	MarkEntityEdictDirty(pWeapon);
+	return bStarted;
+}
+
+// While ACTIVE a reload is a pair action: either hand reloads both, against the
+// shared clip, and only once the partner is ready. The left-hand akimbo clips
+// carry no foley, so a hand reloading alone is silent and desyncs the client.
+static char __fastcall Hook_WeaponReload(__int64 weapon)
+{
+	if (!bridge_akimbo.GetBool() || !weapon || s_reloadDepth > 0)
+		return v_WeaponReload(weapon);
+
+	void* const pWeapon = reinterpret_cast<void*>(weapon);
+	void* const owner = GetOwner(pWeapon);
+	if (!owner || !AkimboBridge_IsAkimboWeapon(pWeapon))
+		return v_WeaponReload(weapon);
+	void* const other = AkimboBridge_GetOtherWeapon(pWeapon);
+	if (GetAkimboState(owner) != AKIMBO_STATE_ACTIVE)
+	{
+		const char bStarted = Akimbo_RunReload(pWeapon, false);
+		// A fresh one-handed reload dates the partner's too, so raising it mid-reload continues from here.
+		if (bStarted && other && other != pWeapon && !WeaponField<int>(pWeapon, kWeaponReloadMilestoneOffset))
+			SetWeaponField<float>(other, kWeaponFullReloadStartOffset, gpGlobals->curTime);
+		return bStarted;
+	}
+	if (!other || other == pWeapon)
+		return v_WeaponReload(weapon);
+
+	void* const main = (GetActive(owner, 0) == pWeapon) ? pWeapon : other;
+	void* const alt = (main == pWeapon) ? other : pWeapon;
+
+	Akimbo_BeginReloadRequest(pWeapon, main);
+
+	const int clipSize = WeaponField<int>(main, kWeaponClipSizeOffset);
+	const int clipMain = WeaponField<int>(main, kWeaponAmmoInClipOffset);
+	const int clipAlt = WeaponField<int>(alt, kWeaponAmmoInClipOffset);
+	const bool sharedFull = clipSize > 0 && clipMain + clipAlt >= 2 * clipSize;
+	const bool partnerBusy = gpGlobals->curTime < WeaponField<float>(other, kWeaponNextReadyTimeOffset);
+	if (sharedFull || partnerBusy)
+	{
+		if (bridge_akimbo_diag.GetBool())
+			Msg(eDLL_T::SERVER, "[Akimbo] reload refused weapon=%p clips %d+%d/%d partnerBusy=%d\n",
+				pWeapon, clipMain, clipAlt, clipSize, partnerBusy ? 1 : 0);
+		return 0;
+	}
+
+	// The engine refuses a full clip, so no hand may sit full going in; the odd
+	// round goes to the alt hand, which then fires next.
+	BalanceClipAmmo(owner, main);
+	if (clipSize > 0 && WeaponField<int>(main, kWeaponAmmoInClipOffset) >= clipSize)
+	{
+		SetWeaponField<int>(main, kWeaponAmmoInClipOffset, clipSize - 1);
+		SetWeaponField<int>(alt, kWeaponAmmoInClipOffset, WeaponField<int>(alt, kWeaponAmmoInClipOffset) + 1);
+		SetBccI32(owner, offsetof(BCCExtendWire, m_akimboShouldAltFire), 1);
+	}
+
+	++s_reloadDepth;
+	const bool bPairEmpty = clipMain + clipAlt <= 0;
+	const char bPressed = Akimbo_RunPairedReload(pWeapon, main, bPairEmpty);
+	const char bPartner = Akimbo_RunPairedReload(other, main, bPairEmpty);
+	--s_reloadDepth;
+	const char bMain = (main == pWeapon) ? bPressed : bPartner;
+	const char bAlt = (main == pWeapon) ? bPartner : bPressed;
+
+	if (bridge_akimbo_diag.GetBool() || bMain != bAlt)
+		Msg(eDLL_T::SERVER, "[Akimbo] pair reload from %s: main=%d alt=%d clips %d+%d/%d\n",
+			pWeapon == main ? "main" : "alt", bMain, bAlt, clipMain, clipAlt, clipSize);
+	return (bMain || bAlt) ? 1 : 0;
+}
+
+// A reload milestone restarts the reload when the hands no longer match the clip it runs on.
+// The engine checks one-handed against two-handed; the pair going up or down counts as well.
+void AkimboBridge_OnReloadMilestone(void* pWeapon)
+{
+	if (!bridge_akimbo.GetBool() || !v_WeaponReload || !AkimboBridge_IsAkimboWeapon(pWeapon))
+		return;
+	void* const owner = GetOwner(pWeapon);
+	if (!owner)
+		return;
+
+	const AkimboWeaponState* const st = s_akimboWeaponServer.Find(pWeapon);
+	const bool bPaired = GetAkimboState(owner) == AKIMBO_STATE_ACTIVE;
+	if (!st || st->reloadStartedPaired == bPaired)
+		return;
+	const char bStarted = Hook_WeaponReload(reinterpret_cast<__int64>(pWeapon));
+	if (bridge_akimbo_diag.GetBool())
+		Msg(eDLL_T::SERVER, "[Akimbo] reload restart weapon=%p paired %d -> %d started=%d\n",
+			pWeapon, bPaired ? 0 : 1, bPaired ? 1 : 0, bStarted);
 }
 
 static thread_local int s_holsterDepth = 0;
@@ -1289,8 +1800,20 @@ void AkimboBridge_PostDeploy(void* pWeapon, void* pRedeploy)
 		return;
 
 	void* const owner = GetOwner(pWeapon);
-	if (owner)
-		AkimboBridge_UpdateState(owner);
+	if (!owner)
+		return;
+	AkimboBridge_UpdateState(owner);
+
+	// Deploy returns early once m_weapState is already raised, so the seated
+	// partner would keep the idle it latched; ask for the one-handed draw.
+	if (v_SetIdealWeaponActivity && GetActive(owner, 1) == pWeapon && AkimboBridge_IsAlthand(pWeapon))
+	{
+		static int s_nOneHandedDraw = -1;
+		if (s_nOneHandedDraw < 0)
+			s_nOneHandedDraw = FindActivityByName("ACT_VM_ONEHANDED_DRAW");
+		if (s_nOneHandedDraw >= 0)
+			v_SetIdealWeaponActivity(pWeapon, static_cast<unsigned int>(s_nOneHandedDraw));
+	}
 }
 
 bool AkimboBridge_CanActivateAlthand(void* pPlayer, void* pWeapon)
@@ -1319,7 +1842,7 @@ bool AkimboBridge_CanActivateAlthand(void* pPlayer, void* pWeapon)
 	return ok;
 }
 
-static bool Weapon_IsOffhand(const void* pWeapon)
+bool Weapon_IsOffhand(const void* pWeapon)
 {
 	const int fireMode = *reinterpret_cast<const int*>(
 		reinterpret_cast<const uint8_t*>(pWeapon) + kWeaponFireModeOffset);
@@ -1613,6 +2136,12 @@ static SQRESULT Script_GetAkimboState(HSQUIRRELVM v)
 	void* pPlayer = nullptr;
 	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)))
 		return SQ_ERROR;
+	if (!ServerScript_EntityIsPlayer(pPlayer))
+	{
+		Warning(eDLL_T::SERVER, "[Akimbo] GetAkimboState rejected non-player\n");
+		sq_pushinteger(v, AKIMBO_STATE_NONE);
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	}
 
 	sq_pushinteger(v, GetAkimboState(pPlayer));
 	SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
@@ -1623,8 +2152,18 @@ static SQRESULT Script_BalanceAkimboClipAmmo(HSQUIRRELVM v)
 	void* pPlayer = nullptr;
 	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)))
 		return SQ_ERROR;
+	if (!ServerScript_EntityIsPlayer(pPlayer))
+	{
+		Warning(eDLL_T::SERVER, "[Akimbo] BalanceAkimboClipAmmo rejected non-player\n");
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	}
 
 	void* const pWeapon = ServerScript_EntityPtrFromStackIdx(v, 2);
+	if (pWeapon && !DTExtend_EntityHasSendTable(pWeapon, "DT_WeaponX"))
+	{
+		Warning(eDLL_T::SERVER, "[Akimbo] BalanceAkimboClipAmmo rejected non-weapon\n");
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	}
 	BalanceClipAmmo(pPlayer, pWeapon);
 	SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 }
@@ -1691,9 +2230,16 @@ void AkimboBridge_LevelShutdown()
 void VAkimboBridge::GetAdr(void) const
 {
 	LogFunAdr("CWeaponX::TranslateWeaponActivity", v_WeaponTranslateActivity);
+	LogFunAdr("CWeaponX::Reload", v_WeaponReload);
+	LogFunAdr("CPlayer::WeaponDisabledHands", v_WeaponDisabledHands);
 	LogFunAdr("CWeaponX::ChargeAndPrimaryAttack", v_ChargeAndPrimaryAttack);
+	LogFunAdr("CWeaponX::CheckForBurstFire", v_CheckForBurstFire);
+	LogFunAdr("CWeaponX::EndBurstFire", v_EndBurstFire);
+	LogFunAdr("CWeaponX::StampShotClock", v_WeaponStampShotClock);
+	LogFunAdr("CWeaponX::HasAmmoAvailableForAttack", v_HasAmmoForAttack);
 	LogFunAdr("DualWieldPartnerRaise", v_DualWieldPartnerRaise);
 	LogFunAdr("CWeaponX::DeployWeapon", v_DeployWeapon);
+	LogFunAdr("CWeaponX::SetIdealWeaponActivity", v_SetIdealWeaponActivity);
 	LogFunAdr("CWeaponX::HolsterInternal", v_HolsterInternal);
 	LogFunAdr("Weapon_SwitchToOffhand", v_SwitchToOffhand);
 	LogFunAdr("CWeaponX::FillClipAmmoFromStock", v_FillClipAmmoFromStock);
@@ -1739,6 +2285,28 @@ void VAkimboBridge::GetFun(void) const
 		Warning(eDLL_T::SERVER,
 			"[Akimbo] CWeaponX::ChargeAndPrimaryAttack pattern unresolved -- fire gate disabled\n");
 
+	// Server twins: burst count/index at +0x155C/+0x1560, weapState at +0x1234.
+	const CMemory burstCheck = Module_FindPattern(g_GameDll,
+		"40 53 48 83 EC 20 83 B9 5C 15 00 00 00 48 8B D9 0F 8E ?? ?? ?? ?? 8B 81 60 15 00 00 83 F8 01 0F 8C ?? ?? ?? ?? 83 B9 34 12 00 00 09");
+	burstCheck.GetPtr(v_CheckForBurstFire);
+	if (burstCheck)
+		burstCheck.Offset(0x3E).FollowNearCall().GetPtr(v_HasAmmoForAttack);
+	Module_FindPattern(g_GameDll,
+		"40 53 48 83 EC 30 0F 29 74 24 20 48 8B D9 F3 0F 10 B1 F8 11 00 00 F3 0F 5F B1 FC 11 00 00 E8")
+		.GetPtr(v_EndBurstFire);
+	if (!v_CheckForBurstFire || !v_EndBurstFire || !v_HasAmmoForAttack)
+		Warning(eDLL_T::SERVER,
+			"[Akimbo] CWeaponX burst patterns unresolved -- dual-wield bursts fire twice from one hand\n");
+
+	Module_FindPattern(g_GameDll,
+		"83 B9 5C 15 00 00 00 4C 8B C1 7E 08 8B 81 60 15 00 00 EB 06 8B 81 64 15 00 00 89 81 BC 29 00 00")
+		.GetPtr(v_WeaponStampShotClock);
+	if (v_WeaponStampShotClock)
+		s_pShotClockThunk = Akimbo_BuildShotClockThunk();
+	if (!s_pShotClockThunk)
+		Warning(eDLL_T::SERVER,
+			"[Akimbo] CWeaponX shot clock unresolved -- akimbo shots are timed from the previous shot\n");
+
 	Module_FindPattern(g_GameDll,
 		"48 89 5C 24 10 55 56 57 48 83 EC 20 48 8B 01 48 8B F2 48 8B D9 FF 90 58 0A 00 00 44 0F B6 83 D9 16 00 00")
 		.GetPtr(v_DualWieldPartnerRaise);
@@ -1753,6 +2321,14 @@ void VAkimboBridge::GetFun(void) const
 	if (!v_DeployWeapon)
 		Warning(eDLL_T::SERVER,
 			"[Akimbo] CWeaponX::DeployWeapon pattern unresolved -- deploy cascade disabled\n");
+
+	// Server twin: studio model pointer at +0xFD8 (the client twin's offset differs).
+	Module_FindPattern(g_GameDll,
+		"48 89 5C 24 08 48 89 7C 24 10 55 48 8B EC 48 83 EC 70 48 83 B9 D8 0F 00 00 00")
+		.GetPtr(v_SetIdealWeaponActivity);
+	if (!v_SetIdealWeaponActivity)
+		Warning(eDLL_T::SERVER,
+			"[Akimbo] CWeaponX::SetIdealWeaponActivity unresolved -- partner keeps its latched idle after respawn\n");
 
 	Module_FindPattern(g_GameDll,
 		"48 89 5C 24 10 48 89 6C 24 18 56 48 83 EC 30 48 8B D9 0F B6 F2 8B 89 F0 11 00 00 8B C1 83 F9 FF")
@@ -1776,6 +2352,40 @@ void VAkimboBridge::GetFun(void) const
 	if (!v_FillClipAmmoFromStock)
 		Warning(eDLL_T::SERVER,
 			"[Akimbo] CWeaponX::FillClipAmmoFromStock pattern unresolved -- partner reload disabled\n");
+
+	// Server CWeaponX::Reload: clears m_pendingReloadAttempt at +0x1297 first.
+	Module_FindPattern(g_GameDll,
+		"40 57 48 83 EC 70 48 8B 05 ?? ?? ?? ?? 48 8B F9 F3 0F 10 81 08 17 00 00 0F 2F 40 10 76 08 B0 03")
+		.GetPtr(v_WeaponDisabledHands);
+	if (!v_WeaponDisabledHands)
+		Warning(eDLL_T::SERVER,
+			"[Akimbo] weapon-disabled hands pattern unresolved -- climbs put away the wrong akimbo hand\n");
+
+	Module_FindPattern(g_GameDll,
+		"40 53 57 48 83 EC 78 80 B9 97 12 00 00 00 48 8B D9 74 ?? 48 81 C1 58 12 00 00 48 8D 93 97 12 00 00")
+		.GetPtr(v_WeaponReload);
+	if (!v_WeaponReload)
+		Warning(eDLL_T::SERVER,
+			"[Akimbo] CWeaponX::Reload pattern unresolved -- akimbo hands reload one at a time\n");
+
+	// Sequence length after the weapon's own timing settings; its calls lead to the studio lookups.
+	Module_FindPattern(g_GameDll,
+		"48 89 5C 24 18 56 48 83 EC 60 48 63 F2 48 8B D9 E8 ?? ?? ?? ?? 48 85 C0 0F 84 ?? ?? ?? ?? 85 F6 0F 88")
+		.GetPtr(v_WeaponSequenceDuration);
+	if (v_WeaponSequenceDuration)
+	{
+		const CMemory duration(reinterpret_cast<uintptr_t>(v_WeaponSequenceDuration));
+		const CMemory hdrCall = duration.Offset(0x10);
+		const CMemory activityCall = duration.Offset(0x105);
+		if (hdrCall.CheckOpCodes({ 0xE8 }) && activityCall.CheckOpCodes({ 0xE8 }))
+		{
+			v_WeaponStudioHdr = hdrCall.FollowNearCall().RCast<WeaponStudioHdr_t>();
+			v_StudioSequenceActivity = activityCall.FollowNearCall().RCast<StudioSequenceActivity_t>();
+		}
+	}
+	if (!v_WeaponSequenceDuration || !v_WeaponStudioHdr || !v_StudioSequenceActivity)
+		Warning(eDLL_T::SERVER,
+			"[Akimbo] weapon sequence duration unresolved -- paired reloads run at raw clip length\n");
 
 	// Server CWeaponX::TranslateWeaponActivity (one-handed table). The call rel32
 	// stays literal: the client twin in the same binary is byte-identical otherwise.
@@ -1869,6 +2479,12 @@ void VAkimboBridge::Detour(const bool bAttach) const
 
 	if (v_ChargeAndPrimaryAttack)
 		DetourSetup(&v_ChargeAndPrimaryAttack, &Hook_ChargeAndPrimaryAttack, bAttach);
+	if (v_ChargeAndPrimaryAttack && v_CheckForBurstFire)
+		DetourSetup(&v_CheckForBurstFire, &Hook_CheckForBurstFire, bAttach);
+	if (v_EndBurstFire)
+		DetourSetup(&v_EndBurstFire, &Hook_EndBurstFire, bAttach);
+	if (v_WeaponStampShotClock && s_pShotClockThunk)
+		DetourSetup(&v_WeaponStampShotClock, reinterpret_cast<void (__fastcall*)(void*)>(s_pShotClockThunk), bAttach);
 	if (v_DualWieldPartnerRaise)
 		DetourSetup(&v_DualWieldPartnerRaise, &Hook_DualWieldPartnerRaise, bAttach);
 	if (v_SwitchToOffhand)
@@ -1877,6 +2493,12 @@ void VAkimboBridge::Detour(const bool bAttach) const
 		DetourSetup(&v_FillClipAmmoFromStock, &Hook_FillClipAmmoFromStock, bAttach);
 	if (v_WeaponTranslateActivity)
 		DetourSetup(&v_WeaponTranslateActivity, &Hook_WeaponTranslateActivity, bAttach);
+	if (v_WeaponSequenceDuration && v_WeaponStudioHdr && v_StudioSequenceActivity)
+		DetourSetup(&v_WeaponSequenceDuration, &Hook_WeaponSequenceDuration, bAttach);
+	if (v_WeaponReload)
+		DetourSetup(&v_WeaponReload, &Hook_WeaponReload, bAttach);
+	if (v_WeaponDisabledHands)
+		DetourSetup(&v_WeaponDisabledHands, &Hook_WeaponDisabledHands, bAttach);
 	if (v_WeaponAddMod)
 		DetourSetup(&v_WeaponAddMod, &Hook_WeaponAddMod, bAttach);
 	if (v_WeaponRemoveMod)

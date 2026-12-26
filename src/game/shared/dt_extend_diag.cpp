@@ -484,30 +484,67 @@ struct NativePropOffset_t
 	int         offset;
 };
 
-static NativePropOffset_t s_nativePropOffsets[64];
+static constexpr int kNativePropOffsetMax = 512;
+static NativePropOffset_t s_nativePropOffsets[kNativePropOffsetMax];
 static int s_nativePropOffsetCount = 0;
+// Movement, weapon frames and send proxies on the pack workers all land here.
+static SRWLOCK s_nativePropOffsetLock = SRWLOCK_INIT;
+
+static bool DTExtend_LookupNativePropOffset(const uintptr_t sc, const char* propName, int& outOffset)
+{
+	AcquireSRWLockShared(&s_nativePropOffsetLock);
+	bool bFound = false;
+	// Callers pass string literals, so the pointer pass hits after the first call.
+	// Both names are live strings; the fallback needs no readability probe.
+	for (int pass = 0; pass < 2 && !bFound; ++pass)
+	{
+		for (int i = 0; i < s_nativePropOffsetCount; ++i)
+		{
+			const NativePropOffset_t& e = s_nativePropOffsets[i];
+			if (e.serverClass != sc)
+				continue;
+			if (pass == 0 ? e.propName == propName : strcmp(e.propName, propName) == 0)
+			{
+				outOffset = e.offset;
+				bFound = true;
+				break;
+			}
+		}
+	}
+	ReleaseSRWLockShared(&s_nativePropOffsetLock);
+	return bFound;
+}
 
 int DTExtend_FindNativePropOffset(const void* pEntity, const char* propName)
 {
 	if (!pEntity || !propName || !*propName)
 		return -1;
 
+	// Callers hold a live entity; only the first lookup per class and prop walks
+	// the tables, so only that walk pays for the readability checks.
 	const uintptr_t ent = reinterpret_cast<uintptr_t>(pEntity);
-	if (!DTExtend_IsSafeToRead(reinterpret_cast<const void*>(ent + 0x50), sizeof(uintptr_t)))
+	const uintptr_t sc = *reinterpret_cast<const uintptr_t*>(ent + 0x50);
+	if (!sc)
 		return -1;
 
-	const uintptr_t sc = *reinterpret_cast<uintptr_t*>(ent + 0x50);
-	if (!sc || !DTExtend_IsSafeToRead(reinterpret_cast<const void*>(sc + 0x08), sizeof(uintptr_t)))
-		return -1;
+	int cached = -1;
+	if (DTExtend_LookupNativePropOffset(sc, propName, cached))
+		return cached;
 
-	// Callers pass string literals; pointer compare hits after the first call.
-	for (int i = 0; i < s_nativePropOffsetCount; ++i)
+	// Not a ServerClass: the caller handed in something other than an entity.
+	// Cache the miss too, or every call pays the readability check again.
+	if (!DTExtend_IsSafeToRead(reinterpret_cast<const void*>(sc + 0x08), sizeof(uintptr_t)))
 	{
-		if (s_nativePropOffsets[i].serverClass != sc)
-			continue;
-		if (s_nativePropOffsets[i].propName == propName ||
-			ExtendAudit_SafeStrEq(s_nativePropOffsets[i].propName, propName))
-			return s_nativePropOffsets[i].offset;
+		AcquireSRWLockExclusive(&s_nativePropOffsetLock);
+		if (s_nativePropOffsetCount < kNativePropOffsetMax)
+			s_nativePropOffsets[s_nativePropOffsetCount++] = { sc, propName, -1 };
+		ReleaseSRWLockExclusive(&s_nativePropOffsetLock);
+
+		static volatile LONG s_nBadClass = 0;
+		if (InterlockedIncrement(&s_nBadClass) <= 4)
+			Warning(eDLL_T::SERVER, "[PROP-OFF] '%s' looked up on %p whose +0x50 (%p) is not a ServerClass\n",
+				propName, pEntity, reinterpret_cast<void*>(sc));
+		return -1;
 	}
 
 	int result = -1;
@@ -527,13 +564,12 @@ int DTExtend_FindNativePropOffset(const void* pEntity, const char* propName)
 	{
 		const uintptr_t t = queue[qi];
 		const int tBase = base[qi];
-		if (!t || !DTExtend_IsSafeToRead(reinterpret_cast<const void*>(t), ST_NETTABLENAME + 8))
+		if (!t)
 			continue;
 
 		uint8_t* const props = *reinterpret_cast<uint8_t**>(t + ST_PROPS);
 		const int nProps = *reinterpret_cast<int*>(t + ST_NPROPS);
-		if (!props || nProps <= 0 || nProps > 4096 ||
-			!DTExtend_IsSafeToRead(props, static_cast<size_t>(nProps) * SP_SIZE))
+		if (!props || nProps <= 0 || nProps > 4096)
 			continue;
 
 		for (int i = 0; i < nProps; ++i)
@@ -559,7 +595,7 @@ int DTExtend_FindNativePropOffset(const void* pEntity, const char* propName)
 			}
 
 			const char* const vn = *reinterpret_cast<const char**>(p + SP_VARNAME);
-			if (!ExtendAudit_SafeStrEq(vn, propName))
+			if (!vn || strcmp(vn, propName) != 0)
 				continue;
 
 			const int off = tBase + *reinterpret_cast<int*>(p + SP_OFFSET);
@@ -578,15 +614,49 @@ int DTExtend_FindNativePropOffset(const void* pEntity, const char* propName)
 			"'not registered' below may be a truncated walk, not an absent prop\n",
 			kMaxTables, propName);
 
-	if (s_nativePropOffsetCount < 64)
+	AcquireSRWLockExclusive(&s_nativePropOffsetLock);
+	bool bInserted = false;
+	bool bFull = false;
+	int existing = -1;
+	for (int i = 0; i < s_nativePropOffsetCount; ++i)
 	{
-		NativePropOffset_t& slot = s_nativePropOffsets[s_nativePropOffsetCount++];
-		slot.serverClass = sc;
-		slot.propName    = propName;
-		slot.offset      = result;
+		if (s_nativePropOffsets[i].serverClass == sc && ExtendAudit_SafeStrEq(s_nativePropOffsets[i].propName, propName))
+		{
+			existing = i;
+			break;
+		}
+	}
+	if (existing < 0)
+	{
+		if (s_nativePropOffsetCount < kNativePropOffsetMax)
+		{
+			NativePropOffset_t& slot = s_nativePropOffsets[s_nativePropOffsetCount];
+			slot.serverClass = sc;
+			slot.propName    = propName;
+			slot.offset      = result;
+			++s_nativePropOffsetCount;
+			bInserted = true;
+		}
+		else
+			bFull = true;
+	}
+	ReleaseSRWLockExclusive(&s_nativePropOffsetLock);
 
+	if (bFull)
+	{
+		static bool s_bFullWarned = false;
+		if (!s_bFullWarned)
+		{
+			s_bFullWarned = true;
+			Warning(eDLL_T::SERVER, "[PROP-OFF] offset cache full (%d) -- '%s' walks the tables on every call\n",
+				kNativePropOffsetMax, propName);
+		}
+	}
+
+	if (bInserted)
+	{
 		const char* const rawName = *reinterpret_cast<const char* const*>(sc);
-		const char* const cn = DTExtend_IsSafeToRead(rawName, 96) ? rawName : "?";
+		const char* const cn = rawName ? rawName : "?";
 
 		if (result < 0)
 			Warning(eDLL_T::SERVER,
@@ -905,6 +975,9 @@ static bool SvSeqTable_TryDumpEdict(int idx, bool& outHadEntity, bool& outIsAnim
 	outIsAnimating = false;
 	outHasStudioHdr = false;
 
+	if (idx < 0 || idx >= SVSEQ_MAX_EDICTS)
+		return false;
+
 	if (!gpGlobals || !gpGlobals->m_pEdicts)
 		return false;
 
@@ -973,6 +1046,12 @@ static void CC_SvDumpSeqTable(const CCommand& args)
 	if (args.ArgC() >= 2)
 	{
 		const int idx = atoi(args[1]);
+		if (idx < 0 || idx >= SVSEQ_MAX_EDICTS)
+		{
+			Warning(eDLL_T::SERVER, "[SEQTABLE](sv) edict=%d out of range 0..%d\n",
+				idx, SVSEQ_MAX_EDICTS - 1);
+			return;
+		}
 		bool hadEntity = false, isAnimating = false, hasStudioHdr = false;
 		const bool dumped = SvSeqTable_TryDumpEdict(idx, hadEntity, isAnimating, hasStudioHdr);
 
@@ -1016,3 +1095,51 @@ static void CC_SvDumpSeqTable(const CCommand& args)
 static ConCommand sv_dump_seqtable("sv_dump_seqtable", CC_SvDumpSeqTable,
 	"Dump sequence tables (index->name) for all animating entities' unique models to the server log. Optional arg: edict index.",
 	FCVAR_DEVELOPMENTONLY);
+
+//-----------------------------------------------------------------------------
+// sv_dt_schema_dump: every cached SendTable and SendProp, in the client's
+// sdk_dt_dump format, for a dedi-vs-client schema diff.
+//-----------------------------------------------------------------------------
+static void CC_SvDtSchemaDump(const CCommand& args)
+{
+	const char* const pszPath = args.ArgC() > 1 ? args.Arg(1) : "platform/dedi_dt_schema.txt";
+	FILE* f = nullptr;
+	if (fopen_s(&f, pszPath, "w") || !f)
+	{
+		Warning(eDLL_T::SERVER, "[DT-SCHEMA] cannot open %s\n", pszPath);
+		return;
+	}
+	int nTables = 0;
+	for (int t = 0; t < s_cachedSendTableCount; ++t)
+	{
+		const uint8_t* const pTable = reinterpret_cast<const uint8_t*>(s_cachedSendTablePtrs[t]);
+		if (!ODP_IsReadable(pTable, ST_NETTABLENAME + 8))
+			continue;
+		const char* const pszTable = *reinterpret_cast<const char* const*>(pTable + ST_NETTABLENAME);
+		const uint8_t* const pProps = *reinterpret_cast<const uint8_t* const*>(pTable + ST_PROPS);
+		const int nProps = *reinterpret_cast<const int*>(pTable + ST_NPROPS);
+		if (nProps < 0 || nProps > 4096 || (nProps && !ODP_IsReadable(pProps, static_cast<size_t>(nProps) * SP_SIZE)))
+			continue;
+		fprintf(f, "table %s props %d\n", pszTable ? pszTable : "?", nProps);
+		for (int i = 0; i < nProps; ++i)
+		{
+			const uint8_t* const p = pProps + static_cast<size_t>(i) * SP_SIZE;
+			const char* const pszName = *reinterpret_cast<const char* const*>(p + SP_VARNAME);
+			const uint8_t* const pChild = *reinterpret_cast<const uint8_t* const*>(p + SP_CHILDTABLE);
+			const uint8_t* const pElem = *reinterpret_cast<const uint8_t* const*>(p + SP_ARRAYPROP);
+			const char* const pszChild = ODP_IsReadable(pChild, ST_NETTABLENAME + 8) ? *reinterpret_cast<const char* const*>(pChild + ST_NETTABLENAME) : nullptr;
+			fprintf(f, "  %-48s type %2d off 0x%05X bits %d flags 0x%08X count %d elemtype %d child %s\n",
+				pszName ? pszName : "?", *reinterpret_cast<const int*>(p + SP_TYPE),
+				*reinterpret_cast<const int*>(p + SP_OFFSET) & 0xFFFFF, *reinterpret_cast<const int*>(p + SP_NBITS),
+				*reinterpret_cast<const uint32_t*>(p + SP_FLAGS), *reinterpret_cast<const int*>(p + SP_NELEMENTS),
+				ODP_IsReadable(pElem, 4) ? *reinterpret_cast<const int*>(pElem + SP_TYPE) : -1, pszChild ? pszChild : "-");
+		}
+		++nTables;
+	}
+	fclose(f);
+	Msg(eDLL_T::SERVER, "[DT-SCHEMA] %d SendTables -> %s\n", nTables, pszPath);
+}
+
+static ConCommand sv_dt_schema_dump("sv_dt_schema_dump", CC_SvDtSchemaDump,
+	"Write every SendTable and SendProp to a file (default platform/dedi_dt_schema.txt).",
+	FCVAR_RELEASE);

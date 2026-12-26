@@ -15,8 +15,9 @@
 #include "public/tier0/memaddr.h"
 #include "thirdparty/detours/include/detours.h"
 #include "game/shared/dt_extend.h"
+#include "rtech/pak/string_table_grow.h" // kParticleEffectNamesSize
 #if defined(SDK_WIP)
-#include "game/server/portal/prop_portal.h"
+#include "slop/portal/server/prop_portal.h"
 #endif // SDK_WIP
 #include "game/shared/dt_extend_diag.h"
 #include "game/shared/dt_extend_system14.h"
@@ -25,11 +26,25 @@
 #include "game/shared/scriptnetdata_ext.h"
 #include "common/global.h" // host_timescale
 #include "game/server/consumable_inv.h"
+#include "game/server/bone_follower.h"
+#include "game/shared/activity_s3_to_s21.h" // Bridge_ClientIsS30
+#include "game/server/arsenal_prop.h"
+#include "game/server/sndc_s30_remap.h"
+#include "game/server/passives.h"
 #include "game/server/jetdrive.h"
+#include "game/server/hover_vehicle.h"
 #include "game/server/weapon_custom_activity.h"
 #include "game/server/player_launch.h"
 #include "game/server/trigger_gravity.h"
 #include "game/server/trigger_updraft.h"
+#include "game/server/breachable_glass.h"
+#include "game/server/weapon_shot_count.h"
+#include "game/server/weapon_deferred_stop.h"
+#include "game/server/dodge_rules.h"
+#include "game/server/wall_launch.h"
+#include "game/server/slip_touch_wire.h"
+#include "game/server/weapon_mods_wire.h"
+#include "game/server/class_mods_wire.h"
 #include "game/server/skyward.h"
 #include "game/server/track_entity.h"
 #include "game/server/zipline_extend_state.h"
@@ -40,6 +55,7 @@
 #include "game/shared/heap_canary.h"
 #include "game/shared/scriptnetdata_limits.h"
 #include "game/shared/deathfield_system.h"
+#include "game/server/jumppad_parity.h"
 #include "game/shared/offhand_slots_ext.h"
 #include "game/shared/activity_s3_to_s21.h"
 #include "game/shared/weapstate_s3_to_s21.h"
@@ -50,6 +66,7 @@
 #include "game/server/energize.h"
 #ifndef CLIENT_DLL
 #include "game/server/akimbo.h"
+#include "game/server/weapon_mods_ext.h"
 #endif
 #include "game/shared/globalnonrewind_vars.h"
 #include "engine/server/server.h"
@@ -98,6 +115,9 @@ static ConVar bridge_legacy_fix_parenttable("bridge_legacy_fix_parenttable", "1"
 
 const DTExtendProp s_extendProps[] = {
 
+	// The client stores a received selector unless it is 255 and hands it to Miles; 0xFFFF is "none".
+	{ "DT_ImportantOnEntSound", "m_selector", SendPropType::DPT_Int, 16, 1, 0.f, 0.f, 0, 2, nullptr },
+
 	// --- DT_BaseAnimating (2) ---
 	EI("DT_BaseAnimating", "m_animRelativeToGroundEnabled"),
 	// Int, not Int64: the S21 client's RecvProp is DPT_Int, 4 bytes, at entity +0xD5C -- an Int64 SendProp does not pair and the wire bits are discarded.
@@ -117,10 +137,14 @@ const DTExtendProp s_extendProps[] = {
 	EF("DT_BaseCombatCharacter", "m_playerOverheatValue"),
 	ET("DT_BaseCombatCharacter", "m_timeLastGeneratedPlayerOverheat"),
 	EI("DT_BaseCombatCharacter", "m_targetInfoPingValue"),
+	// The client reads shields here; the dedi keeps them on CBaseEntity (DT_BaseEntity).
+	EI("DT_BaseCombatCharacter", "m_shieldHealth"),
+	EI("DT_BaseCombatCharacter", "m_shieldHealthMax"),
 
-	// --- DT_BaseEntity (2) ---
+	// --- DT_BaseEntity (3) ---
 	EI("DT_BaseEntity", "m_wantsScopeHighlight"),
 	EI("DT_BaseEntity", "m_ignoreParentRotation"),
+	EI("DT_BaseEntity", "m_meleeResponseFlags"),
 
 	// --- DT_BaseGrenade (1) ---
 	EI("DT_BaseGrenade", "m_grenadeStatusFlags"),
@@ -194,13 +218,27 @@ const DTExtendProp s_extendProps[] = {
 	// Script-activated glide state the dedi player has no member for; the client cancels a glide whose activate reads 0.
 	EI("DT_LocalPlayerExclusive", "m_activateGlide"),
 	ET("DT_LocalPlayerExclusive", "m_glideUpwardsBoostEndTime"),
+	ET("DT_LocalPlayerExclusive", "m_slideGateDebounceExpireTime"),
+	// The client divides the boost thrust by a duration derived from it; zero next to a live end time is NaN.
+	EF("DT_LocalPlayerExclusive", "m_fallSpeedGlideMultiplier"),
 	EI("DT_LocalPlayerExclusive", "m_touchedGroundSinceLastGlide"),
 	// Jump-pad double-jump grant time; the client fires the grant callback once its clock passes it.
 	EF("DT_LocalPlayerExclusive", "m_timeShouldTryGivePlayerDoubleJump"),
+	// Mantle boost: the state the client predicts the climb exit from, and the last sampled view delta.
+	EI("DT_LocalPlayerExclusive", "m_mantleBoostState"),
+	EF("DT_LocalPlayerExclusive", "m_prevMantleAngleOffset"),
 
 	// --- DT_Local (2) --- dedi CPlayerLocalData has neither; the S21 client times the jetpack post effect and the glide engage debounce from them.
 	ET("DT_Local", "m_jetpackDeactivateTime"),
 	ET("DT_Local", "m_prevJumpPressTime"),
+	ET("DT_Local", "m_lastMantleBoostTime"),
+	// The S30 client predicts from these bits; the dedi derives them from its own state.
+	EI("DT_Local", "m_forceSlide"),
+	EI("DT_Local", "m_dodgedInAir"),
+	EI("DT_Local", "m_usedWallHighJump"),
+
+	// --- DT_CurrentData_LocalPlayer (1) --- the duck countdown the client restores before replaying commands.
+	EI("DT_CurrentData_LocalPlayer", "m_duckTransitionRemainderMsec"),
 
 	// --- DT_LootGrabber (4) --- Client offsets/widths: m_impactEffectColorID 5600 (1B), m_lootGrabberType 5602 (1B), m_lootBeingGrabbed 5608 (4B), m_lootGrabDist 5612 (float). m_lootGrabberType: IsVendingMachine == 1, IsLinkedBox == 2. m_minimapData deliberately absent -- CBaseEntity already sends it via nested DT_BaseEntity; re-declaring would double it.
 	EI("DT_LootGrabber", "m_impactEffectColorID"),
@@ -252,6 +290,10 @@ const DTExtendProp s_extendProps[] = {
 	EI("DT_Player", "m_bHasMatchAdminRole"),
 	EF("DT_Player", "m_bleedoutStartTime"),
 	EI("DT_Player", "m_communicationsAutoBlocked"),
+	EI("DT_Player", "m_movementDisabledCount"),
+	EI("DT_Player", "m_lastJumpWasWallHighJump"),
+	EI("DT_Player", "m_grappleFriendlyCustomMaterialIndex"),
+	EI("DT_Player", "m_grappleEnemyCustomMaterialIndex"),
 	EI("DT_Player", "m_crossPlayChat"),
 	EI("DT_Player", "m_crossPlayChatFriends"),
 	EI("DT_Player", "m_crossProgressionMigrated"),
@@ -265,7 +307,6 @@ const DTExtendProp s_extendProps[] = {
 	EI("DT_Player", "m_launcherAirControlActive"),
 	// The mantle-boost FSM state (0 idle, 1 invalid/hang, 3 failed, 4 boost).
 	// Server-authoritative: the client predicts the same FSM for feel, but the two evaluate an animation-derived sweet spot on independently advanced proxies, so borderline attempts can disagree.
-	EI("DT_Player", "m_mantleBoostState"),
 	EI("DT_Player", "m_playerSettingForHoldToSprint"),
 	EI("DT_Player", "m_playerSettingForStickySprintForward"),
 	EI("DT_Player", "m_playerVehicleCount"),
@@ -306,6 +347,8 @@ const DTExtendProp s_extendProps[] = {
 
 	// --- DT_PlayerDecoy (4) --- m_decoyVelocity belongs at slot anchor m_classModsActive+1 in S21's flat layout.
 	// EV_AFTER tells DTExtend_Apply to memmove it there post-append so the changed-prop index stream matches the S21 client without a per-class fix function. m_vecViewOffset.x/y/z are tail-appended as before; the zero-proxy gate in DTExtend_ShouldZeroProxyAppendedProp keeps them safe.
+	EI("DT_PlayerDecoy", "m_shieldHealth"),
+	EI("DT_PlayerDecoy", "m_shieldHealthMax"),
 	EF("DT_PlayerDecoy", "m_vecViewOffset.x"),
 	EF("DT_PlayerDecoy", "m_vecViewOffset.y"),
 	EF("DT_PlayerDecoy", "m_vecViewOffset.z"),
@@ -404,7 +447,9 @@ const DTExtendProp s_extendProps[] = {
 	// --- DT_VortexSphere (1) ---
 	EI("DT_VortexSphere", "m_iMaxHealth"),
 
-	// --- DT_WeaponX (21) ---
+	// --- DT_WeaponX (22) ---
+	// The S30 client binds it to its DT_ServerAnimationData field; value-proxied (weapon_deferred_stop.cpp).
+	EF("DT_WeaponX", "m_fireDeferredStopsStartTime"),
 	EI("DT_WeaponX", "m_curReactiveSkinKillCount"),
 	EI("DT_WeaponX", "m_curReactiveSkinKnockdownCount"),
 	EI("DT_WeaponX", "m_energizeState"),
@@ -436,11 +481,15 @@ const DTExtendProp s_extendProps[] = {
 	// --- DT_WeaponX_LocalWeaponData (1) --- S21 client RecvTable expects m_infiniteAmmoState between m_ammoInStockpile and m_lifetimeShots (s21_dt_schema.h).
 	// Value-proxied from the SDK sidecar (weapon_script_vars.cpp) -- NO entity-memory slot; see the value proxy below.
 	EI("DT_WeaponX_LocalWeaponData", "m_infiniteAmmoState"),
+	EI("DT_WeaponX_LocalWeaponData", "m_weaponIsActivelyFiring"),
 
 	// --- DT_WeaponPlayerData (1) --- the S21 Recv leaf lives only on this
 	// nested table (dest +0xE0); a flat DT_WeaponX leaf of the same name never
 	// pairs because CreateDecoders matches names per table.
 	EI("DT_WeaponPlayerData", "m_akimboDisabled"),
+	EI("DT_WeaponPlayerData", "m_segmentedAnimStartedAkimbo"),
+	EI("DT_WeaponPlayerData", "m_scriptInt1"),
+	ET("DT_WeaponPlayerData", "m_scriptTime1"),
 
 	// --- DT_Zipline (3) ---
 	EF("DT_Zipline", "m_ziplineMountReverseDistance"),
@@ -472,6 +521,21 @@ const DTFlagOverride s_flagOverrides[] = {
 	// Keyed on the dedi name (flag overrides run before the rename pass).
 	// Low 16 match the client's own 0x1.
 	{ "DT_Local",       "m_nDuckTransitionTimeMsecs", 0x1, true  },
+	// The dedi sends this as SPROP_NORMAL (0x10020, 11-bit truncation); the client predicts
+	// it at full precision and compares exactly, then replays the rest of the climb on the
+	// truncated basis. Full float, as m_traversalBegin/Mid/End already ship (0x10004, 32).
+	{ "DT_Player",      "m_traversalForwardDir", 0x10004, false },
+	// Stock prop is 10 bits over [0, 180] (0.176 step) against a 0.1 prediction tolerance.
+	// Full float, as the engine builds its other NOSCALE scalars (flags 0x4, nBits 0).
+	{ "DT_WeaponPlayerData", "m_moveSpread", 0x4, false },
+	// Stock prop is 10 bits over [0, 1]. Predicted entities (first-person proxy, view
+	// model) restore their pose from it before a repredict, so a 1/1023 step moves
+	// cycle-driven poses (traversal camera) off the server's by up to 5e-4 cycle.
+	{ "DT_ServerAnimationData", "m_animStartCycle", 0x4, false },
+	{ "DT_BaseViewModel",       "m_animStartCycle", 0x4, false },
+	// Stock prop is 12 bits over [0, 1]. The client steps it from the last received value,
+	// so the 1/4095 step puts the predicted traversal camera off the server's.
+	{ "DT_CurrentData_Player", "m_traversalAnimProgress", 0x10004, false },
 };
 constexpr int kNumFlagOverrides = sizeof(s_flagOverrides) / sizeof(s_flagOverrides[0]);
 
@@ -486,15 +550,17 @@ struct DTBitWidthOverride
 };
 // These props ship with SP_FLAGS == 0, i.e.
 // SIGNED, and the SIGN IS LOAD- BEARING: the S21 client keeps TWO particle index arrays and picks between them on the sign of the index -- positive is the networked ParticleEffectNames namespace, negative is client-local, indexed by ~idx.
-static constexpr int kEffectIndexBits = 13;
+// Derived from the table size (string_table_grow.h) so the wire width and the table cannot
+// disagree: 4096 entries took 13 bits, 8192 take 14.
+static constexpr int kEffectIndexBits = ParticleEffectIndexBits(kParticleEffectNamesSize);
 
 // DT_SoundData.m_networkTableID -- the sentinel width, not a capacity widening, and the reason every server sound was inaudible on the S21 client.
 // With miles_server_useSoundIDTable 0 the dedi does not put the Miles hash in the SoundIDs string table; it sends the full 64-bit hash in m_soundID and writes -1 into m_networkTableID to mean "no table row, use the hash".
 static constexpr int kSoundTableIdBits = 11;
 
-// Trigger types are BIT FLAGS on the S21 client -- jump pad 1, tesla trap 2, gravity lift 4, blackhole 8, mortar ring segment 16, gravity cannon 32.
-// dedi only ever had the first two, so both props that carry them ship 2 bits wide (max 3) and anything above a tesla trap is truncated away: a mortar-ring trigger arrives as 0, and an ignore mask of jumppad|gravitylift|blackhole (13) arrives as 1, so the client keeps predicting movement through lifts and blackholes. 6 bits carries the whole flag set and any mask over it.
-static constexpr int kTriggerTypeBits = 6;
+// Trigger types are BIT FLAGS on the client -- jump pad 1, tesla trap 2, gravity lift 4, blackhole 8, mortar ring segment 16, gravity cannon 32, slide gate 64 (S30).
+// dedi only ever had the first two, so both props that carry them ship 2 bits wide (max 3) and anything above a tesla trap is truncated away: a mortar-ring trigger arrives as 0, and an ignore mask of jumppad|gravitylift|blackhole (13) arrives as 1, so the client keeps predicting movement through lifts and blackholes. Seven bits carry the whole flag set and any mask over it.
+static constexpr int kTriggerTypeBits = 7;
 
 // DT_Local.predictableFlags is a BIT FIELD, and dedi only ever had the low six flags, so its prop ships 6 bits wide.
 // S21 uses eight, so bits 6-7 are dropped on the dedi's send and the client's predicted byte can never match the acked one -- a rebase on every command that sets either bit, ~10% of all of them.
@@ -507,11 +573,28 @@ static ConVar bridge_pflags_slots8("bridge_pflags_slots8", "1", FCVAR_RELEASE,
 
 static const DTBitWidthOverride s_bitWidthOverrides[] = {
 	{ "DT_Local",                          "predictableFlags", kPredictableFlagsBits, true },
+	{ "DT_PlayerVehicle",                  "m_vehicleType", 3, false },
+
+	// main | althand | utility (4); the stock 2-bit prop drops the utility hand, 7 arrives as 3.
+	{ "DT_BaseCombatCharacter",            "m_weaponDisabledFlags", 3, false },
+
+	// Pairs with the m_traversalForwardDir flag override.
+	{ "DT_Player",                         "m_traversalForwardDir", 32, false },
+
+	// The stock 16 bits drop PLAYER_FLAG_HUD_CONTROLS_FROZEN (0x20000).
+	{ "DT_Player",                         "m_playerFlags", 18, false },
+
+	// Pair with the m_animStartCycle flag overrides.
+	{ "DT_ServerAnimationData",            "m_animStartCycle", 32, false },
+	{ "DT_BaseViewModel",                  "m_animStartCycle", 32, false },
 
 	{ "DT_TEScriptParticleSystem",         "m_effectIndex", kEffectIndexBits, false },
 	{ "DT_TEScriptParticleSystemOnEntity", "m_effectIndex", kEffectIndexBits, false },
 
 	{ "DT_SoundData",                      "m_networkTableID", kSoundTableIdBits, false },
+
+	{ "DT_EffectData", "m_iImpactEffectTableIndex", ParticleEffectIndexBits(kImpactEffectTableNamesSize), false },
+	{ "DT_BaseAnimating", "m_nRagdollImpactFXTableId", ParticleEffectIndexBits(kImpactEffectTableNamesSize), false },
 
 	{ "DT_TriggerCylinderHeavy", "m_triggerType",                 kTriggerTypeBits, false },
 	{ "DT_BaseEntity",           "m_ignorePredictedTriggerFlags", kTriggerTypeBits, false },
@@ -542,6 +625,9 @@ static const DTBitWidthOverride s_bitWidthOverrides[] = {
 	{ "DT_WeaponX",               "m_holsterModelIndex",              14, false },
 	{ "DT_WeaponX",               "m_droppedModelIndex",              14, false },
 	{ "DT_WeaponPlayerData",      "m_customActivityAttachedModelIndex",14, false },
+
+	// Pairs with the m_moveSpread flag override.
+	{ "DT_WeaponPlayerData",      "m_moveSpread",                      0, false },
 };
 constexpr int kNumBitWidthOverrides = sizeof(s_bitWidthOverrides) / sizeof(s_bitWidthOverrides[0]);
 
@@ -1553,7 +1639,15 @@ static void __fastcall ConsumableInventory_WidenProxy(void* pProp, void* pStruct
 		}
 	}
 
-	*(uint32_t*)pOut = type | (count << 16);
+	uint64_t value = type | (count << 16);
+	if (count && s_ciElemStride > 0 && Bridge_ClientIsS30())
+	{
+		const int rel = off - s_ciElemBaseOff;
+		if (rel >= 0 && (rel % s_ciElemStride) == 0 && rel / s_ciElemStride < 32)
+			value |= static_cast<uint64_t>(ConsumableInv_GetFlagsByEnt(objectID, rel / s_ciElemStride)) << 32;
+	}
+
+	*(uint64_t*)pOut = value;
 }
 
 // 32 bracketed element names ("[0000]".."[0031]") matching the S21 client's recv
@@ -1655,12 +1749,17 @@ static void ConsumableInv_RetypeInTree(uintptr_t table, uintptr_t* seen, int& se
 	const char* tn = *(const char**)(table + ST_NETTABLENAME);
 	if (tn && strcmp(tn, "m_consumableInventory") == 0)
 	{
-		if (*(int*)(props + SP_NBITS) == 32) return;   // idempotent: already widened
+		if (*(uintptr_t*)(props + 0x60) == (uintptr_t)&ConsumableInventory_WidenProxy) return;   // idempotent
+		// The S30.1 client receives each slot as Int64 (type bits 0..15, count 16..31,
+		// flags 32..63), full 64 bits like the native Int64 props.
+		const bool bS30 = Bridge_ClientIsS30();
 		int converted = 0;
 		for (int j = 0; j < nProps && j < 32; ++j)
 		{
 			uint8_t* p = props + (uint64_t)j * SP_SIZE;
-			*(int*)(p + SP_NBITS)           = 32;
+			if (bS30)
+				*(int*)(p + SP_TYPE)        = 7;                  // DPT_Int64
+			*(int*)(p + SP_NBITS)           = bS30 ? 64 : 32;
 			*(const char**)(p + SP_VARNAME) = ModInv_ElemName(j);
 			*(int*)(p + SP_FLAGS)          |= 1;                  // SPROP_UNSIGNED
 			*(uintptr_t*)(p + 0x60)         = (uintptr_t)&ConsumableInventory_WidenProxy;
@@ -1774,6 +1873,12 @@ bool DTExtend_ShouldZeroProxyAppendedProp(const char* tableName, const char* pro
 		       strcmp(propName, "m_parentTurret") == 0;
 	}
 
+	if (strcmp(tableName, "DT_PlayerVehicle") == 0
+		|| strcmp(tableName, "DT_VehicleDriverExclusive") == 0)
+	{
+		return HoverVehicle_ValueProxyForProp(tableName, propName) == nullptr;
+	}
+
 	return false;
 }
 
@@ -1850,7 +1955,10 @@ struct LaunchOriginEntry
 	float     pos[3];  // captured launch position
 };
 static LaunchOriginEntry s_launchOrigins[256];
+// Pack workers serve this from the value proxy while ActivateEntity writes it on the frame thread.
+static SRWLOCK s_launchOriginLock = SRWLOCK_INIT;
 
+// Caller holds s_launchOriginLock.
 static LaunchOriginEntry* DTExtend_FindLaunchOrigin(uintptr_t entity)
 {
 	for (int i = 0; i < 256; ++i)
@@ -1859,15 +1967,45 @@ static LaunchOriginEntry* DTExtend_FindLaunchOrigin(uintptr_t entity)
 	return nullptr;
 }
 
+static bool DTExtend_CopyLaunchOrigin(uintptr_t entity, float outPos[3])
+{
+	if (!entity || !outPos)
+		return false;
+
+	AcquireSRWLockShared(&s_launchOriginLock);
+	const LaunchOriginEntry* e = DTExtend_FindLaunchOrigin(entity);
+	if (!e)
+	{
+		ReleaseSRWLockShared(&s_launchOriginLock);
+		return false;
+	}
+	memcpy(outPos, e->pos, 12);
+	ReleaseSRWLockShared(&s_launchOriginLock);
+	return true;
+}
+
 // Store (or refresh) the sidecar entry for `entity` with its CURRENT local origin.
 // Encode-path safe: no VirtualQuery -- pStruct/entity is the pack loop's live entity (same trust as native value proxies).
-static LaunchOriginEntry* DTExtend_StoreLaunchOrigin(uintptr_t entity)
+static bool DTExtend_StoreLaunchOrigin(uintptr_t entity, float outPos[3])
 {
-	if (!entity)
-		return nullptr;
+	if (!entity || !outPos)
+		return false;
 
 	const void* const src = reinterpret_cast<const void*>(entity + ENT_OFF_LOCALORIGIN);
+	float pos[3];
+	memcpy(pos, src, 12);
+	const uint32_t handle = SDKEntityState_GetHandle(reinterpret_cast<const void*>(entity)).Raw();
+
+	AcquireSRWLockExclusive(&s_launchOriginLock);
 	LaunchOriginEntry* e = DTExtend_FindLaunchOrigin(entity);
+	// A nonzero sample is the launch point. Another pack worker may have locked it
+	// after this caller observed zeros; do not overwrite that sample.
+	if (e && !LaunchOrigin_IsZero(e->pos))
+	{
+		memcpy(outPos, e->pos, 12);
+		ReleaseSRWLockExclusive(&s_launchOriginLock);
+		return true;
+	}
 	if (!e)
 		e = DTExtend_FindLaunchOrigin(0);
 	if (!e)
@@ -1890,50 +2028,52 @@ static LaunchOriginEntry* DTExtend_StoreLaunchOrigin(uintptr_t entity)
 	}
 	if (!e)
 	{
+		ReleaseSRWLockExclusive(&s_launchOriginLock);
 		static volatile LONG s_fullN = 0;
 		if (InterlockedIncrement(&s_fullN) <= 8)
 			Warning(eDLL_T::SERVER,
 				"[LAUNCH-ORIGIN] sidecar full (256 live) -- store refused\n");
-		return nullptr;
+		return false;
 	}
-	memcpy(e->pos, src, 12);
+	memcpy(e->pos, pos, 12);
 	e->ent = entity;
-	e->handle = SDKEntityState_GetHandle(reinterpret_cast<const void*>(entity)).Raw();
-	return e;
+	e->handle = handle;
+	memcpy(outPos, pos, 12);
+	ReleaseSRWLockExclusive(&s_launchOriginLock);
+	return true;
 }
 
-// Called from Hook_ActivateEntity for EVERY newly-activated entity (one-shot per spawn, not a hot path).
+static const char* DTExtend_LeafTableName(const uintptr_t entity)
+{
+	const uintptr_t serverClass = *reinterpret_cast<const uintptr_t*>(entity + 0x50);
+	const uintptr_t sendTable = serverClass ? *reinterpret_cast<const uintptr_t*>(serverClass + 0x08) : 0;
+	const char* const pszLeaf = sendTable ? *reinterpret_cast<const char* const*>(sendTable + ST_NETTABLENAME) : nullptr;
+	return pszLeaf ? pszLeaf : "?";
+}
+
+// Called from Hook_ActivateEntity for EVERY newly-activated entity.
 // Invalidates any stale sidecar entry for this pointer (allocator reuse across entity lifetimes), then captures the launch position if the entity's SendTable hierarchy includes DT_Projectile.
 static void DTExtend_CaptureLaunchOrigin(uintptr_t entity)
 {
 	if (!entity) return;
 
 	// Spawn/activate: preflight only (no outer SEH -- VEH-before-SEH on dedi).
+	AcquireSRWLockExclusive(&s_launchOriginLock);
 	if (LaunchOriginEntry* stale = DTExtend_FindLaunchOrigin(entity))
 		stale->ent = 0;
+	ReleaseSRWLockExclusive(&s_launchOriginLock);
 
-	if (!DTExtend_IsSafeToRead(reinterpret_cast<const void*>(entity + 0x50), 8)) return;
-	const uintptr_t serverClass = *reinterpret_cast<uintptr_t*>(entity + 0x50);
-	if (!serverClass || !DTExtend_IsSafeToRead(reinterpret_cast<const void*>(serverClass + 0x08), 8)) return;
-	const uintptr_t sendTable = *reinterpret_cast<uintptr_t*>(serverClass + 0x08);
-	if (!sendTable || !DTExtend_IsSafeToRead(reinterpret_cast<const void*>(sendTable + ST_NETTABLENAME), 8)) return;
-	const char* leafTable = *reinterpret_cast<const char**>(sendTable + ST_NETTABLENAME);
-	if (!leafTable) return;
+	// Membership is cached per ServerClass: every spawned entity passes here.
+	if (!DTExtend_EntityHasSendTable(reinterpret_cast<const void*>(entity), "DT_Projectile")) return;
 
-	const char* ancestors[12];
-	const int nAnc = DTExtend_CollectAncestorTables(leafTable, ancestors, 12);
-	bool isProjectile = false;
-	for (int a = 0; a < nAnc; ++a)
-		if (!strcmp(ancestors[a], "DT_Projectile")) { isProjectile = true; break; }
-	if (!isProjectile) return;
-
-	const LaunchOriginEntry* e = DTExtend_StoreLaunchOrigin(entity);
+	float pos[3];
+	const bool stored = DTExtend_StoreLaunchOrigin(entity, pos);
 	static volatile LONG s_capN = 0;
-	const LONG capN = (e && bridge_launch_origin_log.GetBool()) ? InterlockedIncrement(&s_capN) : 0;
+	const LONG capN = (stored && bridge_launch_origin_log.GetBool()) ? InterlockedIncrement(&s_capN) : 0;
 	if (capN >= 1 && capN <= 64)
 		Warning(eDLL_T::SERVER, "[LAUNCH-CAP] %s ent=%p origin=(%.1f %.1f %.1f)%s%s\n",
-			leafTable, reinterpret_cast<void*>(entity), e->pos[0], e->pos[1], e->pos[2],
-			LaunchOrigin_IsZero(e->pos) ? " PENDING (not positioned yet, proxy will retry)" : "",
+			DTExtend_LeafTableName(entity), reinterpret_cast<void*>(entity), pos[0], pos[1], pos[2],
+			LaunchOrigin_IsZero(pos) ? " PENDING (not positioned yet, proxy will retry)" : "",
 			capN == 64 ? " (further captures silenced)" : "");
 }
 
@@ -1949,36 +2089,36 @@ static void __fastcall LaunchOrigin_ValueProxy(void* /*pProp*/, void* pStruct,
 	if (!pStruct) return;
 
 	const uintptr_t entity = reinterpret_cast<uintptr_t>(pStruct);
-	const LaunchOriginEntry* e = DTExtend_FindLaunchOrigin(entity);
-	if (!e)
+	float pos[3];
+	if (!DTExtend_CopyLaunchOrigin(entity, pos))
 	{
-		e = DTExtend_StoreLaunchOrigin(entity);
+		const bool stored = DTExtend_StoreLaunchOrigin(entity, pos);
 		static volatile LONG s_lazyN = 0;
 		if (InterlockedIncrement(&s_lazyN) <= 16)
 			Warning(eDLL_T::SERVER, "[LAUNCH-ORIGIN] lazy capture ent=%p (activation hook missed it)%s\n",
-				reinterpret_cast<void*>(entity), e ? "" : " -- origin UNREADABLE, encoding 0");
-		if (!e) return;
+				reinterpret_cast<void*>(entity), stored ? "" : " -- origin UNREADABLE, encoding 0");
+		if (!stored) return;
 	}
-	else if (LaunchOrigin_IsZero(e->pos))
+	else if (LaunchOrigin_IsZero(pos))
 	{
 		// Activation caught the entity before the engine positioned it (live [LAUNCH-CAP] showed (0,0,0) captures).
 		// Re-sample the CURRENT m_localOrigin each encode until a real position appears, then that value stays locked in the sidecar as the launch point.
-		LaunchOriginEntry* fresh = DTExtend_StoreLaunchOrigin(entity);
-		if (fresh)
+		float fresh[3];
+		if (DTExtend_StoreLaunchOrigin(entity, fresh))
 		{
-			e = fresh;
+			memcpy(pos, fresh, 12);
 			// Print cap matches [LAUNCH-CAP]'s 64: a lower cap made healthy bolts
 			// read as "PENDING forever" once LOCK prints ran out while CAP continued.
 			static volatile LONG s_lockN = 0;
-			const LONG lockN = (!LaunchOrigin_IsZero(fresh->pos) && bridge_launch_origin_log.GetBool())
+			const LONG lockN = (!LaunchOrigin_IsZero(fresh) && bridge_launch_origin_log.GetBool())
 				? InterlockedIncrement(&s_lockN) : 0;
 			if (lockN >= 1 && lockN <= 64)
 				Warning(eDLL_T::SERVER, "[LAUNCH-LOCK] ent=%p origin=(%.1f %.1f %.1f)%s\n",
-					reinterpret_cast<void*>(entity), fresh->pos[0], fresh->pos[1], fresh->pos[2],
+					reinterpret_cast<void*>(entity), fresh[0], fresh[1], fresh[2],
 					lockN == 64 ? " (further locks silenced)" : "");
 		}
 	}
-	memcpy(pOut, e->pos, 12);
+	memcpy(pOut, pos, 12);
 }
 
 // DT_WeaponX_LocalWeaponData.m_infiniteAmmoState value proxy. pStruct = the weapon entity base (DT_WeaponX_LocalWeaponData's leaf prop offsets are weapon-relative, e.g. m_ammoInClip +4916).
@@ -1994,6 +2134,28 @@ static void __fastcall InfiniteAmmoState_ValueProxy(void* /*pProp*/, void* pStru
 
 	const int state = WeaponScriptVars_GetInfiniteAmmoState(pStruct);
 	*(int*)pOut = state;
+}
+
+// DT_WeaponX_LocalWeaponData.m_weaponIsActivelyFiring. pStruct = the weapon entity base.
+static void __fastcall WeaponIsActivelyFiring_ValueProxy(void* /*pProp*/, void* pStruct,
+	void* /*pData*/, void* pOut, int /*iElement*/, int /*objectID*/)
+{
+	if (!pOut) return;
+	*(uint64_t*)pOut       = 0;
+	*((uint64_t*)pOut + 1) = 0;
+	*((uint64_t*)pOut + 2) = 0;
+	*(int*)pOut = (pStruct && WeaponShotCount_PublishedActivelyFiring(pStruct)) ? 1 : 0;
+}
+
+// DT_WeaponX.m_fireDeferredStopsStartTime. pStruct = the weapon entity base.
+static void __fastcall FireDeferredStopsStartTime_ValueProxy(void* /*pProp*/, void* pStruct,
+	void* /*pData*/, void* pOut, int /*iElement*/, int /*objectID*/)
+{
+	if (!pOut) return;
+	*(uint64_t*)pOut       = 0;
+	*((uint64_t*)pOut + 1) = 0;
+	*((uint64_t*)pOut + 2) = 0;
+	*(float*)pOut = WeaponDeferredStop_GetTime(pStruct);
 }
 
 // [SCRIPTFLOAT0-WIRE] DT_WeaponX.m_scriptFloat0 value proxy. pStruct = the weapon entity base.
@@ -2020,6 +2182,39 @@ static void __fastcall AkimboDisabled_ValueProxy(void* /*pProp*/, void* pStruct,
 	*(uint64_t*)pOut = 0; *((uint64_t*)pOut + 1) = 0; *((uint64_t*)pOut + 2) = 0;
 	if (!pStruct) return;
 	*(int*)pOut = AkimboBridge_GetDisabledFromPlayerData(pStruct);
+}
+
+static void __fastcall SegmentedAnimStartedAkimbo_ValueProxy(void* /*pProp*/, void* pStruct,
+	void* /*pData*/, void* pOut, int /*iElement*/, int /*objectID*/)
+{
+	if (!pOut) return;
+	*(uint64_t*)pOut = 0; *((uint64_t*)pOut + 1) = 0; *((uint64_t*)pOut + 2) = 0;
+	if (!pStruct) return;
+	*(int*)pOut = AkimboBridge_GetReloadStartedPairedFromPlayerData(pStruct);
+}
+
+// DT_WeaponPlayerData leaves: pStruct is weapon+0x1258 (m_playerData).
+static void* WeaponPlayerData_Weapon(void* pStruct)
+{
+	constexpr ptrdiff_t kWeaponPlayerDataOffset = 0x1258;
+	void* const pWeapon = pStruct ? static_cast<uint8_t*>(pStruct) - kWeaponPlayerDataOffset : nullptr;
+	return (pWeapon && SDKEntityState_Resolve(SDKEntityState_GetHandle(pWeapon), ESide::Server) == pWeapon) ? pWeapon : nullptr;
+}
+
+static void __fastcall ScriptInt1_ValueProxy(void* /*pProp*/, void* pStruct,
+	void* /*pData*/, void* pOut, int /*iElement*/, int /*objectID*/)
+{
+	if (!pOut) return;
+	*(uint64_t*)pOut = 0; *((uint64_t*)pOut + 1) = 0; *((uint64_t*)pOut + 2) = 0;
+	*(int*)pOut = WeaponScriptVars_GetServerScriptInt1(WeaponPlayerData_Weapon(pStruct));
+}
+
+static void __fastcall ScriptTime1_ValueProxy(void* /*pProp*/, void* pStruct,
+	void* /*pData*/, void* pOut, int /*iElement*/, int /*objectID*/)
+{
+	if (!pOut) return;
+	*(uint64_t*)pOut = 0; *((uint64_t*)pOut + 1) = 0; *((uint64_t*)pOut + 2) = 0;
+	*(float*)pOut = WeaponScriptVars_GetServerScriptTime1(WeaponPlayerData_Weapon(pStruct));
 }
 
 // S21-only DT_WeaponX prop; dedi has no disabled-mod bitfield. The akimbo state
@@ -2525,6 +2720,8 @@ struct ItemFlavorGUIDEntry
 static constexpr int kItemFlavorGUIDCapacity = 2048;
 static ItemFlavorGUIDEntry s_itemFlavorGUIDs[kItemFlavorGUIDCapacity] = {};
 static int s_itemFlavorGUIDCount = 0;
+// Value proxy runs on pack workers; script setters and level shutdown run on the frame thread.
+static SRWLOCK s_itemFlavorLock = SRWLOCK_INIT;
 
 static uint32_t ItemFlavor_ReadSerial(const void* pEntity)
 {
@@ -2533,6 +2730,7 @@ static uint32_t ItemFlavor_ReadSerial(const void* pEntity)
 	return SDKEntityState_GetHandle(pEntity).Raw();
 }
 
+// Caller holds s_itemFlavorLock exclusive.
 static void ItemFlavor_RemoveAt(int idx)
 {
 	if (idx < 0 || idx >= s_itemFlavorGUIDCount)
@@ -2546,36 +2744,59 @@ bool DTExtend_ClearItemFlavorGUID(const void* pEntity)
 	if (!pEntity)
 		return false;
 	const uintptr_t e = reinterpret_cast<uintptr_t>(pEntity);
+	bool cleared = false;
+	AcquireSRWLockExclusive(&s_itemFlavorLock);
 	for (int i = 0; i < s_itemFlavorGUIDCount; ++i)
 	{
 		if (s_itemFlavorGUIDs[i].entity == e)
 		{
 			ItemFlavor_RemoveAt(i);
-			return true;
+			cleared = true;
+			break;
 		}
 	}
-	return false;
+	ReleaseSRWLockExclusive(&s_itemFlavorLock);
+	return cleared;
 }
 
 bool DTExtend_SetItemFlavorGUID(const void* pEntity, int64_t guid)
 {
 	if (!pEntity)
 		return false;
-	if (guid == 0)
+	// -1 is the script's ASSET_SETTINGS_UNIQUE_ID_INVALID; the client reads any nonzero GUID as a skin.
+	if (guid == 0 || guid == -1)
 		return DTExtend_ClearItemFlavorGUID(pEntity);
 
 	const uintptr_t e = reinterpret_cast<uintptr_t>(pEntity);
 	const uint32_t serial = ItemFlavor_ReadSerial(pEntity);
+	bool updated = false;
+	bool full = false;
+	AcquireSRWLockExclusive(&s_itemFlavorLock);
 	for (int i = 0; i < s_itemFlavorGUIDCount; ++i)
 	{
 		if (s_itemFlavorGUIDs[i].entity == e)
 		{
 			s_itemFlavorGUIDs[i].guid = guid;
 			s_itemFlavorGUIDs[i].serial = serial;
-			return true;
+			updated = true;
+			break;
 		}
 	}
-	if (s_itemFlavorGUIDCount >= kItemFlavorGUIDCapacity)
+	if (!updated)
+	{
+		if (s_itemFlavorGUIDCount >= kItemFlavorGUIDCapacity)
+			full = true;
+		else
+		{
+			s_itemFlavorGUIDs[s_itemFlavorGUIDCount].entity = e;
+			s_itemFlavorGUIDs[s_itemFlavorGUIDCount].serial = serial;
+			s_itemFlavorGUIDs[s_itemFlavorGUIDCount].guid   = guid;
+			++s_itemFlavorGUIDCount;
+			updated = true;
+		}
+	}
+	ReleaseSRWLockExclusive(&s_itemFlavorLock);
+	if (full)
 	{
 		static volatile LONG s_fullN = 0;
 		if (InterlockedIncrement(&s_fullN) <= 4)
@@ -2584,11 +2805,7 @@ bool DTExtend_SetItemFlavorGUID(const void* pEntity, int64_t guid)
 				kItemFlavorGUIDCapacity);
 		return false;
 	}
-	s_itemFlavorGUIDs[s_itemFlavorGUIDCount].entity = e;
-	s_itemFlavorGUIDs[s_itemFlavorGUIDCount].serial = serial;
-	s_itemFlavorGUIDs[s_itemFlavorGUIDCount].guid   = guid;
-	++s_itemFlavorGUIDCount;
-	return true;
+	return updated;
 }
 
 bool DTExtend_GetItemFlavorGUID(const void* pEntity, int64_t* outGuid)
@@ -2597,21 +2814,54 @@ bool DTExtend_GetItemFlavorGUID(const void* pEntity, int64_t* outGuid)
 		return false;
 	const uintptr_t e = reinterpret_cast<uintptr_t>(pEntity);
 	const uint32_t serial = ItemFlavor_ReadSerial(pEntity);
+	int state = 0;
+	int64_t guid = 0;
+	AcquireSRWLockShared(&s_itemFlavorLock);
 	for (int i = 0; i < s_itemFlavorGUIDCount; ++i)
 	{
 		if (s_itemFlavorGUIDs[i].entity != e)
 			continue;
 		// Pointer reused for a new entity -- drop the stale cosmetic identity.
 		if (s_itemFlavorGUIDs[i].serial != serial)
+			state = 2;
+		else
 		{
-			ItemFlavor_RemoveAt(i);
-			return false;
+			state = 1;
+			guid = s_itemFlavorGUIDs[i].guid;
 		}
+		break;
+	}
+	ReleaseSRWLockShared(&s_itemFlavorLock);
+	if (state == 1)
+	{
 		if (outGuid)
-			*outGuid = s_itemFlavorGUIDs[i].guid;
+			*outGuid = guid;
 		return true;
 	}
-	return false;
+	if (state != 2)
+		return false;
+
+	state = 0;
+	AcquireSRWLockExclusive(&s_itemFlavorLock);
+	for (int i = 0; i < s_itemFlavorGUIDCount; ++i)
+	{
+		if (s_itemFlavorGUIDs[i].entity != e)
+			continue;
+		if (s_itemFlavorGUIDs[i].serial != serial)
+			ItemFlavor_RemoveAt(i);
+		else
+		{
+			state = 1;
+			guid = s_itemFlavorGUIDs[i].guid;
+		}
+		break;
+	}
+	ReleaseSRWLockExclusive(&s_itemFlavorLock);
+	if (state != 1)
+		return false;
+	if (outGuid)
+		*outGuid = guid;
+	return true;
 }
 
 // [NATIVE-ROUTE] S21 declares these on a leaf table that dedi builds FLAT -- the
@@ -2702,6 +2952,8 @@ struct IgnoreParentRotEntry
 static constexpr int kIgnoreParentRotCapacity = 256;
 static IgnoreParentRotEntry s_ignoreParentRot[kIgnoreParentRotCapacity] = {};
 static int s_ignoreParentRotCount = 0;
+// Value proxy runs on pack workers; the script setter and level shutdown run on the frame thread.
+static SRWLOCK s_ignoreParentRotLock = SRWLOCK_INIT;
 
 static uint32_t IgnoreParentRot_ReadSerial(const void* pEntity)
 {
@@ -2710,6 +2962,7 @@ static uint32_t IgnoreParentRot_ReadSerial(const void* pEntity)
 	return SDKEntityState_GetHandle(pEntity).Raw();
 }
 
+// Caller holds s_ignoreParentRotLock exclusive.
 static void IgnoreParentRot_RemoveAt(int idx)
 {
 	if (idx < 0 || idx >= s_ignoreParentRotCount)
@@ -2725,38 +2978,47 @@ void DTExtend_SetIgnoreParentRotation(const void* pEntity, bool bIgnore)
 
 	const uintptr_t e = reinterpret_cast<uintptr_t>(pEntity);
 	const uint32_t serial = IgnoreParentRot_ReadSerial(pEntity);
+	bool full = false;
+	AcquireSRWLockExclusive(&s_ignoreParentRotLock);
+	int found = -1;
 	for (int i = 0; i < s_ignoreParentRotCount; ++i)
 	{
 		if (s_ignoreParentRot[i].entity == e)
 		{
-			if (!bIgnore)
-			{
-				IgnoreParentRot_RemoveAt(i);
-				return;
-			}
-			s_ignoreParentRot[i].serial = serial;
-			s_ignoreParentRot[i].ignore = true;
-			return;
+			found = i;
+			break;
 		}
 	}
-
-	if (!bIgnore)
-		return;
-
-	if (s_ignoreParentRotCount >= kIgnoreParentRotCapacity)
+	if (found >= 0)
 	{
-		static volatile LONG s_fullN = 0;
-		if (InterlockedIncrement(&s_fullN) <= 4)
-			Warning(eDLL_T::SERVER,
-				"[IGN-PARENT-ROT] sidecar full at %d entries -- write dropped\n",
-				kIgnoreParentRotCapacity);
-		return;
+		if (!bIgnore)
+			IgnoreParentRot_RemoveAt(found);
+		else
+		{
+			s_ignoreParentRot[found].serial = serial;
+			s_ignoreParentRot[found].ignore = true;
+		}
 	}
-
-	s_ignoreParentRot[s_ignoreParentRotCount].entity = e;
-	s_ignoreParentRot[s_ignoreParentRotCount].serial = serial;
-	s_ignoreParentRot[s_ignoreParentRotCount].ignore = true;
-	++s_ignoreParentRotCount;
+	else if (bIgnore)
+	{
+		if (s_ignoreParentRotCount >= kIgnoreParentRotCapacity)
+			full = true;
+		else
+		{
+			s_ignoreParentRot[s_ignoreParentRotCount].entity = e;
+			s_ignoreParentRot[s_ignoreParentRotCount].serial = serial;
+			s_ignoreParentRot[s_ignoreParentRotCount].ignore = true;
+			++s_ignoreParentRotCount;
+		}
+	}
+	ReleaseSRWLockExclusive(&s_ignoreParentRotLock);
+	if (!full)
+		return;
+	static volatile LONG s_fullN = 0;
+	if (InterlockedIncrement(&s_fullN) <= 4)
+		Warning(eDLL_T::SERVER,
+			"[IGN-PARENT-ROT] sidecar full at %d entries -- write dropped\n",
+			kIgnoreParentRotCapacity);
 }
 
 bool DTExtend_GetIgnoreParentRotation(const void* pEntity)
@@ -2766,18 +3028,139 @@ bool DTExtend_GetIgnoreParentRotation(const void* pEntity)
 
 	const uintptr_t e = reinterpret_cast<uintptr_t>(pEntity);
 	const uint32_t serial = IgnoreParentRot_ReadSerial(pEntity);
+	int state = 0;
+	bool ignore = false;
+	AcquireSRWLockShared(&s_ignoreParentRotLock);
 	for (int i = 0; i < s_ignoreParentRotCount; ++i)
 	{
 		if (s_ignoreParentRot[i].entity != e)
 			continue;
 		if (s_ignoreParentRot[i].serial != serial)
+			state = 2;
+		else
 		{
-			IgnoreParentRot_RemoveAt(i);
-			return false;
+			state = 1;
+			ignore = s_ignoreParentRot[i].ignore;
 		}
-		return s_ignoreParentRot[i].ignore;
+		break;
 	}
-	return false;
+	ReleaseSRWLockShared(&s_ignoreParentRotLock);
+	if (state != 2)
+		return state == 1 && ignore;
+
+	state = 0;
+	ignore = false;
+	AcquireSRWLockExclusive(&s_ignoreParentRotLock);
+	for (int i = 0; i < s_ignoreParentRotCount; ++i)
+	{
+		if (s_ignoreParentRot[i].entity != e)
+			continue;
+		if (s_ignoreParentRot[i].serial != serial)
+			IgnoreParentRot_RemoveAt(i);
+		else
+		{
+			state = 1;
+			ignore = s_ignoreParentRot[i].ignore;
+		}
+		break;
+	}
+	ReleaseSRWLockExclusive(&s_ignoreParentRotLock);
+	return state == 1 && ignore;
+}
+
+// The client reads its melee target flags from m_meleeResponseFlags
+// (1 can be meleed, 2 by owner, 4 ignores friendly melee); the dedi keeps the
+// first two in m_networkedFlags and has no friendly-melee opt-out.
+static constexpr ptrdiff_t kNetworkedFlagsOffset      = 0xD8;
+static constexpr int       kNetFlagCanBeMeleed        = 0x01000000;
+static constexpr int       kNetFlagCanBeMeleedByOwner = 0x40000000;
+
+static void __fastcall MeleeResponseFlags_ValueProxy(void* /*pProp*/, void* pStruct,
+	void* /*pData*/, void* pOut, int /*iElement*/, int /*objectID*/)
+{
+	if (!pOut) return;
+	*reinterpret_cast<int32_t*>(pOut) = 0;
+	if (!pStruct) return;
+
+	const int nFlags = *reinterpret_cast<const int*>(static_cast<const uint8_t*>(pStruct) + kNetworkedFlagsOffset);
+	*reinterpret_cast<int32_t*>(pOut) = ((nFlags & kNetFlagCanBeMeleed) ? 1 : 0)
+		| ((nFlags & kNetFlagCanBeMeleedByOwner) ? 2 : 0);
+}
+
+// Attachment ids are 1-based on both engines (0 = none), but the dedi clears a
+// custom activity's attached model to -1 where the S30 client clears it to 0, so
+// every clear arrived as 0xFF against a predicted 0.
+static ConVar bridge_custom_act_attach_none("bridge_custom_act_attach_none", "1", FCVAR_RELEASE,
+	"S30: send the cleared m_customActivityAttachedModelAttachmentId as 0 (the client's "
+	"'none') instead of the dedi's -1. 0 = raw dedi value.");
+
+uint8_t* DTExtend_FindTableByName(const char* name);
+static uint8_t* DTExtend_FindPropRecursive(uint8_t* table, const char* propName, int depth);
+static int s_customActAttachXlatLogs = 0;
+static DTExtendProxyFn s_pfnCustomActAttachNative = nullptr;
+
+// The prop has no native proxy (the encoder reads the int directly), so read it here.
+static void __fastcall CustomActAttachmentId_XlatProxy(void* pProp, void* pStruct,
+	void* pData, void* pOut, int iElement, int objectID)
+{
+	if (!pOut) return;
+	int v = 0;
+	if (s_pfnCustomActAttachNative)
+	{
+		s_pfnCustomActAttachNative(pProp, pStruct, pData, pOut, iElement, objectID);
+		v = *reinterpret_cast<int32_t*>(pOut);
+	}
+	else if (pData)
+		v = *reinterpret_cast<const int32_t*>(pData);
+	const int nBits = pProp ? *reinterpret_cast<const int*>(static_cast<const uint8_t*>(pProp) + SP_NBITS) : 32;
+	if (nBits > 0 && nBits < 32 && v == (1 << nBits) - 1)
+		v = -1; // an unsigned prop's -1
+	if (v < 0 && bridge_custom_act_attach_none.GetBool() && Bridge_ClientIsS30())
+	{
+		if (s_customActAttachXlatLogs < 4)
+		{
+			++s_customActAttachXlatLogs;
+			Msg(eDLL_T::ENGINE, "[CUSTACT-ATTACH] sent cleared attachment %d as 0 (S30 none)\n", v);
+		}
+		v = 0;
+	}
+	*reinterpret_cast<int32_t*>(pOut) = v;
+}
+
+// After DTExtend_RenameProps (the leaf may carry either name) and before precalc,
+// so flattened copies inherit the proxy.
+static void DTExtend_ApplyCustomActAttachmentProxy()
+{
+	static bool s_applied = false;
+	if (s_applied) return;
+	s_applied = true;
+
+	int installed = 0;
+	uint8_t* const table = DTExtend_FindTableByName("DT_WeaponPlayerData");
+	static const char* const kNames[] = { "m_customActivityAttachedModelAttachmentId", "m_customActivityAttachedModelAttachmentIndex" };
+	for (const char* const pszName : kNames)
+	{
+		uint8_t* const p = table ? DTExtend_FindPropRecursive(table, pszName, 0) : nullptr;
+		if (!p)
+			continue;
+		const int nType = *reinterpret_cast<int*>(p + SP_TYPE);
+		const DTExtendProxyFn pfnNative = *reinterpret_cast<DTExtendProxyFn*>(p + 0x60);
+		if (nType != 0 || pfnNative == &CustomActAttachmentId_XlatProxy)
+		{
+			Warning(eDLL_T::ENGINE, "[CUSTACT-ATTACH] %s skipped (type %d, proxy %p)\n",
+				pszName, nType, reinterpret_cast<void*>(pfnNative));
+			continue;
+		}
+		s_pfnCustomActAttachNative = pfnNative;
+		*reinterpret_cast<uintptr_t*>(p + 0x60) = reinterpret_cast<uintptr_t>(&CustomActAttachmentId_XlatProxy);
+		++installed;
+		Msg(eDLL_T::ENGINE, "[CUSTACT-ATTACH] DT_WeaponPlayerData.%s -> none-as-0 proxy installed (%d bits)\n",
+			pszName, *reinterpret_cast<int*>(p + SP_NBITS));
+		break;
+	}
+	if (installed == 0)
+		Warning(eDLL_T::ENGINE, "[CUSTACT-ATTACH] no m_customActivityAttachedModelAttachmentId leaf found -- "
+			"cleared attachments still reach the S30 client as 0xFF\n");
 }
 
 static void __fastcall IgnoreParentRotation_ValueProxy(void* /*pProp*/, void* pStruct,
@@ -2899,7 +3282,7 @@ static void __fastcall AnimRelativeToGround_ValueProxy(void* /*pProp*/, void* pS
 
 	// Scripted-anim start zeroes collision; a stale sidecar must not keep publishing 1.
 	const uint8_t* pCollision = reinterpret_cast<const uint8_t*>(pStruct) + ENT_OFF_ANIM_COLLISION_ENABLED;
-	if (!DTExtend_IsSafeToRead(pCollision, sizeof(uint8_t)) || *pCollision == 0)
+	if (*pCollision == 0)
 		return;
 
 	*reinterpret_cast<int32_t*>(pOut) = 1;
@@ -2950,6 +3333,37 @@ static int ScopeHighlight_NativeOffset(void)
 	return s_off;
 }
 
+// The proxy runs for every entity in every pack, on the pack worker threads, so
+// the DT_DynamicProp answer is cached per ServerClass: slot = class | 2 | isProp.
+static bool ScopeHighlight_IsDynamicProp(const void* pEntity)
+{
+	constexpr int kSlots = 1024;
+	static volatile LONG64 s_classes[kSlots];
+
+	const uintptr_t serverClass = *reinterpret_cast<const uintptr_t*>(
+		reinterpret_cast<uintptr_t>(pEntity) + 0x50);
+	if (!serverClass)
+		return false;
+
+	const uint32_t start = static_cast<uint32_t>((serverClass >> 4) * 0x9E3779B1u) & (kSlots - 1);
+	for (int probe = 0; probe < kSlots; ++probe)
+	{
+		volatile LONG64* const slot = &s_classes[(start + probe) & (kSlots - 1)];
+		const uintptr_t v = static_cast<uintptr_t>(*slot);
+		if (!v)
+		{
+			const bool isProp = DTExtend_EntityHasSendTable(pEntity, "DT_DynamicProp");
+			InterlockedCompareExchange64(slot, static_cast<LONG64>(serverClass | 2 | (isProp ? 1 : 0)), 0);
+			return isProp;
+		}
+		if ((v & ~uintptr_t(3)) == serverClass)
+			return (v & 1) != 0;
+	}
+	return DTExtend_EntityHasSendTable(pEntity, "DT_DynamicProp");
+}
+
+// pStruct is the live entity being packed, and off is the native DT_DynamicProp
+// field, so the read stays inside the entity once the class check passes.
 static void __fastcall WantsScopeHighlight_ValueProxy(void* /*pProp*/, void* pStruct,
 	void* /*pData*/, void* pOut, int /*iElement*/, int /*objectID*/)
 {
@@ -2958,16 +3372,10 @@ static void __fastcall WantsScopeHighlight_ValueProxy(void* /*pProp*/, void* pSt
 	if (!pStruct) return;
 
 	const int off = ScopeHighlight_NativeOffset();
-	if (off < 0 || !DTExtend_EntityHasSendTable(pStruct, "DT_DynamicProp"))
+	if (off < 0 || !ScopeHighlight_IsDynamicProp(pStruct))
 		return;
 
-	// Byte-sized bool: the native prop and its neighbour sit at consecutive
-	// entity offsets (0x12F3 / 0x12F4 on the server half of this build).
-	const uintptr_t field = reinterpret_cast<uintptr_t>(pStruct) + off;
-	if (!DTExtend_IsSafeToRead(reinterpret_cast<const void*>(field), sizeof(uint8_t)))
-		return;
-
-	*reinterpret_cast<int32_t*>(pOut) = *reinterpret_cast<const uint8_t*>(field) ? 1 : 0;
+	*reinterpret_cast<int32_t*>(pOut) = *(reinterpret_cast<const uint8_t*>(pStruct) + off) ? 1 : 0;
 }
 
 static void PlayerExtend_EmitPlayer(void* pStruct, void* pOut, size_t fieldOff, size_t fieldBytes)
@@ -3043,10 +3451,8 @@ static int32_t Player_NativeVehicleHandle(const void* pStruct)
 {
 	if (!pStruct)
 		return -1;
-	const void* field = static_cast<const char*>(pStruct) + kPlayerVehicleHandleOff;
-	if (!DTExtend_IsSafeToRead(field, sizeof(int32_t)))
-		return -1;
-	return *static_cast<const int32_t*>(field);
+	// Send proxies are handed the live entity being packed.
+	return *reinterpret_cast<const int32_t*>(static_cast<const char*>(pStruct) + kPlayerVehicleHandleOff);
 }
 
 static void __fastcall PxPlayerVehicleDriven_ValueProxy(void* /*pProp*/, void* pStruct,
@@ -3109,6 +3515,9 @@ PX_WIRE_PROXY(PxSkywardDeployEndTime_ValueProxy, m_skywardDeployEndTime)
 PX_WIRE_PROXY(PxSkywardDeploySpeed_ValueProxy, m_skywardDeploySpeed)
 PX_WIRE_PROXY(PxActivateGlide_ValueProxy, m_activateGlide)
 PX_WIRE_PROXY(PxGlideUpwardsBoostEndTime_ValueProxy, m_glideUpwardsBoostEndTime)
+PX_WIRE_PROXY(PxSlideGateDebounceExpireTime_ValueProxy, m_slideGateDebounceExpireTime)
+PX_WIRE_PROXY(PxFallSpeedGlideMultiplier_ValueProxy, m_fallSpeedGlideMultiplier)
+PX_WIRE_PROXY(PxPrevMantleAngleOffset_ValueProxy, m_prevMantleAngleOffset)
 PX_WIRE_PROXY(PxTouchedGroundSinceLastGlide_ValueProxy, m_touchedGroundSinceLastGlide)
 PX_WIRE_PROXY(PxSkywardOffsetSpeed_ValueProxy, m_skywardOffsetSpeed)
 PX_WIRE_PROXY(PxSkywardDeployStartPos_ValueProxy, m_skywardDeployStartPos)
@@ -3161,6 +3570,10 @@ static void __fastcall PxTimeShouldTryGivePlayerDoubleJump_ValueProxy(void* /*pP
 static const struct { const char* propName; DTExtendProxyFn proxy; } s_glideExclusiveWireProxies[] = {
 	{ "m_activateGlide",                &PxActivateGlide_ValueProxy },
 	{ "m_glideUpwardsBoostEndTime",     &PxGlideUpwardsBoostEndTime_ValueProxy },
+	{ "m_slideGateDebounceExpireTime",  &PxSlideGateDebounceExpireTime_ValueProxy },
+	{ "m_fallSpeedGlideMultiplier",     &PxFallSpeedGlideMultiplier_ValueProxy },
+	{ "m_mantleBoostState",             &PxMantleBoostState_ValueProxy },
+	{ "m_prevMantleAngleOffset",        &PxPrevMantleAngleOffset_ValueProxy },
 	{ "m_touchedGroundSinceLastGlide",  &PxTouchedGroundSinceLastGlide_ValueProxy },
 	{ "m_timeShouldTryGivePlayerDoubleJump", &PxTimeShouldTryGivePlayerDoubleJump_ValueProxy },
 };
@@ -3201,8 +3614,78 @@ static void* PlayerExtend_LocalDataPlayer(void* pStruct)
 
 PX_LOCAL_WIRE_PROXY(PxJetpackDeactivateTime_ValueProxy, m_jetpackDeactivateTime)
 PX_LOCAL_WIRE_PROXY(PxPrevJumpPressTime_ValueProxy, m_prevJumpPressTime)
+PX_LOCAL_WIRE_PROXY(PxLastMantleBoostTime_ValueProxy, m_lastMantleBoostTime)
 
 #undef PX_LOCAL_WIRE_PROXY
+
+// The dedi's ForceSlide is m_forceStance 3; the client keeps the forced slide in its own bool.
+static constexpr ptrdiff_t kLocalForceStanceOffset = 0x1C;
+static constexpr int kForceStanceSlide = 3;
+
+// DT_Player.m_movementDisabledCount: MovementDisable sets this m_fFlags bit, and script calls it
+// only for the first disable, so the count the client keeps is 0 or 1.
+static void __fastcall MovementDisabledCount_ValueProxy(void* /*pProp*/, void* pStruct, void* /*pData*/,
+	void* pOut, int /*iElement*/, int /*objectID*/)
+{
+	if (!pOut)
+		return;
+	constexpr ptrdiff_t kPlayerFlagsOffset = 0x234; // m_fFlags
+	constexpr int kFlagMovementDisabled = 0x20;
+	*static_cast<int*>(pOut) = (pStruct && (*reinterpret_cast<const int*>(static_cast<const uint8_t*>(pStruct) + kPlayerFlagsOffset)
+		& kFlagMovementDisabled)) ? 1 : 0;
+}
+
+static void __fastcall PxForceSlide_ValueProxy(void* /*pProp*/, void* pStruct, void* /*pData*/,
+	void* pOut, int /*iElement*/, int /*objectID*/)
+{
+	if (!pOut)
+		return;
+	const uint8_t* const pPlayer = static_cast<const uint8_t*>(PlayerExtend_LocalDataPlayer(pStruct));
+	*static_cast<int*>(pOut) = (pPlayer && *reinterpret_cast<const int*>(pPlayer + kPlayerLocalDataOffset + kLocalForceStanceOffset)
+		== kForceStanceSlide) ? 1 : 0;
+}
+
+static void __fastcall PxDodgedInAir_ValueProxy(void* /*pProp*/, void* pStruct, void* /*pData*/,
+	void* pOut, int /*iElement*/, int /*objectID*/)
+{
+	if (!pOut)
+		return;
+	const void* const pPlayer = PlayerExtend_LocalDataPlayer(pStruct);
+	*static_cast<int*>(pOut) = (pPlayer && DodgeRules_HasDodgedInAir(pPlayer)) ? 1 : 0;
+}
+
+static void __fastcall PxUsedWallHighJump_ValueProxy(void* /*pProp*/, void* pStruct, void* /*pData*/,
+	void* pOut, int /*iElement*/, int /*objectID*/)
+{
+	if (!pOut)
+		return;
+	void* const pPlayer = PlayerExtend_LocalDataPlayer(pStruct);
+	*static_cast<int*>(pOut) = (pPlayer && WallLaunch_HasUsed(pPlayer)) ? 1 : 0;
+}
+
+// The dedi keeps the duck countdown in CPlayerLocalData (m_nDuckTransitionTimeMsecs);
+// the client predicts it from m_currentFrameLocalPlayer, so it is sent there too.
+static constexpr ptrdiff_t kPlayerCurrentFrameLocalOffset = 0x6B48;
+static constexpr ptrdiff_t kLocalDuckTransitionMsecOffset = 0x20;
+
+static void __fastcall PxDuckTransitionRemainder_ValueProxy(void* /*pProp*/, void* pStruct, void* /*pData*/,
+	void* pOut, int /*iElement*/, int /*objectID*/)
+{
+	if (!pOut)
+		return;
+	*static_cast<int*>(pOut) = 0;
+	void* const pOwner = pStruct ? static_cast<uint8_t*>(pStruct) - kPlayerCurrentFrameLocalOffset : nullptr;
+	if (!pOwner || SDKEntityState_Resolve(SDKEntityState_GetHandle(pOwner), ESide::Server) != pOwner)
+	{
+		static volatile LONG s_nMiss = 0;
+		if (pStruct && InterlockedIncrement(&s_nMiss) == 1)
+			Warning(eDLL_T::SERVER, "[DUCK-WIRE] DT_CurrentData_LocalPlayer struct %p is not CPlayer+0x%X -- remainder sent as 0\n",
+				pStruct, static_cast<unsigned int>(kPlayerCurrentFrameLocalOffset));
+		return;
+	}
+	*static_cast<int*>(pOut) = *reinterpret_cast<const int*>(static_cast<const uint8_t*>(pOwner)
+		+ kPlayerLocalDataOffset + kLocalDuckTransitionMsecOffset);
+}
 
 static void __fastcall BxWeaponTypeDisabledFlags_ValueProxy(void* /*pProp*/, void* pStruct, void* /*pData*/,
 	void* pOut, int /*iElement*/, int /*objectID*/)
@@ -3228,7 +3711,31 @@ BX_WIRE_PROXY(BxTargetInfoPingValue_ValueProxy, m_targetInfoPingValue)
 #undef PX_WIRE_PROXY
 #undef BX_WIRE_PROXY
 
+// The S30 client keeps edge air control while its last jump was a wall high jump.
+static void __fastcall PxLastJumpWasWallHighJump_ValueProxy(void* /*pProp*/, void* pStruct, void* /*pData*/,
+	void* pOut, int /*iElement*/, int /*objectID*/)
+{
+	if (!pOut)
+		return;
+	memset(pOut, 0, 24);
+	*static_cast<int*>(pOut) = (pStruct && WallLaunch_LastJumpWasHighJump(pStruct)) ? 1 : 0;
+}
+
+// Index into the Materials string table for a custom grapple rope; -1 keeps the stock rope.
+// The client zero-initialises it, and 0 selects whatever material the dedi precached first.
+static void __fastcall PxGrappleCustomMaterialIndex_ValueProxy(void* /*pProp*/, void* /*pStruct*/, void* /*pData*/,
+	void* pOut, int /*iElement*/, int /*objectID*/)
+{
+	if (!pOut)
+		return;
+	memset(pOut, 0, 24);
+	*static_cast<int*>(pOut) = -1;
+}
+
 static const struct { const char* propName; DTExtendProxyFn proxy; } s_playerExtendWireProxies[] = {
+	{ "m_lastJumpWasWallHighJump", &PxLastJumpWasWallHighJump_ValueProxy },
+	{ "m_grappleFriendlyCustomMaterialIndex", &PxGrappleCustomMaterialIndex_ValueProxy },
+	{ "m_grappleEnemyCustomMaterialIndex", &PxGrappleCustomMaterialIndex_ValueProxy },
 	{ "m_armoredLeapPhase", &PxArmoredLeapPhase_ValueProxy },
 	{ "m_armoredLeapStartTime", &PxArmoredLeapStartTime_ValueProxy },
 	{ "m_armoredLeapType", &PxArmoredLeapType_ValueProxy },
@@ -3246,11 +3753,11 @@ static const struct { const char* propName; DTExtendProxyFn proxy; } s_playerExt
 	{ "m_laserSightColorCustomized", &PxLaserSightColorCustomized_ValueProxy },
 	{ "m_lastSprintPressTime", &PxLastSprintPressTime_ValueProxy },
 	{ "m_launcherAirControlActive", &PxLauncherAirControlActive_ValueProxy },
-	{ "m_mantleBoostState", &PxMantleBoostState_ValueProxy },
 	{ "m_playerSettingForHoldToSprint", &PxHoldToSprint_ValueProxy },
 	{ "m_playerSettingForStickySprintForward", &PxStickySprintForward_ValueProxy },
 	{ "m_playerVehicleCount", &PxPlayerVehicleCount_ValueProxy },
 	{ "m_playerVehicleDriven", &PxPlayerVehicleDriven_ValueProxy },
+	{ "m_playerVehicles", &PxPlayerVehicles_ValueProxy },
 	{ "m_playerVehicleUseTime", &PxPlayerVehicleUseTime_ValueProxy },
 	{ "m_ragdollCreationYaw", &PxRagdollCreationYaw_ValueProxy },
 	{ "m_reviveTarget", &PxReviveTarget_ValueProxy },
@@ -3282,7 +3789,35 @@ static const struct { const char* propName; DTExtendProxyFn proxy; } s_playerExt
 	{ "m_skywardOffset", &PxSkywardOffset_ValueProxy },
 };
 
+// CBaseEntity::m_shieldHealth / m_shieldHealthMax.
+static constexpr ptrdiff_t kEntityShieldHealthOffset = 0xAB8;
+static constexpr ptrdiff_t kEntityShieldHealthMaxOffset = 0xABC;
+
+static void EntityShield_Emit(void* pStruct, void* pOut, const ptrdiff_t nOffset)
+{
+	if (!pOut)
+		return;
+	*static_cast<int*>(pOut) = 0;
+	if (!pStruct || SDKEntityState_Resolve(SDKEntityState_GetHandle(pStruct), ESide::Server) != pStruct)
+		return;
+	*static_cast<int*>(pOut) = *reinterpret_cast<const int*>(static_cast<const uint8_t*>(pStruct) + nOffset);
+}
+
+static void __fastcall EntityShieldHealth_ValueProxy(void* /*pProp*/, void* pStruct, void* /*pData*/,
+	void* pOut, int /*iElement*/, int /*objectID*/)
+{
+	EntityShield_Emit(pStruct, pOut, kEntityShieldHealthOffset);
+}
+
+static void __fastcall EntityShieldHealthMax_ValueProxy(void* /*pProp*/, void* pStruct, void* /*pData*/,
+	void* pOut, int /*iElement*/, int /*objectID*/)
+{
+	EntityShield_Emit(pStruct, pOut, kEntityShieldHealthMaxOffset);
+}
+
 static const struct { const char* propName; DTExtendProxyFn proxy; } s_bccExtendWireProxies[] = {
+	{ "m_shieldHealth", &EntityShieldHealth_ValueProxy },
+	{ "m_shieldHealthMax", &EntityShieldHealthMax_ValueProxy },
 	{ "m_weaponTypeDisabledFlags", &BxWeaponTypeDisabledFlags_ValueProxy },
 	{ "m_weaponInventorySlotLockedFlags", &BxWeaponInventorySlotLockedFlags_ValueProxy },
 	{ "m_phaseShiftType", &BxPhaseShiftType_ValueProxy },
@@ -3299,8 +3834,25 @@ static const struct { const char* propName; DTExtendProxyFn proxy; } s_bccExtend
 
 // Registry hook for DTExtend_Apply: returns the value proxy to install on an
 // appended prop instead of the raw slack read / Canon_ZeroProxy, or nullptr.
+static void __fastcall SoundSelectorNone_ValueProxy(void* /*pProp*/, void* /*pStruct*/,
+	void* /*pData*/, void* pOut, int /*iElement*/, int /*objectID*/)
+{
+	if (!pOut) return;
+	*(uint64_t*)pOut = 0; *((uint64_t*)pOut + 1) = 0; *((uint64_t*)pOut + 2) = 0;
+	*(int*)pOut = 0xFFFF;
+}
+
 DTExtendProxyFn DTExtend_ValueProxyForAppendedProp(const char* tableName, const char* propName)
 {
+	if (tableName && propName)
+	{
+		void* const pHover = HoverVehicle_ValueProxyForProp(tableName, propName);
+		if (pHover)
+			return reinterpret_cast<DTExtendProxyFn>(pHover);
+	}
+	if (tableName && propName &&
+		strcmp(tableName, "DT_ImportantOnEntSound") == 0 && strcmp(propName, "m_selector") == 0)
+		return &SoundSelectorNone_ValueProxy;
 	if (tableName && propName &&
 		strcmp(tableName, "DT_GlobalNonRewinding") == 0 && strcmp(propName, "m_gameTimescale") == 0)
 		return &GameTimescale_ValueProxy;
@@ -3332,11 +3884,17 @@ DTExtendProxyFn DTExtend_ValueProxyForAppendedProp(const char* tableName, const 
 		strcmp(tableName, "DT_BaseEntity") == 0 && strcmp(propName, "m_ignoreParentRotation") == 0)
 		return &IgnoreParentRotation_ValueProxy;
 	if (tableName && propName &&
+		strcmp(tableName, "DT_BaseEntity") == 0 && strcmp(propName, "m_meleeResponseFlags") == 0)
+		return &MeleeResponseFlags_ValueProxy;
+	if (tableName && propName &&
 		strcmp(tableName, "DT_BaseAnimating") == 0 && strcmp(propName, "m_animRelativeToGroundEnabled") == 0)
 		return &AnimRelativeToGround_ValueProxy;
 	if (tableName && propName &&
 		strcmp(tableName, "DT_WeaponX_LocalWeaponData") == 0 && strcmp(propName, "m_infiniteAmmoState") == 0)
 		return &InfiniteAmmoState_ValueProxy;
+	if (tableName && propName &&
+		strcmp(tableName, "DT_WeaponX_LocalWeaponData") == 0 && strcmp(propName, "m_weaponIsActivelyFiring") == 0)
+		return &WeaponIsActivelyFiring_ValueProxy;
 	if (tableName && propName &&
 		strcmp(tableName, "DT_WeaponX_PredictingClientOnly") == 0 &&
 		strcmp(propName, "m_shotIndexForSpread") == 0)
@@ -3344,10 +3902,25 @@ DTExtendProxyFn DTExtend_ValueProxyForAppendedProp(const char* tableName, const 
 	if (tableName && propName &&
 		strcmp(tableName, "DT_WeaponX") == 0 && strcmp(propName, "m_scriptFloat0") == 0)
 		return &ScriptFloat0_ValueProxy;
+	if (tableName && propName &&
+		strcmp(tableName, "DT_WeaponX") == 0 && strcmp(propName, "m_fireDeferredStopsStartTime") == 0)
+		return &FireDeferredStopsStartTime_ValueProxy;
 #ifndef CLIENT_DLL
+	if (tableName && propName &&
+		strcmp(tableName, "DT_Player") == 0 && strcmp(propName, "m_movementDisabledCount") == 0)
+		return &MovementDisabledCount_ValueProxy;
 	if (tableName && propName &&
 		strcmp(tableName, "DT_WeaponPlayerData") == 0 && strcmp(propName, "m_akimboDisabled") == 0)
 		return &AkimboDisabled_ValueProxy;
+	if (tableName && propName &&
+		strcmp(tableName, "DT_WeaponPlayerData") == 0 && strcmp(propName, "m_segmentedAnimStartedAkimbo") == 0)
+		return &SegmentedAnimStartedAkimbo_ValueProxy;
+	if (tableName && propName &&
+		strcmp(tableName, "DT_WeaponPlayerData") == 0 && strcmp(propName, "m_scriptInt1") == 0)
+		return &ScriptInt1_ValueProxy;
+	if (tableName && propName &&
+		strcmp(tableName, "DT_WeaponPlayerData") == 0 && strcmp(propName, "m_scriptTime1") == 0)
+		return &ScriptTime1_ValueProxy;
 	if (tableName && propName &&
 		strcmp(tableName, "DT_WeaponX") == 0 && strcmp(propName, "m_modBitfieldDisabled") == 0)
 		return &ModBitfieldDisabled_ValueProxy;
@@ -3398,7 +3971,25 @@ DTExtendProxyFn DTExtend_ValueProxyForAppendedProp(const char* tableName, const 
 			return &PxJetpackDeactivateTime_ValueProxy;
 		if (strcmp(propName, "m_prevJumpPressTime") == 0)
 			return &PxPrevJumpPressTime_ValueProxy;
+		if (strcmp(propName, "m_lastMantleBoostTime") == 0)
+			return &PxLastMantleBoostTime_ValueProxy;
+		if (strcmp(propName, "m_forceSlide") == 0)
+			return &PxForceSlide_ValueProxy;
+		if (strcmp(propName, "m_dodgedInAir") == 0)
+			return &PxDodgedInAir_ValueProxy;
+		if (strcmp(propName, "m_usedWallHighJump") == 0)
+			return &PxUsedWallHighJump_ValueProxy;
 	}
+	if (tableName && propName && strcmp(tableName, "DT_PlayerDecoy") == 0)
+	{
+		if (strcmp(propName, "m_shieldHealth") == 0)
+			return &EntityShieldHealth_ValueProxy;
+		if (strcmp(propName, "m_shieldHealthMax") == 0)
+			return &EntityShieldHealthMax_ValueProxy;
+	}
+	if (tableName && propName && strcmp(tableName, "DT_CurrentData_LocalPlayer") == 0
+		&& strcmp(propName, "m_duckTransitionRemainderMsec") == 0)
+		return &PxDuckTransitionRemainder_ValueProxy;
 	if (tableName && propName && strcmp(tableName, "DT_ThirdPersonView") == 0)
 	{
 		DTExtendProxyFn fn = TrackEntity_ValueProxyForProp(propName);
@@ -3708,7 +4299,7 @@ ConVar bridge_pe_expanded("bridge_pe_expanded", "1", FCVAR_RELEASE,
 static ConVar bridge_s21_classes("bridge_s21_classes", "1", FCVAR_RELEASE,
 	"Register the S21-only entity ServerClasses (CLootRoller, CMaterialHarvester, "
 	"CLootGrabber, CEnvDecoy, CTriggerSlipSphere, CTriggerCylinderNetworked, CZiprail, "
-	"CVFogVolume, CCarePackageInsightProp) -- and PE_EXPANDED if bridge_pe_expanded=1.");
+	"CVFogVolume, CCarePackageInsightProp, CVoidNexus, CBreachableGlassManager, CArsenalProp) -- and PE_EXPANDED if bridge_pe_expanded=1.");
 
 // The remaining S21 class gates below default ON and read their launch arg FIRST, so '+<gate> 0' turns one back off for an A/B.
 // CLootRoller and CVFogVolume have no gate: they always register alongside bridge_s21_classes, and the wrapper deep-clone runs as the last structural pass ([S21-CHAIN] verifies it each boot).
@@ -3727,6 +4318,9 @@ static constexpr int kMaterialHarvesterCollectedStateWords = 2;
 // actually grown; on grow failure actualAllocSize is 0 and 0x15E0 is past the
 // end of a parent-sized CDynamicProp.
 bool DTExtend_MaterialHarvesterStateHasBacking(void);
+
+static constexpr int kVoidNexusCooldownOffset = 0x15E0;
+static constexpr int kVoidNexusCooldownCount = 6;
 // ===========================================================================
 // SYSTEM 05: ZIPRAIL / MATERIAL HARVESTER [LIVE] CZipline->CZiprail promotion: side-table, proxies, DeepClone, wrapper builders.
 // Ziprail remains gated by sdk_ziprail_enable; material harvester is always registered.
@@ -3738,6 +4332,18 @@ const S21ClassDef s_s21Classes[] = {
 	// entityName is what CreateEntity is called with from script (mp/_loot_rollers.nut).
 	{ "CLootRoller",                "DT_LootRoller",                "prop_lootroller",            "prop_physics",     "CPhysicsProp",         6064, nullptr, 0, true },
 	{ "CMaterialHarvester",         "DT_MaterialHarvester",         "prop_material_harvester",    "prop_dynamic",     "CDynamicProp",         6112, nullptr, 0 },
+	// Alter's ultimate root on S30: DT_DynamicProp + m_cooldown[6], one end time per squad slot.
+	{ "CVoidNexus",                 "DT_VoidNexus",                 "prop_void_nexus",            "prop_dynamic",     "CDynamicProp",         6112, nullptr, 0 },
+	// Arsenal Station, S30 only. Flat table; raw state in the grown allocation (arsenal_prop.h).
+	{ "CArsenalProp",               "DT_ArsenalProp",               "prop_arsenal",               "prop_dynamic",     "CDynamicProp",         6112, nullptr, 0 },
+	// Catalyst's spike grid, S30 only. Flat table; state in a side table (spike_strip_info.h).
+	{ "CSpikeStripInfo",            "DT_SpikeStripInfo",            "spike_strip_info",           "info_target",      "CInfoTarget",          2784, nullptr, 0 },
+	// Rampart's amped wall charge, S30 only. Parent-sized; state in a side table (cover_wall_charge_tracker.h).
+	{ "CCoverWallChargeTracker",    "DT_CoverWallChargeTracker",    "prop_cover_wall_charge_tracker", "prop_dynamic", "CDynamicProp",     4912, nullptr, 0 },
+	// Pane health for the client-built map glass. Parent-sized: state lives in a side table, so no info_target alloc grows.
+	{ "CBreachableGlassManager",    "DT_BreachableGlassManager",    "breachable_glass_manager",   "info_target",      "CInfoTarget",          2784, nullptr, 0 },
+	// Dynamic glass: parent-sized, its state lives in a side table, so no prop_dynamic alloc grows.
+	{ "CDynamicBreachableGlass",    "DT_DynamicBreachableGlass",    "dynamic_breachable_glass",   "prop_dynamic",     "CDynamicProp",         4912, nullptr, 0, true, "CBaseAnimating" },
 	// entityName is the string S21 scripts pass to CreateEntity and compare
 	// GetNetworkedClassName against (loba_ultimate_black_market.nut,
 	// sh_firing_range_vending_machine.nut, sh_survival_loot.gnut, sh_ping.gnut).
@@ -3780,6 +4386,8 @@ static const char* const s_materialHarvesterAliases[] = {
 struct NativeFactoryAlias { const char* entityName; const char* nativeFactory; const char* className; };
 static const NativeFactoryAlias s_nativeFactoryAliases[] = {
 	{ "prop_ferro_prop", "prop_dynamic", "CDynamicProp" },
+	// Map panes the client builds itself; the dedi only needs their brush collision.
+	{ "breachable_glass", "func_brush", "CFuncBrush" },
 };
 
 // Bump allocator for deep-cloning SendTable trees.
@@ -4098,6 +4706,95 @@ bool DTExtend_BuildMaterialHarvesterWrapper(uint8_t* wrapperRoot,
 	*reinterpret_cast<int*>(wrapperRoot + ST_NPROPS) = kTopPropCount;
 	*reinterpret_cast<const char**>(wrapperRoot + ST_NETTABLENAME) =
 		"DT_MaterialHarvester";
+	*reinterpret_cast<uintptr_t*>(wrapperRoot + 0x4C0) = 0;
+	*reinterpret_cast<uintptr_t*>(wrapperRoot + 0x508) = 0;
+	return true;
+}
+
+static uint8_t* DTExtend_BuildVoidNexusCooldownTable(ClonePool& pool,
+	const uint8_t* tableTemplate, const uint8_t* timeTemplate)
+{
+	static const char* const kElemNames[kVoidNexusCooldownCount] = {
+		"[0000]", "[0001]", "[0002]", "[0003]", "[0004]", "[0005]",
+	};
+
+	uint8_t* table = static_cast<uint8_t*>(pool.alloc(NR_SENDTABLE_SIZE));
+	if (!table)
+		return nullptr;
+	if (tableTemplate)
+		memcpy(table, tableTemplate, NR_SENDTABLE_SIZE);
+	else
+		memset(table, 0, NR_SENDTABLE_SIZE);
+
+	uint8_t* props = static_cast<uint8_t*>(pool.alloc(kVoidNexusCooldownCount * SP_SIZE));
+	if (!props)
+		return nullptr;
+	for (int i = 0; i < kVoidNexusCooldownCount; ++i)
+	{
+		uint8_t* const dst = props + static_cast<uint64_t>(i) * SP_SIZE;
+		memcpy(dst, timeTemplate, SP_SIZE);
+		*reinterpret_cast<int*>(dst + SP_TYPE) = static_cast<int>(SendPropType::DPT_Time);
+		*reinterpret_cast<int*>(dst + SP_NELEMENTS) = 1;
+		*reinterpret_cast<int*>(dst + SP_OFFSET) = i * static_cast<int>(sizeof(float));
+		*reinterpret_cast<int*>(dst + SP_SIZEOFVAR) = static_cast<int>(sizeof(float));
+		*reinterpret_cast<const char**>(dst + SP_VARNAME) = kElemNames[i];
+		*reinterpret_cast<uint8_t*>(dst + SP_PRIORITY) = 128;
+	}
+
+	*reinterpret_cast<uint8_t**>(table + ST_PROPS) = props;
+	*reinterpret_cast<int*>(table + ST_NPROPS) = kVoidNexusCooldownCount;
+	*reinterpret_cast<const char**>(table + ST_NETTABLENAME) = "m_cooldown";
+	*reinterpret_cast<uintptr_t*>(table + 0x4C0) = 0;
+	*reinterpret_cast<uintptr_t*>(table + 0x508) = 0;
+	return table;
+}
+
+bool DTExtend_BuildVoidNexusWrapper(uint8_t* wrapperRoot, uint8_t* parentWrapper, ClonePool& pool)
+{
+	if (!wrapperRoot || !parentWrapper)
+		return false;
+
+	memcpy(wrapperRoot, parentWrapper, NR_SENDTABLE_SIZE);
+
+	constexpr int kTopPropCount = 2;
+	uint8_t* props = static_cast<uint8_t*>(pool.alloc(static_cast<size_t>(kTopPropCount) * SP_SIZE));
+	if (!props)
+		return false;
+	memset(props, 0, static_cast<size_t>(kTopPropCount) * SP_SIZE);
+
+	const uint8_t* dataTableTemplate = DTExtend_FindPropTemplateInTree(
+		parentWrapper, static_cast<int>(SendPropType::DPT_DataTable));
+	const uint8_t* timeTemplate = DTExtend_FindPropTemplateInTree(
+		parentWrapper, static_cast<int>(SendPropType::DPT_Time));
+	if (!timeTemplate)
+		timeTemplate = DTExtend_FindCleanTemplateProp(static_cast<int>(SendPropType::DPT_Time));
+	if (!timeTemplate)
+		return false;
+
+	if (dataTableTemplate)
+		memcpy(props, dataTableTemplate, SP_SIZE);
+	*reinterpret_cast<int*>(props + SP_TYPE) = static_cast<int>(SendPropType::DPT_DataTable);
+	*reinterpret_cast<const char**>(props + SP_VARNAME) = "DT_VoidNexus";
+	*reinterpret_cast<int*>(props + SP_NELEMENTS) = 1;
+	*reinterpret_cast<int*>(props + SP_OFFSET) = 0;
+	*reinterpret_cast<uintptr_t*>(props + 0x70) = reinterpret_cast<uintptr_t>(parentWrapper);
+
+	uint8_t* cooldownProp = props + SP_SIZE;
+	if (dataTableTemplate)
+		memcpy(cooldownProp, dataTableTemplate, SP_SIZE);
+	uint8_t* cooldownTable = DTExtend_BuildVoidNexusCooldownTable(pool, parentWrapper, timeTemplate);
+	if (!cooldownTable)
+		return false;
+	*reinterpret_cast<int*>(cooldownProp + SP_TYPE) = static_cast<int>(SendPropType::DPT_DataTable);
+	*reinterpret_cast<const char**>(cooldownProp + SP_VARNAME) = "m_cooldown";
+	*reinterpret_cast<int*>(cooldownProp + SP_NELEMENTS) = 1;
+	*reinterpret_cast<int*>(cooldownProp + SP_OFFSET) = kVoidNexusCooldownOffset;
+	*reinterpret_cast<uint8_t*>(cooldownProp + SP_PRIORITY) = 128;
+	*reinterpret_cast<uintptr_t*>(cooldownProp + 0x70) = reinterpret_cast<uintptr_t>(cooldownTable);
+
+	*reinterpret_cast<uint8_t**>(wrapperRoot + ST_PROPS) = props;
+	*reinterpret_cast<int*>(wrapperRoot + ST_NPROPS) = kTopPropCount;
+	*reinterpret_cast<const char**>(wrapperRoot + ST_NETTABLENAME) = "DT_VoidNexus";
 	*reinterpret_cast<uintptr_t*>(wrapperRoot + 0x4C0) = 0;
 	*reinterpret_cast<uintptr_t*>(wrapperRoot + 0x508) = 0;
 	return true;
@@ -4450,7 +5147,34 @@ static int s_s21Registered = 0;
 static constexpr int kS21SwapCapacity = 16384;
 int s_ziprailSlotIndex = -1;
 static int s_materialHarvesterSlotIndex = -1;
+static int s_voidNexusSlotIndex = -1;
+static int s_arsenalSlotIndex = -1;
 static int s_peExpandedSlotIndex = -1;
+
+bool DTExtend_ArsenalStateHasBacking(void)
+{
+	return s_s21Slots && s_arsenalSlotIndex >= 0
+		&& s_s21Slots[s_arsenalSlotIndex].actualAllocSize >= ARSENAL_STATE_OFFSET + ARSENAL_STATE_SIZE;
+}
+
+bool DTExtend_VoidNexusStateHasBacking(void)
+{
+	if (!s_s21Slots || s_voidNexusSlotIndex < 0)
+		return false;
+	const int need = kVoidNexusCooldownOffset + kVoidNexusCooldownCount * static_cast<int>(sizeof(float));
+	return s_s21Slots[s_voidNexusSlotIndex].actualAllocSize >= need;
+}
+
+float* DTExtend_VoidNexusCooldowns(void* pEntity)
+{
+	if (!pEntity || !DTExtend_VoidNexusStateHasBacking())
+		return nullptr;
+	const uintptr_t sc = *reinterpret_cast<const uintptr_t*>(reinterpret_cast<uintptr_t>(pEntity) + 0x50);
+	const char* const cn = sc ? *reinterpret_cast<const char* const*>(sc) : nullptr;
+	if (!cn || strcmp(cn, "prop_void_nexus") != 0)
+		return nullptr;
+	return reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(pEntity) + kVoidNexusCooldownOffset);
+}
 
 bool DTExtend_MaterialHarvesterStateHasBacking(void)
 {
@@ -4532,7 +5256,8 @@ static void S21Class_ReadEntityNetDebug(uintptr_t entity, int16_t& edictIdx,
 
 static int S21Class_RetailAllocationSize(const S21ClassDef& def)
 {
-	if (def.dtName && strcmp(def.dtName, "DT_MaterialHarvester") == 0)
+	if (def.dtName && (strcmp(def.dtName, "DT_MaterialHarvester") == 0 || strcmp(def.dtName, "DT_VoidNexus") == 0
+		|| strcmp(def.dtName, "DT_ArsenalProp") == 0))
 		return def.classSize;
 
 	// Same reason as the harvester: the S21 client's DT_LootRoller addresses m_tier at 5568 and m_hasVaultKey at 5572, and its DT_PhysicsProp base reaches 5548 -- all past CPhysicsProp's 5200-byte dedi allocation.
@@ -4653,22 +5378,26 @@ struct PendingSwap {
 	uintptr_t targetClass;     // our S21 ServerClass to swap to
 	uintptr_t originalClass;   // parent's ServerClass for later restoration
 };
+// Both tables are walked per spawn or destroy, so walks stop at the high-water mark.
 static PendingSwap s_pendingSwap[kS21SwapCapacity] = {};
 static int s_pendingSwapCount = 0;
+static int s_pendingSwapHigh = 0;
 
 struct SwappedEntity {
 	uintptr_t entityPtr;
 	uintptr_t originalServerClass;
+	int16_t nEdict; // <= 0 until read from the entity; edict 0 is the world
 };
 static SwappedEntity s_swappedEntities[kS21SwapCapacity] = {};
 static int s_swappedCount = 0;
+static int s_swappedHigh = 0;
 
 static void S21Class_RecordSwappedEntity(uintptr_t entity, uintptr_t originalClass)
 {
 	if (!entity || !originalClass)
 		return;
 
-	for (int j = 0; j < kS21SwapCapacity; ++j)
+	for (int j = 0; j < s_swappedHigh; ++j)
 	{
 		if (s_swappedEntities[j].entityPtr == entity)
 			return;
@@ -4680,7 +5409,10 @@ static void S21Class_RecordSwappedEntity(uintptr_t entity, uintptr_t originalCla
 			continue;
 		s_swappedEntities[j].entityPtr = entity;
 		s_swappedEntities[j].originalServerClass = originalClass;
+		s_swappedEntities[j].nEdict = 0;
 		s_swappedCount++;
+		if (j >= s_swappedHigh)
+			s_swappedHigh = j + 1;
 		return;
 	}
 
@@ -4704,7 +5436,7 @@ static void S21Class_QueueServerClassSwap(uintptr_t networkable,
 	if (!entity)
 		return;
 
-	for (int j = 0; j < kS21SwapCapacity; ++j)
+	for (int j = 0; j < s_pendingSwapHigh; ++j)
 	{
 		if (s_pendingSwap[j].entityPtr == entity &&
 			s_pendingSwap[j].targetClass == targetClass)
@@ -4722,6 +5454,8 @@ static void S21Class_QueueServerClassSwap(uintptr_t networkable,
 		s_pendingSwap[j].targetClass = targetClass;
 		s_pendingSwap[j].originalClass = originalClass;
 		s_pendingSwapCount++;
+		if (j >= s_pendingSwapHigh)
+			s_pendingSwapHigh = j + 1;
 		return;
 	}
 
@@ -4761,7 +5495,7 @@ bool DTExtend_EntityIsS21Class(const void* pEntity, const char* className)
 	// Not promoted yet -- Hook_DispatchSpawn applies the swap so engine
 	// registration happens under the parent class, and the entry is cleared
 	// there, so a pending match only exists inside the create->spawn window.
-	for (int j = 0; j < kS21SwapCapacity; ++j)
+	for (int j = 0; j < s_pendingSwapHigh; ++j)
 	{
 		if (s_pendingSwap[j].entityPtr == entity &&
 			s_pendingSwap[j].targetClass == targetClass)
@@ -4773,17 +5507,56 @@ bool DTExtend_EntityIsS21Class(const void* pEntity, const char* className)
 // Baseclass-chain membership only (DT_Player -> DT_BaseCombatCharacter
 // ->...). NESTED DataTable children (DT_Local, DT_LocalPlayerExclusive,
 // DT_CurrentData_*) are NOT baseclasses and never match here.
+struct SendTableMembership_t
+{
+	uintptr_t   m_serverClass;
+	const char* m_pszTable;
+	bool        m_bMember;
+};
+
+static constexpr int kSendTableMembershipMax = 512;
+static SendTableMembership_t s_sendTableMembership[kSendTableMembershipMax];
+static int s_nSendTableMembership = 0;
+static SRWLOCK s_sendTableMembershipLock = SRWLOCK_INIT;
+
+static bool DTExtend_SendTableMembershipWalk(const uintptr_t serverClass, const char* tableName);
+
+// Called per movement step, weapon frame and send proxy: the answer depends only
+// on the ServerClass, so only the first query per class and table walks.
 bool DTExtend_EntityHasSendTable(const void* pEntity, const char* tableName)
 {
 	if (!pEntity || !tableName || !*tableName)
 		return false;
 
-	const uintptr_t entity = reinterpret_cast<uintptr_t>(pEntity);
-	if (!DTExtend_IsSafeToRead(reinterpret_cast<const void*>(entity + 0x50), sizeof(uintptr_t)))
+	const uintptr_t serverClass = *reinterpret_cast<const uintptr_t*>(reinterpret_cast<uintptr_t>(pEntity) + 0x50);
+	if (!serverClass)
 		return false;
 
-	const uintptr_t serverClass = *reinterpret_cast<const uintptr_t*>(entity + 0x50);
-	if (!serverClass || !DTExtend_IsSafeToRead(reinterpret_cast<const void*>(serverClass + 0x08), sizeof(uintptr_t)))
+	AcquireSRWLockShared(&s_sendTableMembershipLock);
+	for (int i = 0; i < s_nSendTableMembership; ++i)
+	{
+		const SendTableMembership_t& e = s_sendTableMembership[i];
+		if (e.m_serverClass == serverClass && (e.m_pszTable == tableName || strcmp(e.m_pszTable, tableName) == 0))
+		{
+			const bool bMember = e.m_bMember;
+			ReleaseSRWLockShared(&s_sendTableMembershipLock);
+			return bMember;
+		}
+	}
+	ReleaseSRWLockShared(&s_sendTableMembershipLock);
+
+	const bool bMember = DTExtend_SendTableMembershipWalk(serverClass, tableName);
+
+	AcquireSRWLockExclusive(&s_sendTableMembershipLock);
+	if (s_nSendTableMembership < kSendTableMembershipMax)
+		s_sendTableMembership[s_nSendTableMembership++] = { serverClass, tableName, bMember };
+	ReleaseSRWLockExclusive(&s_sendTableMembershipLock);
+	return bMember;
+}
+
+static bool DTExtend_SendTableMembershipWalk(const uintptr_t serverClass, const char* tableName)
+{
+	if (!DTExtend_IsSafeToRead(reinterpret_cast<const void*>(serverClass + 0x08), sizeof(uintptr_t)))
 		return false;
 
 	const uintptr_t sendTable = *reinterpret_cast<const uintptr_t*>(serverClass + 0x08);
@@ -4859,7 +5632,7 @@ static __int64 __fastcall Hook_DispatchSpawn(__int64 entity)
 	bool ziprailPendingForEntity = false;
 	if (entity && s_ziprailSlotIndex >= 0 && s_s21Slots && s_pendingSwapCount > 0)
 	{
-		for (int i = 0; i < kS21SwapCapacity; ++i)
+		for (int i = 0; i < s_pendingSwapHigh; ++i)
 		{
 			if (s_pendingSwap[i].entityPtr != (uintptr_t)entity)
 				continue;
@@ -4936,11 +5709,12 @@ static __int64 __fastcall Hook_DispatchSpawn(__int64 entity)
 	// Run original first so engine registration happens under parent class
 	__int64 result = v_DispatchSpawn(entity);
 	GameTimescale_TryCaptureGnr(static_cast<uintptr_t>(entity));
+	BreachableGlass_OnDispatchSpawn(static_cast<uintptr_t>(entity));
 
 	// Now apply the swap for SV_CreateBaseline's encoding phase
 	if (s_pendingSwapCount > 0)
 	{
-		for (int i = 0; i < kS21SwapCapacity; i++)
+		for (int i = 0; i < s_pendingSwapHigh; i++)
 		{
 			if (s_pendingSwap[i].entityPtr != (uintptr_t)entity)
 				continue;
@@ -5050,6 +5824,7 @@ static __int64 __fastcall Hook_DispatchSpawn(__int64 entity)
 	}
 
 	DeathField_OnEntitySpawned(reinterpret_cast<void*>(entity));
+	JumpPad_OnEntitySpawned(reinterpret_cast<void*>(entity));
 
 	return result;
 }
@@ -5063,15 +5838,28 @@ static __int64 __fastcall Hook_DestroyBaselineEntity(__int64 a1, __int16 a2)
 {
 	if (s_swappedCount > 0)
 	{
-		for (int i = 0; i < kS21SwapCapacity; i++)
+		for (int i = 0; i < s_swappedHigh; i++)
 		{
-			uintptr_t ent = s_swappedEntities[i].entityPtr;
+			SwappedEntity& swapped = s_swappedEntities[i];
+			uintptr_t ent = swapped.entityPtr;
 			if (!ent) continue;
+			// VirtualQuery can cost milliseconds; each slot pays it once, then again only on an edict match.
+			if (swapped.nEdict <= 0)
+			{
+				if (!DTExtend_IsSafeToRead(reinterpret_cast<const void*>(ent + 0x58), sizeof(int16_t)))
+					continue;
+				swapped.nEdict = *reinterpret_cast<int16_t*>(ent + 0x58);
+			}
+			if (swapped.nEdict != a2)
+				continue;
 			if (!DTExtend_IsSafeToRead(reinterpret_cast<const void*>(ent + 0x58), sizeof(int16_t)))
 				continue;
 			const int16_t entEdict = *reinterpret_cast<int16_t*>(ent + 0x58);
 			if (entEdict != a2)
+			{
+				swapped.nEdict = entEdict;
 				continue;
+			}
 			if (!DTExtend_IsSafeToRead(reinterpret_cast<const void*>(ent + 0x50), sizeof(uintptr_t), true))
 				continue;
 			*reinterpret_cast<uintptr_t*>(ent + 0x50) = s_swappedEntities[i].originalServerClass;
@@ -5163,6 +5951,14 @@ static uintptr_t __fastcall S21Class_FactoryCreateDispatch(uintptr_t factoryPtr,
 			{
 				memset(state, 0, stateBytes);
 			}
+		}
+		if (i == s_arsenalSlotIndex && entity && DTExtend_ArsenalStateHasBacking())
+			ArsenalProp_OnCreate(static_cast<uintptr_t>(entity));
+		if (i == s_voidNexusSlotIndex && entity && DTExtend_VoidNexusStateHasBacking())
+		{
+			float* const cooldowns = reinterpret_cast<float*>(entity + kVoidNexusCooldownOffset);
+			if (DTExtend_IsSafeToRead(cooldowns, kVoidNexusCooldownCount * sizeof(float), true))
+				memset(cooldowns, 0, kVoidNexusCooldownCount * sizeof(float));
 		}
 		// PE_EXPANDED: install S21-offset C++ vtable as soon as the PE body
 		// exists so SetPlayerNet* before DispatchSpawn still writes correctly.
@@ -5270,6 +6066,11 @@ static bool S21ClassGateEnabled(const ConVar& cv, const char* launchArg)
 	return const_cast<ConVar&>(cv).GetBool();
 }
 
+static ConVar bridge_spike_strip_info("bridge_spike_strip_info", "1", FCVAR_RELEASE,
+	"Register the S30 spike_strip_info class (read at launch: +bridge_spike_strip_info 0).");
+static ConVar bridge_cover_wall_charge("bridge_cover_wall_charge", "1", FCVAR_RELEASE,
+	"Register the S30 prop_cover_wall_charge_tracker class (read at launch: +bridge_cover_wall_charge 0).");
+
 static bool Ziprail_PromoteRequestedAtLaunch()
 {
 	return S21ClassGateEnabled(sdk_ziprail_enable, "+sdk_ziprail_enable");
@@ -5312,7 +6113,21 @@ static void DTExtend_RegisterS21Classes()
 		const S21ClassDef& def = s_s21Classes[ci];
 		S21ClassSlot& slot = s_s21Slots[ci];
 
+		if ((strcmp(def.dtName, "DT_ArsenalProp") == 0 || strcmp(def.dtName, "DT_SpikeStripInfo") == 0
+			|| strcmp(def.dtName, "DT_CoverWallChargeTracker") == 0) && !Bridge_ClientIsS30())
+		{
+			Msg(eDLL_T::ENGINE, "[dt_extend] S21Class '%s': skipped, the client set has no such class\n", def.className);
+			continue;
+		}
+
 		// CLootRoller and CVFogVolume have no gate: aliasing CLootRoller to its native dedi parent is never a usable fallback -- the entity builds as a C_PhysicsProp while the client's GetTier/GetHasVaultKey are bound to C_LootRoller, so every call throws and kills ShLootRoller_Spawned before it creates the eye FX.
+		if ((strcmp(def.dtName, "DT_SpikeStripInfo") == 0 && !S21ClassGateEnabled(bridge_spike_strip_info, "+bridge_spike_strip_info"))
+			|| (strcmp(def.dtName, "DT_CoverWallChargeTracker") == 0 && !S21ClassGateEnabled(bridge_cover_wall_charge, "+bridge_cover_wall_charge")))
+		{
+			Warning(eDLL_T::ENGINE, "[dt_extend] S21Class '%s': disabled at launch\n", def.className);
+			continue;
+		}
+
 		if (def.className && strcmp(def.className, "CZiprail") == 0 &&
 			!Ziprail_PromoteRequestedAtLaunch())
 		{
@@ -5466,6 +6281,11 @@ static void DTExtend_RegisterS21Classes()
 			slot.entFactoryObjPtr = (uintptr_t)slot.entFactoryObj;
 
 			pfnRegister(dict, slot.entFactoryObj, def.entityName, def.className);
+
+			if (strcmp(def.dtName, "DT_VoidNexus") == 0)
+				s_voidNexusSlotIndex = ci;
+			if (strcmp(def.dtName, "DT_ArsenalProp") == 0)
+				s_arsenalSlotIndex = ci;
 
 			if (strcmp(def.dtName, "DT_MaterialHarvester") == 0)
 			{
@@ -5731,6 +6551,7 @@ static __int64 __fastcall Hook_GlobalCreationCB(__int64 a1)
 	if (v_SNDCEntityInit)
 		v_SNDCEntityInit((void*)entity, 0, 0);
 
+	GlobalNonRewind_ApplyRegisteredDefaults();
 	GlobalNonRewind_ApplyPendingToEntity();
 
 	int nrClassID = *(int*)(s_nonRewindFactory + FACT_CLASSID);
@@ -5837,18 +6658,21 @@ DTExtendProxyFn DTExtend_ZeroProxyForProp(const char* propName)
 	return &Canon_ZeroProxy;
 }
 
-// DT_Player.m_passives tail-zero value proxy.
-// The dedi backs only 2 Int64 passive words (@ CPlayer+0x5FF0; GivePassive caps the index at 127).
-void __fastcall Passives_TailZeroProxy(void* /*pProp*/, void* /*pStruct*/,
+// DT_Player.m_passives value proxy: words 0..1 are the engine's (CPlayer+0x5FF0), 2..4 the sidecar's.
+void __fastcall Passives_TailZeroProxy(void* /*pProp*/, void* pStruct,
 	void* pData, void* pOut, int iElement, int /*objectID*/)
 {
 	if (!pOut) return;
 	*(uint64_t*)pOut       = 0;
 	*((uint64_t*)pOut + 1) = 0;
 	*((uint64_t*)pOut + 2) = 0;
-	// Only words 0..1 are real dedi passives; synthetic word 2+ stays zero.
-	if (iElement < 2 && pData)
-		*(uint64_t*)pOut = *(uint64_t*)pData;
+	if (iElement < 2)
+	{
+		if (pData)
+			*(uint64_t*)pOut = *(uint64_t*)pData;
+		return;
+	}
+	*(uint64_t*)pOut = Passives_GetHighWord(pStruct, iElement);
 }
 
 // DT_HighlightSettings.m_highlightTeamBits context-translate value proxy.
@@ -6985,6 +7809,14 @@ static void DTExtend_RenameProps()
 	static const R kSkydiveStateRename[] = {
 		{ "m_freefallState", "m_skydiveState", nullptr },
 	};
+	// S30 client names for the same dedi data. The grapple swing-hold slot also carries the edge-grapple reel timer.
+	static const R kS30Renames[] = {
+		{ "m_grappleSwingHoldTime", "m_grappleSwingHoldTimeOrRemainingEdgeGrappleReelTime", "DT_GrappleData" },
+		{ "m_sharedEnergyCount", "m_sharedEnergy", "DT_BaseCombatCharacter" },
+		{ "m_sharedEnergyTotal", "m_sharedEnergyMax", "DT_BaseCombatCharacter" },
+	};
+	const bool bClientS30 = Bridge_ClientIsS30();
+	int s30Hits[SDK_ARRAYSIZE(kS30Renames)] = {};
 	const bool bindWeapIdeal    = bridge_weap_ideal_bind.GetBool();
 	const bool bindSkydiveState = bridge_skydive_state_bind.GetBool();
 	// NOTE: NO type==10 skip here -- the world prop "DT_WORLD" is a DataTable (type 10) link that must
@@ -7069,6 +7901,25 @@ static void DTExtend_RenameProps()
 					}
 				}
 			}
+			if (!didRename && bClientS30)
+			{
+				for (int ri = 0; ri < (int)SDK_ARRAYSIZE(kS30Renames); ++ri)
+				{
+					const R& r = kS30Renames[ri];
+					if (r.scope && (!tn || strcmp(tn, r.scope) != 0)) continue;
+					if (strcmp(vn, r.from) == 0)
+					{
+						if (!DTExtend_IsSafeToRead(p + SP_VARNAME, sizeof(const char*), true))
+							break;
+						*reinterpret_cast<const char**>(p + SP_VARNAME) = r.to;
+						++renamed;
+						++s30Hits[ri];
+						didRename = true;
+						DTExtend_WarnDuplicateRenameTarget(props, nProps, i, tn, r.to);
+						break;
+					}
+				}
+			}
 			if (didRename || !bindWeapIdeal) continue;
 			for (int ri = 0; ri < (int)SDK_ARRAYSIZE(kWeapIdealRenames); ++ri)
 			{
@@ -7099,6 +7950,17 @@ static void DTExtend_RenameProps()
 		Warning(eDLL_T::ENGINE,
 			"[PROP-RENAME] skipped %d table(s) (preflight unreadable) -- rename pass incomplete (green counts may lie)\n",
 			skippedTables);
+	}
+
+	for (int ri = 0; bClientS30 && ri < (int)SDK_ARRAYSIZE(kS30Renames); ++ri)
+	{
+		const R& r = kS30Renames[ri];
+		if (s30Hits[ri] > 0)
+			Msg(eDLL_T::ENGINE, "[PROP-RENAME] S30 %s.%s -> %s on %d prop(s)\n",
+				r.scope ? r.scope : "*", r.from, r.to, s30Hits[ri]);
+		else
+			Warning(eDLL_T::ENGINE, "[PROP-RENAME] S30 entry never fired '%s' -> '%s' (scope=%s)\n",
+				r.from, r.to, r.scope ? r.scope : "*");
 	}
 
 	// Tripwire: a rename whose from-name never matched any SendProp is silent
@@ -7430,14 +8292,55 @@ static void DTExtend_ApplyPFlagsSlots8()
 		}
 	}
 }
+// A 10-bit m_animPlaybackRate over [0, 128] without SPROP_ROUNDDOWN decodes 1.0 as 1.00098
+// on S30; the client re-anchors a sprinting viewmodel whenever the rate differs from its
+// predicted 1.0. A 127.875 top puts the prop on the 0.125 grid the ROUNDDOWN copies use.
+static void DTExtend_S30PlaybackRateGrid()
+{
+	if (!Bridge_ClientIsS30())
+		return;
+
+	int fixed = 0;
+	for (int t = 0; t < s_cachedSendTableCount; ++t)
+	{
+		uint8_t* table = reinterpret_cast<uint8_t*>(s_cachedSendTablePtrs[t]);
+		if (!table || !ODP_IsReadable(table, 0x4C0 + 8))
+			continue;
+		const char* tn = *reinterpret_cast<const char**>(table + ST_NETTABLENAME);
+		uint8_t* props = *reinterpret_cast<uint8_t**>(table + ST_PROPS);
+		const int nProps = *reinterpret_cast<int*>(table + ST_NPROPS);
+		if (!props || nProps <= 0 || nProps > 4096 || !ODP_IsReadable(props, static_cast<size_t>(nProps) * SP_SIZE))
+			continue;
+		for (int i = 0; i < nProps; ++i)
+		{
+			uint8_t* p = props + static_cast<uint64_t>(i) * SP_SIZE;
+			if (*reinterpret_cast<int*>(p + SP_TYPE) != 1)
+				continue;
+			const char* nm = *reinterpret_cast<const char**>(p + SP_VARNAME);
+			if (ODP_StrLenSafe(nm, 96) < 0 || strcmp(nm, "m_animPlaybackRate") != 0)
+				continue;
+			const int nBits = *reinterpret_cast<int*>(p + SP_NBITS);
+			const float flLow = *reinterpret_cast<float*>(p + SP_LOW);
+			float& flHigh = *reinterpret_cast<float*>(p + SP_HIGH);
+			const int nFlags = *reinterpret_cast<int*>(p + SP_FLAGS);
+			if (nBits != 10 || flLow != 0.0f || flHigh != 128.0f || (nFlags & 0x8))
+				continue;
+			flHigh = 127.875f;
+			++fixed;
+			Msg(eDLL_T::ENGINE, "[PLAYRATE-GRID] %s.m_animPlaybackRate top 128 -> 127.875 (flags 0x%X)\n",
+				tn ? tn : "?", nFlags);
+		}
+	}
+	Msg(eDLL_T::ENGINE, "[PLAYRATE-GRID] %d m_animPlaybackRate prop(s) moved to the 0.125 grid\n", fixed);
+}
+
 
 // Comprehensive model-index re-widen. s_bitWidthOverrides only enumerates the NATIVE tables that carry an independent 13b m_nModelIndex; but bridge-synthesized S21 classes (s_s21Classes: DT_TriggerCylinderHeavy/Networked, DT_TriggerSlipSphere, DT_LootGrabber, DT_EnvDecoy, DT_CarePackageInsightProp) carry their OWN 13b model- index SendProps the per-class list never named.
 // The shared DT_BaseEntity widen does not reach them (the synth/reparent chain points at independent copies), so the dedi packs 13 while the client decodes 14 -> bitstream drift -> ReadPropIdx over-run -> OOB -> dropped snapshot ([FLATN-SCAN] found 9 such props across 6 classes).
-static bool s_modelIndexRewidenApplied = false;
+// Idempotent (only ever widens): it runs again after the S21 deep-clone so the props that pass clones get the
+// same width.
 static void DTExtend_RewidenAllModelIndexProps()
 {
-	if (s_modelIndexRewidenApplied) return;
-	s_modelIndexRewidenApplied = true;
 
 	int widened = 0;
 	int skippedTables = 0;
@@ -7466,18 +8369,24 @@ static void DTExtend_RewidenAllModelIndexProps()
 			if (*reinterpret_cast<int*>(p + SP_TYPE) == 10) continue; // DataTable link
 			const char* nm = *reinterpret_cast<const char**>(p + SP_VARNAME);
 			if (ODP_StrLenSafe(nm, 96) < 0 || !strstr(nm, "ModelIndex")) continue;
+			// The proxy (0x34F780) sign-extends a 16-bit index into a SIGNED int prop: 14 bits hold
+			// -8192..8191, so an index past 8191 wrapped by 8192 into the brush models
+			// (mp_rr_desertlands_mu5: 8781 precached, loot rollers/drones/doors arrived as '*N').
+			// 15 signed bits cover -1 (no model) and the whole 16384-entry modelprecache table.
 			int* pnb = reinterpret_cast<int*>(p + SP_NBITS);
-			if (*pnb == 13)
+			const bool bUnsigned = (*reinterpret_cast<int*>(p + SP_FLAGS) & 1) != 0;
+			if (*reinterpret_cast<int*>(p + SP_TYPE) == 0 && *pnb >= 13 && *pnb < (bUnsigned ? 14 : 15))
 			{
-				*pnb = 14;
+				const int nOld = *pnb;
+				*pnb = bUnsigned ? 14 : 15;
 				++widened;
 				Msg(eDLL_T::ENGINE,
-					"[MDLIDX-REWIDEN] %s.%s nBits 13 -> 14\n", tn ? tn : "?", nm);
+					"[MDLIDX-REWIDEN] %s.%s nBits %d -> %d\n", tn ? tn : "?", nm, nOld, *pnb);
 			}
 		}
 	}
 	Msg(eDLL_T::ENGINE,
-		"[MDLIDX-REWIDEN] comprehensive pass: widened %d model-index SendProp(s) 13->14 "
+		"[MDLIDX-REWIDEN] comprehensive pass: widened %d model-index SendProp(s) to 15 bits (14 unsigned) "
 		"across %d cached tables\n", widened, s_cachedSendTableCount);
 	if (skippedTables > 0)
 		Warning(eDLL_T::ENGINE,
@@ -7486,11 +8395,9 @@ static void DTExtend_RewidenAllModelIndexProps()
 
 // Comprehensive effect-index re-widen -- the effect-index twin of the model-index pass above, added for the SAME reason it was needed there. s_bitWidthOverrides enumerates only DT_TEScriptParticleSystem +...OnEntity and ASSUMES...OnEntityWithPos (and any other carrier) inherits the m_effectIndex widen.
 // But the synth/reparent chain makes INDEPENDENT prop copies (exactly how the per-class model-index list missed 9 props), so an assumed-inherited m_effectIndex can still be 11b: the dedi then packs 11 while the 12b client decodes 12 -> bitstream drift, AND the index wraps (& 0x7FF) for the ~1600 ParticleEffectNames entries at idx >= 2048 (table holds 3682) -> wrong/garbage particle definition -> uninitialized collection control points -> the bangalore-tactical crash.
-static bool s_effectIndexRewidenApplied = false;
+// Idempotent (11 -> 12 only): runs again after the S21 deep-clone, like the model-index pass.
 static void DTExtend_RewidenAllEffectIndexProps()
 {
-	if (s_effectIndexRewidenApplied) return;
-	s_effectIndexRewidenApplied = true;
 
 	int widened = 0;
 	int skippedTables = 0;
@@ -7536,6 +8443,63 @@ static void DTExtend_RewidenAllEffectIndexProps()
 	if (skippedTables > 0)
 		Warning(eDLL_T::ENGINE,
 			"[FXIDX-REWIDEN] skipped %d table(s) (preflight unreadable)\n", skippedTables);
+}
+
+// Weapon class index re-widen. The dedi ships every prop that carries a WeaponNames row
+// (DT_WeaponX.m_weaponNameIndex, DT_Projectile / DT_TEProjectileTrail.m_weaponClassIndex) as
+// unsigned 8 bits; the grown table (weapon_type_grow.cpp) hands out rows up to 510, and the S21
+// client's own width is 9 (511 = no weapon), which is also what the dedi's 0xFFFF becomes.
+static constexpr int kWeaponIndexBits = 9;
+static bool s_weaponIndexRewidenApplied = false;
+static void DTExtend_RewidenAllWeaponIndexProps()
+{
+	if (s_weaponIndexRewidenApplied) return;
+	s_weaponIndexRewidenApplied = true;
+
+	int widened = 0;
+	int skippedTables = 0;
+	for (int t = 0; t < s_cachedSendTableCount; ++t)
+	{
+		uint8_t* table = reinterpret_cast<uint8_t*>(s_cachedSendTablePtrs[t]);
+		if (!table) continue;
+		if (!ODP_IsReadable(table, 0x4C0 + 8))
+		{
+			++skippedTables;
+			continue;
+		}
+		const char* tn = *reinterpret_cast<const char**>(table + ST_NETTABLENAME);
+		uint8_t* props = *reinterpret_cast<uint8_t**>(table + ST_PROPS);
+		const int nProps = *reinterpret_cast<int*>(table + ST_NPROPS);
+		if (!props || nProps <= 0 || nProps > 4096) continue;
+		if (!ODP_IsReadable(props, static_cast<size_t>(nProps) * SP_SIZE))
+		{
+			++skippedTables;
+			continue;
+		}
+		for (int i = 0; i < nProps; ++i)
+		{
+			uint8_t* p = props + static_cast<uint64_t>(i) * SP_SIZE;
+			if (*reinterpret_cast<int*>(p + SP_TYPE) != 0) continue; // DPT_Int only
+			const char* nm = *reinterpret_cast<const char**>(p + SP_VARNAME);
+			if (ODP_StrLenSafe(nm, 96) < 0 ||
+				(strcmp(nm, "m_weaponNameIndex") != 0 && strcmp(nm, "m_weaponClassIndex") != 0))
+				continue;
+			int* pnb = reinterpret_cast<int*>(p + SP_NBITS);
+			const int before = *pnb;
+			if (before < kWeaponIndexBits)
+			{
+				*pnb = kWeaponIndexBits;
+				++widened;
+				Msg(eDLL_T::ENGINE, "[WPNIDX-REWIDEN] %s.%s nBits %d -> %d\n",
+					tn ? tn : "?", nm, before, kWeaponIndexBits);
+			}
+		}
+	}
+	Msg(eDLL_T::ENGINE,
+		"[WPNIDX-REWIDEN] widened %d weapon-index SendProp(s) to %d bits across %d cached tables\n",
+		widened, kWeaponIndexBits, s_cachedSendTableCount);
+	if (skippedTables > 0)
+		Warning(eDLL_T::ENGINE, "[WPNIDX-REWIDEN] skipped %d table(s) (preflight unreadable)\n", skippedTables);
 }
 
 // m_camoIndex dedi->S21 sentinel translation.
@@ -7902,7 +8866,7 @@ static void __fastcall WeapState_XlatProxy(void* pProp, void* pStruct,
 	}
 
 	const bool bXlat = bridge_weapstate_s21_ordinals.GetBool();
-	int out = bXlat ? WeapState_S3ToS21(v) : v;
+	int out = !bXlat ? v : Bridge_ClientIsS30() ? WeapState_S3ToS30(v) : WeapState_S3ToS21(v);
 
 	if (bXlat && bridge_weapstate_energize.GetBool() && pStruct)
 	{
@@ -8031,6 +8995,69 @@ static void DTExtend_ApplyWeapStateXlatProxy()
 	BridgeReady_Report("WeapState_XlatProxy", installed, 1);
 }
 
+// [SHOTCOUNT] m_shotCount / m_attackTimeThisFrame carry the S30 trigger-release rule (weapon_shot_count.cpp).
+// Both live in DT_WeaponX sub-tables and ship with a NULL proxy (plain field read).
+static bool s_shotCountProxyApplied = false;
+static void DTExtend_InstallShotCountInTree(uint8_t* table, bool bWeaponTree, int& nShotCount, int& nAttackTime, int depth = 0)
+{
+	if (!table || depth > 32 || !ODP_IsReadable(table, 0x4C0 + 8))
+		return;
+	const char* tn = *reinterpret_cast<const char**>(table + ST_NETTABLENAME);
+	if (ODP_StrLenSafe(tn, 64) < 0)
+		return;
+	bWeaponTree = bWeaponTree || strncmp(tn, "DT_WeaponX", 10) == 0;
+	uint8_t* props = *reinterpret_cast<uint8_t**>(table + ST_PROPS);
+	const int nProps = *reinterpret_cast<int*>(table + ST_NPROPS);
+	if (!props || nProps <= 0 || nProps > 4096)
+		return;
+	if (!ODP_IsReadable(props, static_cast<size_t>(nProps) * SP_SIZE))
+		return;
+
+	for (int i = 0; i < nProps; ++i)
+	{
+		uint8_t* p = props + static_cast<uint64_t>(i) * SP_SIZE;
+		const int type = *reinterpret_cast<int*>(p + SP_TYPE);
+		if (type == static_cast<int>(SendPropType::DPT_DataTable))
+		{
+			DTExtend_InstallShotCountInTree(*reinterpret_cast<uint8_t**>(p + 0x70), bWeaponTree, nShotCount, nAttackTime, depth + 1);
+			continue;
+		}
+		if (!bWeaponTree)
+			continue;
+		const char* nm = *reinterpret_cast<const char**>(p + SP_VARNAME);
+		if (ODP_StrLenSafe(nm, 64) < 0)
+			continue;
+		uintptr_t* const pProxy = reinterpret_cast<uintptr_t*>(p + 0x60);
+		const bool bShotCount = type == static_cast<int>(SendPropType::DPT_Int) && strcmp(nm, "m_shotCount") == 0;
+		const bool bAttackTime = (type == static_cast<int>(SendPropType::DPT_Float) || type == static_cast<int>(SendPropType::DPT_Time))
+			&& strcmp(nm, "m_attackTimeThisFrame") == 0;
+		if (!bShotCount && !bAttackTime)
+			continue;
+		const uintptr_t ours = bShotCount ? (uintptr_t)&WeaponShotCount_ShotCountProxy : (uintptr_t)&WeaponShotCount_AttackTimeProxy;
+		if (*pProxy == ours)
+			continue; // shared sub-table pointer
+		if (!WeaponShotCount_SetNativeProxy(bAttackTime, reinterpret_cast<WeaponShotCountProxyFn>(*pProxy)))
+			continue;
+		*pProxy = ours;
+		++(bShotCount ? nShotCount : nAttackTime);
+		Msg(eDLL_T::ENGINE, "[SHOTCOUNT] %s.%s (type %d off 0x%X) -> S30 release-rule proxy installed\n", tn, nm, type,
+			*reinterpret_cast<const uint32_t*>(p + SP_OFFSET) & 0xFFFFF);
+	}
+}
+
+static void DTExtend_ApplyShotCountProxy()
+{
+	if (s_shotCountProxyApplied) return;
+	s_shotCountProxyApplied = true;
+
+	int nShotCount = 0;
+	int nAttackTime = 0;
+	for (int t = 0; t < s_cachedSendTableCount; ++t)
+		DTExtend_InstallShotCountInTree(reinterpret_cast<uint8_t*>(s_cachedSendTablePtrs[t]), false, nShotCount, nAttackTime);
+	BridgeReady_Report("WeaponShotCount_ShotCountProxy", nShotCount, 1);
+	BridgeReady_Report("WeaponShotCount_AttackTimeProxy", nAttackTime, 1);
+}
+
 //=============================================================================
 // [COLGROUP-XLAT] dedi->S21 m_CollisionGroup wire remap.
 // Each script VM binds TRACE_COLLISION_GROUP_* from its own engine table, and
@@ -8081,6 +9108,7 @@ static const ColGroupPair_t s_colGroupMap[] = {
 	{ 19, 21, "BLOCK_WEAPONS"             },
 	{ 20, 22, "BLOCK_WEAPONS_AND_PHYSICS" },
 	{ 21, 23, "(unnamed, no-collide)"     },
+	{ 22, 24, "HOVER_VEHICLE"             }, // added to the dedi rules by the hover vehicle
 };
 
 // 6b prop, so the whole domain fits a 64-entry seen-mask for the one-shot report.
@@ -8151,6 +9179,106 @@ static void __fastcall CollisionGroup_XlatProxy(void* pProp, void* pStruct,
 	}
 
 	*(int*)pOut = bridge_colgroup_xlat.GetBool() ? CollisionGroup_S3ToS21(v, pStruct) : v;
+}
+
+//=============================================================================
+// [FOLLOWER-SOLID] A SOLID_VPHYSICS prop whose model declares bone followers
+// (loot bins, doors) collides through phys_bone_follower entities, and the dedi
+// marks the prop itself FSOLID_NOT_SOLID. The S30 client has no bone-follower
+// class and collides with the prop's own per-bone collision parts instead, so
+// the prop is sent solid whenever one of its followers is solid.
+//=============================================================================
+static ConVar bridge_follower_solid_mirror("bridge_follower_solid_mirror", "1", FCVAR_RELEASE,
+	"Send a bone-follower prop as solid to the S30 client while any of its followers "
+	"is solid (the S30 client has no bone-follower class). 0 = send the dedi's raw "
+	"FSOLID_NOT_SOLID, which leaves loot bins and doors solid on the server only.");
+
+static constexpr int FSOLID_NOT_SOLID_FLAG = 0x4;
+static constexpr int SOLID_VPHYSICS_TYPE = 6;
+static constexpr ptrdiff_t COLLPROP_OFF_OUTER = 0x8;
+static constexpr ptrdiff_t COLLPROP_OFF_SOLIDFLAGS = 0x28;
+static constexpr ptrdiff_t COLLPROP_OFF_SOLIDTYPE = 0x2C;
+static constexpr ptrdiff_t ENT_OFF_COLLISION = 0x328;
+
+static void __fastcall SolidFlags_FollowerMirrorProxy(void* pProp, void* pStruct,
+	void* /*pData*/, void* pOut, int /*iElement*/, int /*objectID*/)
+{
+	if (!pOut) return;
+	int v = 0;
+	if (pStruct && pProp)
+	{
+		const int off = *(int*)((const char*)pProp + SP_OFFSET) & 0xFFFFF;
+		v = *(const int*)((const char*)pStruct + off);
+	}
+
+	if ((v & FSOLID_NOT_SOLID_FLAG) && pStruct && bridge_follower_solid_mirror.GetBool())
+	{
+		const uint8_t* const pColl = static_cast<const uint8_t*>(pStruct);
+		const uint8_t* const pOuter = *reinterpret_cast<const uint8_t* const*>(pColl + COLLPROP_OFF_OUTER);
+
+		if (pOuter && pOuter + ENT_OFF_COLLISION == pColl
+			&& pColl[COLLPROP_OFF_SOLIDTYPE] == SOLID_VPHYSICS_TYPE)
+		{
+			if (BoneFollower_IsOwner(pOuter) && BoneFollower_AnySolid(pOuter))
+			{
+				v &= ~FSOLID_NOT_SOLID_FLAG;
+			}
+		}
+	}
+
+	*(int*)pOut = v;
+}
+
+static bool s_followerSolidProxyApplied = false;
+static void DTExtend_ApplyFollowerSolidProxy()
+{
+	if (s_followerSolidProxyApplied) return;
+	s_followerSolidProxyApplied = true;
+
+	if (!Bridge_ClientIsS30())
+		return;
+
+	if (!BoneFollower_IsResolved())
+	{
+		Warning(eDLL_T::ENGINE,
+			"[FOLLOWER-SOLID] bone-follower CreateVPhysics pattern unresolved -- loot bins and "
+			"doors stay solid on the server only for the S30 client\n");
+		BridgeReady_Report("FollowerSolid_Proxy", 0, 1);
+		return;
+	}
+
+	int installed = 0;
+	for (int t = 0; t < s_cachedSendTableCount; ++t)
+	{
+		uint8_t* table = reinterpret_cast<uint8_t*>(s_cachedSendTablePtrs[t]);
+		if (!table || !ODP_IsReadable(table, 0x4C0 + 8)) continue;
+		const char* tn = *reinterpret_cast<const char**>(table + ST_NETTABLENAME);
+		if (ODP_StrLenSafe(tn, 64) < 0 || strcmp(tn, "DT_CollisionProperty") != 0) continue;
+		uint8_t* props = *reinterpret_cast<uint8_t**>(table + ST_PROPS);
+		const int nProps = *reinterpret_cast<int*>(table + ST_NPROPS);
+		if (!props || nProps <= 0 || nProps > 4096) continue;
+		if (!ODP_IsReadable(props, static_cast<size_t>(nProps) * SP_SIZE)) continue;
+
+		for (int i = 0; i < nProps; ++i)
+		{
+			uint8_t* p = props + static_cast<uint64_t>(i) * SP_SIZE;
+			if (*reinterpret_cast<int*>(p + SP_TYPE) != 0) continue;
+			const char* nm = *reinterpret_cast<const char**>(p + SP_VARNAME);
+			if (ODP_StrLenSafe(nm, 64) < 0 || strcmp(nm, "m_usSolidFlags") != 0) continue;
+			if ((*reinterpret_cast<int*>(p + SP_OFFSET) & 0xFFFFF) != COLLPROP_OFF_SOLIDFLAGS)
+			{
+				Warning(eDLL_T::ENGINE,
+					"[FOLLOWER-SOLID] DT_CollisionProperty.m_usSolidFlags is not at +0x%X -- proxy not installed\n",
+					static_cast<int>(COLLPROP_OFF_SOLIDFLAGS));
+				continue;
+			}
+			*reinterpret_cast<uintptr_t*>(p + 0x60) = (uintptr_t)&SolidFlags_FollowerMirrorProxy;
+			++installed;
+		}
+	}
+
+	Msg(eDLL_T::ENGINE, "[FOLLOWER-SOLID] installed %d m_usSolidFlags proxy(ies)\n", installed);
+	BridgeReady_Report("FollowerSolid_Proxy", installed, 1);
 }
 
 //-----------------------------------------------------------------------------
@@ -8403,11 +9531,9 @@ static void DTExtend_InstallPlayAnimTypeXlate(void** tables, int count)
 
 // [REGEN-WIRE] m_lastRegenTime is DPT_Time, and DPT_Time crosses this bridge as an ABSOLUTE stamp with no rebase at either end.
 // The receiver's proxy adds gpGlobals+0x2C, which is CGlobalVarsBase::replayDelay -- zero outside replay playback.
-static ConVar bridge_regen_stamp_wire("bridge_regen_stamp_wire", "1", FCVAR_RELEASE,
-	"S21 bridge: send m_lastRegenTime as the inactive sentinel (-1) instead of the "
-	"dedi's stale absolute stamp. The dedi never runs the ammo-regen FSM, so its raw "
-	"value is an old stamp in the server's time epoch that the client cannot match. "
-	"0 = raw S3 value.");
+static ConVar bridge_regen_stamp_wire("bridge_regen_stamp_wire", "0", FCVAR_RELEASE,
+	"Send m_lastRegenTime as the inactive sentinel (-1) instead of the dedi's own "
+	"regen stamp. 0 = the dedi's value (its regen FSM authors it).");
 
 static void __fastcall RegenStamp_WireProxy(void* pProp, void* pStruct,
 	void* pData, void* pOut, int /*iElement*/, int /*objectID*/)
@@ -8426,6 +9552,19 @@ static void __fastcall RegenStamp_WireProxy(void* pProp, void* pStruct,
 			*reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(pProp) + SP_OFFSET) & 0xFFFFF;
 		flValue = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pStruct) + off);
 	}
+
+	// Whether the server-half regen FSM authors the stamp at all.
+	static float s_flLastRaw = 0.f;
+	static uint32_t s_nRawLogs = 0;
+	if (flValue > 0.f && flValue != s_flLastRaw && s_nRawLogs < 32)
+	{
+		++s_nRawLogs;
+		Msg(eDLL_T::SERVER, "[REGEN-WIRE] raw m_lastRegenTime %.4f on %p (curTime %.4f)%s\n",
+			flValue, pStruct, gpGlobals ? gpGlobals->curTime : 0.f,
+			bridge_regen_stamp_wire.GetBool() ? " -- sent as -1" : "");
+	}
+	if (flValue > 0.f)
+		s_flLastRaw = flValue;
 
 	if (bridge_regen_stamp_wire.GetBool())
 		flValue = -1.0f;
@@ -8662,7 +9801,16 @@ static void __fastcall ModBitfieldCurrent_WireProxy(void* pProp, void* pStruct,
 		*reinterpret_cast<uint32_t*>(pOut) = pData ? *reinterpret_cast<const uint32_t*>(pData) : 0;
 
 	if (pStruct)
-		*reinterpret_cast<uint32_t*>(pOut) &= ~AkimboBridge_GetModBitfieldDisabled(pStruct);
+	{
+		const uint32_t nDisabled = AkimboBridge_GetModBitfieldDisabled(pStruct);
+		if (nDisabled)
+		{
+			// CWeaponX: WeaponInfo* at +0x15A8
+			*reinterpret_cast<uint32_t*>(pOut) = WeaponModsExt_MaskMinus(
+				*reinterpret_cast<void* const*>(static_cast<const uint8_t*>(pStruct) + 0x15A8),
+				*reinterpret_cast<const uint32_t*>(pOut), nDisabled);
+		}
+	}
 }
 
 static int DTExtend_InstallModBitfieldCurrentWireInTree(uint8_t* table, int& nFound, int depth = 0)
@@ -8684,9 +9832,11 @@ static int DTExtend_InstallModBitfieldCurrentWireInTree(uint8_t* table, int& nFo
 		if (!name || strcmp(name, "m_modBitfieldCurrent") != 0)
 			continue;
 
-		++nFound;
-		const uint32_t off = *reinterpret_cast<const uint32_t*>(prop + SP_OFFSET) & 0xFFFFF;
 		const int spType = *reinterpret_cast<const int*>(prop + SP_TYPE);
+		++nFound;
+		if (spType == static_cast<int>(SendPropType::DPT_DataTable))
+			continue; // S30 word table (weapon_mods_wire); its words read through this proxy
+		const uint32_t off = *reinterpret_cast<const uint32_t*>(prop + SP_OFFSET) & 0xFFFFF;
 		if (!tableName || strcmp(tableName, "DT_WeaponX") != 0
 			|| off != kWeaponModBitfieldCurrentOffset
 			|| spType != static_cast<int>(SendPropType::DPT_Int))
@@ -9633,18 +10783,22 @@ static char Hook_SendTable_Init(void** tables, int count)
 		// Comprehensive effect-index re-widen (twin of the model-index pass) -- catches any *EffectIndex* SendProp the 2-entry s_bitWidthOverrides + assumed-inheritance missed (e.g.
 		// DT_TEScriptParticleSystemOnEntityWithPos as an independent synth copy), so no ParticleEffectNames index >= 2048 truncates.
 		DTExtend_RewidenAllEffectIndexProps();
+		DTExtend_RewidenAllWeaponIndexProps();
 		// Translate m_camoIndex's dedi '-1 = no camo' sentinel to S21's '0 = no camo' on the wire across every carrier (DT_BaseAnimating, DT_PropSurvival, lightweight/ future).
 		// Fixes the camo OOB AV at the authoritative encode boundary so the S21 client never receives -1.
 		DTExtend_ApplyCamoSentinelProxy();
+		DTExtend_ApplyCustomActAttachmentProxy();
 		// [WEAP-ACT-XLAT] Translate m_idealActivity's dedi activity ID to its S21 equivalent at the wire-encode boundary (only meaningful once bridge_weap_ideal_bind has renamed the dedi prop into the S21 name).
 		// Reuses the activity translation map.
 		DTExtend_ApplyWeapIdealActivityXlatProxy();
 		// [WEAPSTATE-XLAT] Translate DT_WeaponX.m_weapState from dedi's 22-state enum to S21's 25-state one at the same wire-encode boundary (S21 inserted ENERGIZE at 8 and COOLDOWN_OVERHEAT at 22).
 		// Sender-side by design -- every client-side attempt degenerated into a compare mask on a predicted field.
 		DTExtend_ApplyWeapStateXlatProxy();
+		DTExtend_ApplyShotCountProxy();
 		// [COLGROUP-XLAT] Translate m_CollisionGroup from the dedi collision-group enum to S21's at the same wire-encode boundary (S21 inserted groups, shifting PLAYER/BREAKABLE_GLASS/NPC/WEAPON/PROJECTILE by 1 and BLOCK_WEAPONS by 2).
 		// The dedi keeps its own index for local collision; only the wire value moves.
 		DTExtend_ApplyCollisionGroupXlatProxy();
+		DTExtend_ApplyFollowerSolidProxy();
 		// Insert missing inheritance levels (synthesized wrapper SendTables).
 		// For chain-mismatch divergent classes where S21 added a level the dedi's dedi chain lacks (e.g.
 		DTExtend_InsertWrapperTables();
@@ -9661,6 +10815,8 @@ static char Hook_SendTable_Init(void** tables, int count)
 		// S21 DataTable[64] arrays sourced from s_deathFields (ConVar-gated,
 		// sdk_deathfield_native_dt, default on).
 		DTExtend_BuildDeathFieldArrays(tables, count);
+		DTExtend_BuildAllianceMaskArrays(tables, count);
+		SlipTouchWire_Build(tables, count);
 		DTExtend_DeathFieldTreeDump("post-build");
 		// DT_GlobalNonRewinding.m_playerMiscData: N x DT_NonRewindMiscData
 		// (ConVar-gated sdk_nonrewind_misc_dt, default off). After DeathField so
@@ -9670,9 +10826,20 @@ static char Hook_SendTable_Init(void** tables, int count)
 		// (ConVar-gated sdk_conn_quality_dt, default on).
 		DTExtend_BuildConnectionQualityIndex(tables, count);
 
+		// +bridge_client_set s30: the script netvar arrays in the S30 client's counts
+		// (sndc_s30_remap). Before the deep-clone so its wrapper snapshots carry the
+		// reshaped props.
+		SNDCS30_ReshapeSendTables(tables, count, false);
+
 		// S21 wrapper deep-clone.
 		// MUST be the last structural pass: every wrapper is a snapshot of a native tree, and the S21 client resolves a DataTable prop's child BY TABLE NAME over the tables it received, so it binds the NATIVE table of that name -- not our copy.
 		DTExtend_PostApplyS21Overrides(tables, count);
+		// The tables the deep-clone made (PLAYER_EXCLUSIVE_EXPANDED, in S21's layout).
+		SNDCS30_ReshapeSendTables(tables, count, true);
+		// The deep-clone's copies were taken before the index widens reached them.
+		DTExtend_RewidenAllModelIndexProps();
+		DTExtend_RewidenAllEffectIndexProps();
+		DTExtend_S30PlaybackRateGrid();
 
 // [PARENT-FIX-FINAL] the ONE authoritative global parentTable pass.
 // Every structural pass above (PostApplyS21Overrides / Relocate / Copy / InsertWrapper / Bracketize / Offhand / DeathField) memcpy's SendProps or clones foreign templates, leaving +0x08 pointing at a foreign table; the encoder then resolves structBase from a foreign class index (the changelevel pack memmove-AV class).
@@ -9705,6 +10872,12 @@ static char Hook_SendTable_Init(void** tables, int count)
 	DTExtend_InstallStatusComboWire(tables, count);
 #ifndef CLIENT_DLL
 	DTExtend_InstallModBitfieldCurrentWire(tables, count);
+	// After the Current proxy is armed: the retyped words read through it.
+	if (Bridge_ClientIsS30())
+	{
+		WeaponModsWire_Install(tables, count);
+		ClassModsWire_Install(tables, count);
+	}
 #endif // !CLIENT_DLL
 	DTExtend_InstallPlayAnimTypeXlate(tables, count);
 	DTExtend_InstallRegenStampWire(tables, count);
@@ -9717,9 +10890,8 @@ static char Hook_SendTable_Init(void** tables, int count)
 	DTExtend_DeathFieldTreeDump("pre-init");
 	const char stInitRet = v_SendTable_Init(tables, count);
 
-	// [ZIPRAIL-PACK] The synthetic CZiprail wrapper is never in tables (it's only reachable via the entity factory), so the engine's precalc build above never touches it -- its precalc stays NULL forever, which packs every promoted entity AND the class instancebaseline as header-only (zero fields), so the S21 client never creates the entity.
-	// Build the wrapper its OWN precalc from its OWN complete deep-clone tree (the same per-table flatten SendTable_Init runs), so ALL props pack -- base origin/ cell + m_ziplineRestPositions.
-	DTExtend_ZiprailBuildOwnPrecalc();
+	// Synthetic class wrappers are reachable only through their factories, so the flatten above skips them.
+	DTExtend_BuildWrapperPrecalcs();
 	DTExtend_DeathFieldReinstallPostInit();
 	DTExtend_NonRewindMiscReinstallPostInit();
 
@@ -9798,7 +10970,7 @@ void VDTExtend::GetFun(void) const
 
 	// CSendTablePrecalc builder -- big-stack-frame prologue
 	// (mov eax,<stacksize>; call __chkstk) + `mov r14,[rcx+0x48]`. Called
-	// directly by DTExtend_ZiprailBuildOwnPrecalc.
+	// directly by DTExtend_BuildWrapperPrecalcs.
 	Module_FindPattern(g_GameDll,
 		"48 89 5C 24 ?? 55 56 57 41 56 41 57 48 8D AC 24 ?? ?? ?? ?? B8 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 2B E0 4C 8B 71")
 		.GetPtr(v_SendTable_BuildPrecalc);
@@ -10014,8 +11186,15 @@ void DTExtend_LevelShutdown()
 	ConnQuality_LevelShutdown();
 
 	// Item-flavor sidecar is keyed by raw entity pointer, so every entry is stale the moment the map tears down -- and the allocator hands those addresses back out, which would attach the previous owner's cosmetic to whatever lands there next.
+	AcquireSRWLockExclusive(&s_itemFlavorLock);
 	s_itemFlavorGUIDCount = 0;
+	ReleaseSRWLockExclusive(&s_itemFlavorLock);
+	AcquireSRWLockExclusive(&s_ignoreParentRotLock);
 	s_ignoreParentRotCount = 0;
+	ReleaseSRWLockExclusive(&s_ignoreParentRotLock);
+	AcquireSRWLockExclusive(&s_launchOriginLock);
+	memset(s_launchOrigins, 0, sizeof(s_launchOrigins));
+	ReleaseSRWLockExclusive(&s_launchOriginLock);
 	s_animRelativeToGroundCount = 0;
 	PlayerExtend_LevelShutdown();
 	TrackEntity_LevelShutdown();
@@ -10031,9 +11210,12 @@ void DTExtend_LevelShutdown()
 		s_pendingSwap[i].originalClass = 0;
 		s_swappedEntities[i].entityPtr = 0;
 		s_swappedEntities[i].originalServerClass = 0;
+		s_swappedEntities[i].nEdict = 0;
 	}
 	s_pendingSwapCount = 0;
 	s_swappedCount = 0;
+	s_pendingSwapHigh = 0;
+	s_swappedHigh = 0;
 
 	// Ziprail chain registry + KeyValue-observer meta table now live in
 	// zipline_validation.cpp; clear them here too

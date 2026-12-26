@@ -14,6 +14,9 @@ class CSquirrelVM;
 // Late CLIENT VM native: SetLocalDoubleJumpPowerEnabled.
 void DoubleJumpPowerClient_RegisterClientFunctions(CSquirrelVM* s);
 
+// Runs C_GameMovement::Jump through pfnJump with the double-jump power gate.
+char DoubleJumpPowerClient_CallJump(void* ctx, char (*pfnJump)(void*));
+
 ///////////////////////////////////////////////////////////////////////////////
 class VDoubleJumpPowerClient : public IDetour
 {

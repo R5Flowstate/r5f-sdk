@@ -18,6 +18,17 @@ static bool Script_CheckDebugOverlay(HSQUIRRELVM v)
     return false;
 }
 
+static float Script_DebugDrawDuration(const float duration)
+{
+    if (duration != duration || duration < 0.0f)
+        return 0.0f;
+    if (duration == NDEBUG_PERSIST_TILL_NEXT_SERVER || duration == NDEBUG_PERSIST_TILL_NEXT_CLIENT)
+        return 0.0f;
+    if (duration > 60.0f)
+        return 60.0f;
+    return duration;
+}
+
 SQRESULT SharedScript_DebugDrawSolidBox(HSQUIRRELVM v)
 {
     if (!Script_CheckDebugOverlay(v))
@@ -45,7 +56,7 @@ SQRESULT SharedScript_DebugDrawSolidBox(HSQUIRRELVM v)
 
     const Color color = Script_VectorToColor(colorVec, alpha);
     g_pDebugOverlay->AddBoxOverlay(*(Vector3D*)origin, *(Vector3D*)mins, *(Vector3D*)maxs,
-        color.r(), color.g(), color.b(), color.a(), drawThroughWorld, duration);
+        color.r(), color.g(), color.b(), color.a(), drawThroughWorld, Script_DebugDrawDuration(duration));
 
     SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 }
@@ -81,7 +92,7 @@ SQRESULT SharedScript_DebugDrawSweptBox(HSQUIRRELVM v)
 
     const Color color = Script_VectorToColor(colorVec, alpha);
     g_pDebugOverlay->AddSweptBoxOverlay(*(Vector3D*)start, *(Vector3D*)end, *(Vector3D*)mins, *(Vector3D*)maxs,
-        *(QAngle*)angles, color.r(), color.g(), color.b(), color.a(), drawThroughWorld, duration);
+        *(QAngle*)angles, color.r(), color.g(), color.b(), color.a(), drawThroughWorld, Script_DebugDrawDuration(duration));
 
     SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 }
@@ -113,7 +124,7 @@ SQRESULT SharedScript_DebugDrawTriangle(HSQUIRRELVM v)
 
     const Color color = Script_VectorToColor(colorVec, alpha);
     g_pDebugOverlay->AddTriangleOverlay(*(Vector3D*)p1, *(Vector3D*)p2, *(Vector3D*)p3,
-        color.r(), color.g(), color.b(), color.a(), drawThroughWorld, duration);
+        color.r(), color.g(), color.b(), color.a(), drawThroughWorld, Script_DebugDrawDuration(duration));
 
     SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 }
@@ -147,7 +158,7 @@ SQRESULT SharedScript_DebugDrawSolidSphere(HSQUIRRELVM v)
 
     const Color color = Script_VectorToColor(colorVec, alpha);
     g_pDebugOverlay->AddSphereOverlay(*(Vector3D*)origin, radius, theta, phi,
-        color.r(), color.g(), color.b(), color.a(), drawThroughWorld, duration);
+        color.r(), color.g(), color.b(), color.a(), drawThroughWorld, Script_DebugDrawDuration(duration));
 
     SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 }
@@ -179,7 +190,7 @@ SQRESULT SharedScript_DebugDrawCapsule(HSQUIRRELVM v)
 
     const Color color = Script_VectorToColor(colorVec, alpha);
     g_pDebugOverlay->AddCapsuleOverlay(*(Vector3D*)start, *(Vector3D*)end, radius,
-        color.r(), color.g(), color.b(), color.a(), drawThroughWorld, duration);
+        color.r(), color.g(), color.b(), color.a(), drawThroughWorld, Script_DebugDrawDuration(duration));
 
     SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 }

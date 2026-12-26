@@ -7,7 +7,8 @@ enum class ImGuiStyle_t
     DEFAULT,
     LEGACY,
     MODERN,
-    OG
+    OG,
+    BLUE
 };
 
 void ImGui_SetStyle(const ImGuiStyle_t style);

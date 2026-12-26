@@ -17,6 +17,8 @@ void AllianceCompat_RegisterOnVM(CSquirrelVM* s);
 void AllianceCompat_SetTeamIsInAlliance(int team, int alliance, bool inAlliance);
 bool AllianceCompat_AreTeamsInAlliance(int teamA, int teamB);
 int  AllianceCompat_GetAllianceFromTeam(int team);
+// One 64-bit word of the wire mask of an alliance: bit (team & 63) of word (team >> 6).
+uint64_t AllianceCompat_GetTeamMaskWord(int alliance, int word);
 
 #if !defined(CLIENT_DLL)
 // Goes through Hook_IsEnemyTeam so the alliance override is honoured.

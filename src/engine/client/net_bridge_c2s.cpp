@@ -1943,6 +1943,8 @@ int S21Bridge_BuildS3Packet(uint8_t* outBuf, int outBufSize,
 				s_lastSentRttTime = now;
 			}
 		}
+		void PluginNet_WriteOutgoing(bf_write* send);
+		PluginNet_WriteOutgoing(&send);
 	}
 
 	// === PAD to minimum 16 bytes ===

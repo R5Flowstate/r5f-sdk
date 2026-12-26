@@ -14,6 +14,8 @@
 #include "tier0/commandline.h"
 #include "tier2/crashreporter.h"
 #include "rtech/pak/pakstate.h"
+#include "game/server/game_globals.h"
+#include "game/server/command_redirect.h"
 /*****************************************************************************/
 #include "windows/console.h"
 #include "windows/system.h"
@@ -54,7 +56,7 @@ void Show_Emblem()
 
 	// Log the SDK's 'build_id' under the emblem.
 	Msg(eDLL_T::SYSTEM_ERROR,
-		"+---- [SERVER] Apex Legends S21 -----------[%s%010u%s]--+\n",
+		"+---- [SERVER] Apex Legends S30.1 ---------[%s%010u%s]--+\n",
 		g_svYellowF.c_str(), g_SDKDll.GetNTHeaders()->FileHeader.TimeDateStamp, g_svRedF.c_str());
 	Msg(eDLL_T::SYSTEM_ERROR, "\n");
 }
@@ -99,9 +101,7 @@ void SDK_Init()
 
 	MathLib_Init(); // Initialize Mathlib.
 
-	PEB64* pEnv = CModule::GetProcessEnvironmentBlock();
-
-	g_GameDll.InitFromBase(pEnv->ImageBaseAddress);
+	g_GameDll.InitFromBase(CModule::GetGameImageBase());
 	g_GameDll.CapturePristineCode(); // before any hook or patch
 	g_SDKDll.InitFromBase((QWORD)s_hModuleHandle);
 
@@ -207,6 +207,12 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD dwReason, LPVOID lpReserved)
 		case DLL_PROCESS_ATTACH:
 		{
 			s_hModuleHandle = hModule;
+			break;
+		}
+		case DLL_THREAD_ATTACH:
+		{
+			GameGlobals_OnThreadAttach();
+			CommandRedirect_OnThreadAttach();
 			break;
 		}
 		case DLL_PROCESS_DETACH:

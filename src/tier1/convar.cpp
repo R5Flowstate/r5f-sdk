@@ -1848,6 +1848,17 @@ void ConVar::InternalSetValue(const char* value)
 		m_Value.m_fValue = fNewValue;
 		m_Value.m_nValue = (int)(m_Value.m_fValue);
 	}
+	else
+	{
+		float fNewValue = m_Value.m_fValue;
+		if (ClampValue(fNewValue))
+		{
+			V_snprintf(tempVal, sizeof(tempVal), "%f", fNewValue);
+			newVal = tempVal;
+			m_Value.m_fValue = fNewValue;
+			m_Value.m_nValue = (int)m_Value.m_fValue;
+		}
+	}
 
 	// Note(amos): send the value that can potentially be null,
 	// since we want to track those too

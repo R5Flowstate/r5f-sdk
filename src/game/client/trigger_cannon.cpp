@@ -88,6 +88,14 @@ bool TriggerCannonClient_IsFlightLocked(const void* pPlayer)
 	return s_flLockExpireTime > TriggerCannonClient_CurTime();
 }
 
+void TriggerCannonClient_OnSessionReset(void)
+{
+	s_pLockedPlayer = nullptr;
+	s_flLockExpireTime = 0.0f;
+	s_flLockDirX = 0.0f;
+	s_flLockDirY = 0.0f;
+}
+
 //-----------------------------------------------------------------------------
 // Purpose: open the window for one predicted launch. Everything it reads is
 // either restored by a prediction replay or a networked trigger field, so a

@@ -13,14 +13,22 @@
 
 static const char* const s_sdkFeatures[] =
 {
+	"titans",
+	nullptr
+};
+
+// Unreleased features. The S30 client provides them only in dev mode, so the server must follow the same rule:
+// a mod only one side loads ends the client on its first missing weapon.
+static const char* const s_sdkDevFeatures[] =
+{
 #if defined(SDK_WIP)
 	"portal",
-	"halo_vehicles",
+	"vehicle_pack",
 #endif // SDK_WIP
 	nullptr
 };
 
-inline bool SDK_HasFeature(const char* pszFeature)
+inline bool SDK_HasFeature(const char* pszFeature, const bool bDevMode)
 {
 	if (!pszFeature || !pszFeature[0])
 		return false;
@@ -28,6 +36,12 @@ inline bool SDK_HasFeature(const char* pszFeature)
 	for (size_t i = 0; s_sdkFeatures[i]; ++i)
 	{
 		if (V_stricmp(pszFeature, s_sdkFeatures[i]) == 0)
+			return true;
+	}
+
+	for (size_t i = 0; bDevMode && s_sdkDevFeatures[i]; ++i)
+	{
+		if (V_stricmp(pszFeature, s_sdkDevFeatures[i]) == 0)
 			return true;
 	}
 

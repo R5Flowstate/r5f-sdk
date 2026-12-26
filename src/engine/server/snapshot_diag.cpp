@@ -16,10 +16,11 @@
 #include "snapshot_writer.h"
 #include "public/edict.h"
 #include "game/shared/dt_extend.h"
+#include "game/shared/sdk_entity_state.h"
 #include "game/server/weapon_select_mirror.h"
 #include "public/tier0/tslist.h"
 #include <mutex>
-#include <unordered_set>
+#include <unordered_map>
 
 #include <cstdint>
 #include <cstdio>
@@ -285,7 +286,7 @@ void Bridge_RunCanonicalClassSettingsInit(const char* siteTag)
 
 // Gated on the -1 sentinel in the layout's first qword.
 static std::mutex g_settingsAppliedMutex;
-static std::unordered_set<uint64_t> g_settingsAppliedEntities;
+static std::unordered_map<uint64_t, uint32_t> g_settingsAppliedEntities;
 
 // Sweep and loadout writes trust this cap; buffer must be at least this big.
 static constexpr uint32_t kSettingsBlockCap = 65536;
@@ -424,6 +425,23 @@ uint32_t Bridge_LookupPlayerSettingsFieldOffset(const char* pszFieldName)
 	return *reinterpret_cast<const uint32_t*>(entry + 4) & 0xFFFFFFu;
 }
 
+uint32_t Bridge_LookupPlayerSettingsFieldOffsetTyped(const char* pszFieldName, const uint16_t nType)
+{
+	if (!pszFieldName || !pszFieldName[0] || !v_SettingsLayout_LookupField)
+		return 0xFFFFFFFFu;
+
+	void* const pLayout = ResolvePlayerSettingsLayoutPtr();
+	if (!pLayout)
+		return 0xFFFFFFFFu;
+
+	const uint8_t* const entry = reinterpret_cast<const uint8_t*>(
+		v_SettingsLayout_LookupField(pLayout, pszFieldName));
+	if (!entry || *reinterpret_cast<const uint16_t*>(entry) != nType)
+		return 0xFFFFFFFFu;
+
+	return *reinterpret_cast<const uint32_t*>(entry + 4) & 0xFFFFFFu;
+}
+
 bool Bridge_HasPlayerSettingsLayout(void)
 {
 	return ResolvePlayerSettingsLayoutPtr() != nullptr;
@@ -455,19 +473,69 @@ enum GibFinderCheck_e
 	GIBCHECK_STR_UNREADABLE,
 };
 
+static bool SettingsFinderOffFits(const uint32_t valueOff, const uint32_t memberOff,
+	const uint32_t elemSize, const uint32_t blockSize)
+{
+	if (blockSize < 8u || elemSize < 8u || elemSize > 1024u || elemSize > blockSize)
+		return false;
+	if (memberOff > elemSize - 8u)
+		return false;
+	if (valueOff & 0x80000000u)
+	{
+		const uint32_t ind = valueOff & 0x7FFFFFFFu;
+		return ind <= blockSize - 8u;
+	}
+	if (valueOff > blockSize - elemSize)
+		return false;
+	if (valueOff > blockSize - memberOff - 8u)
+		return false;
+	return true;
+}
+
+static bool SettingsSlotFits(const uint32_t base, const uint32_t memberOff, const uint32_t blockSize)
+{
+	if (blockSize < 8u || memberOff >= blockSize || base >= blockSize)
+		return false;
+	if (base > blockSize - memberOff)
+		return false;
+	return (blockSize - base - memberOff) >= 8u;
+}
+
+static uint32_t PlayerSettingsDeclaredSize(const uint64_t entPtr)
+{
+	if (!entPtr)
+		return 0;
+	const uint64_t hdr = *reinterpret_cast<const uint64_t*>(entPtr + 0x5F10);
+	if (!hdr || !Mem_IsReadableCached(reinterpret_cast<const void*>(hdr), 0x3C))
+		return 0;
+	const uint32_t dataSize = *reinterpret_cast<const uint32_t*>(hdr + 0x38);
+	if (dataSize < 8u || dataSize > kSettingsBlockCap)
+		return 0;
+	return dataSize;
+}
+
 // Evaluate the engine's gib-array accessor against a live settings block. The engine spawn loop
 // dereferences slot 0 without a count check, so a null pointer here means gibs must stay off.
 static GibFinderCheck_e GibFinder_ValidatePair(const uint8_t* const pData, const uint32_t A,
-	const uint32_t B)
+	const uint32_t B, const uint32_t blockSize)
 {
+	if (!pData || blockSize < 8u)
+		return GIBCHECK_HEADER_UNREADABLE;
+
 	uint32_t base = A;
 	if (A & 0x80000000u)
 	{
-		const uint8_t* const pHdr = pData + (A & 0x7FFFFFFFu) + 4;
+		const uint32_t ind = A & 0x7FFFFFFFu;
+		if (ind > blockSize - 8u)
+			return GIBCHECK_HEADER_UNREADABLE;
+		const uint8_t* const pHdr = pData + ind + 4;
 		if (!Mem_IsReadableCached(pHdr, 4))
 			return GIBCHECK_HEADER_UNREADABLE;
 		base = *reinterpret_cast<const uint32_t*>(pHdr);
 	}
+
+	if (!SettingsSlotFits(base, B, blockSize))
+		return GIBCHECK_SLOT_UNREADABLE;
 
 	const uint8_t* const pSlot = pData + static_cast<uint64_t>(base) + B;
 	if (!Mem_IsReadableCached(pSlot, 8))
@@ -485,7 +553,7 @@ static GibFinderCheck_e GibFinder_ValidatePair(const uint8_t* const pData, const
 // Resolve one gib array finder pair (big finder + its val leaf). On validation
 // failure restores the three written dwords to their pre-patch values.
 static bool PatchOneGibFinderPair(const uintptr_t mod, const uint64_t layoutPtr,
-	const uint8_t* const pLiveBlock, const char* const pszFieldName,
+	const uint8_t* const pLiveBlock, const uint32_t blockSize, const char* const pszFieldName,
 	const uintptr_t bigFinderRva, const uintptr_t leafRva,
 	const char** const ppszMissStep, uint32_t* const pnValueOff,
 	uint32_t* const pnSubIdx, uint32_t* const pnElemSize, uint32_t* const pnMemberOff)
@@ -538,6 +606,11 @@ static bool PatchOneGibFinderPair(const uintptr_t mod, const uint64_t layoutPtr,
 		return false;
 	*pnMemberOff = memberOff;
 
+	*ppszMissStep = "offset past settings block";
+	if (!pLiveBlock || !SettingsFinderOffFits(valueOff, memberOff,
+		static_cast<uint32_t>(elemSize), blockSize))
+		return false;
+
 	volatile uint32_t* const pBigOff =
 		reinterpret_cast<volatile uint32_t*>(mod + bigFinderRva + 0x1C);
 	volatile uint32_t* const pBigElem =
@@ -554,7 +627,7 @@ static bool PatchOneGibFinderPair(const uintptr_t mod, const uint64_t layoutPtr,
 	*pLeaf = memberOff;
 
 	const GibFinderCheck_e check =
-		GibFinder_ValidatePair(pLiveBlock, valueOff, memberOff);
+		GibFinder_ValidatePair(pLiveBlock, valueOff, memberOff, blockSize);
 	if (check != GIBCHECK_OK)
 	{
 		// An empty list means the offsets are RIGHT and the layout simply has no gibs; keep
@@ -606,6 +679,15 @@ static void PatchGibFinders(const uintptr_t mod, const uint64_t layoutPtr,
 
 	const uint8_t* const pLiveBlock =
 		reinterpret_cast<const uint8_t*>(liveBlock);
+	const uint32_t blockSize = PlayerSettingsDeclaredSize(entPtr);
+	if (blockSize < 8u)
+	{
+		Warning(eDLL_T::SERVER,
+			"[GIB-FINDERS] skipped -- settings block size %u is outside the cap; "
+			"globals left untouched\n",
+			blockSize);
+		return;
+	}
 
 	struct GibPair_t
 	{
@@ -625,7 +707,7 @@ static void PatchGibFinders(const uintptr_t mod, const uint64_t layoutPtr,
 	{
 		const char* pszMiss = nullptr;
 		uint32_t valueOff = 0, subIdx = 0, elemSize = 0, memberOff = 0;
-		const bool ok = PatchOneGibFinderPair(mod, layoutPtr, pLiveBlock,
+		const bool ok = PatchOneGibFinderPair(mod, layoutPtr, pLiveBlock, blockSize,
 			pair.pszName, pair.bigFinderRva, pair.leafRva,
 			&pszMiss, &valueOff, &subIdx, &elemSize, &memberOff);
 		if (ok)
@@ -659,6 +741,9 @@ static void PatchPlayerLayoutGlobals(const uint64_t entPtr)
 		return;
 
 	const uint64_t layoutPtr = reinterpret_cast<uint64_t>(pLayout);
+	const uint32_t blockSize = PlayerSettingsDeclaredSize(entPtr);
+	if (blockSize < 8u)
+		return;
 
 	// Finder dump: name@+8, layout@+0x10, index@+0x18, offset@+0x1C, elemSize@+0x24.
 	{
@@ -748,6 +833,13 @@ static void PatchPlayerLayoutGlobals(const uint64_t entPtr)
 					poseElemSize = static_cast<uint32_t>(layoutSize);
 			}
 			if (poseElemSize == 0) poseElemSize = 104; // observed default
+			const uint64_t poseSpan = static_cast<uint64_t>(poseValueOff)
+				+ 4ull * static_cast<uint64_t>(poseElemSize);
+			if (blockSize < 12u || poseSpan > blockSize)
+			{
+				poseValueOff = 0xFFFFFFFFu;
+				poseElemSize = 0;
+			}
 		}
 	}
 
@@ -770,6 +862,18 @@ static void PatchPlayerLayoutGlobals(const uint64_t entPtr)
 		slipAccelOff         = lookupOff("slipAcceleration");
 		skydiveSlipSpeedOff  = lookupOff("skydive_slipSpeed");
 		skydiveSlipAccelOff  = lookupOff("skydive_slipAcceleration");
+
+		auto rejectPastBlock = [&](uint32_t& off)
+		{
+			if (off == 0xFFFFFFFFu)
+				return;
+			if (blockSize < 4u || off > blockSize - 4u)
+				off = 0xFFFFFFFFu;
+		};
+		rejectPastBlock(slipSpeedOff);
+		rejectPastBlock(slipAccelOff);
+		rejectPastBlock(skydiveSlipSpeedOff);
+		rejectPastBlock(skydiveSlipAccelOff);
 
 		// SettingsFieldFinder leaf layout: +0 offset dword (the global
 		// FullWalkMove reads). RVAs = 0x14238xxxx -.
@@ -899,7 +1003,7 @@ static void EnsurePlayerSettingsApplied_Inner(uint64_t entPtr, const char* siteT
 		const void* defaultData = reinterpret_cast<const void*>(hdr[1]);
 		const uint32_t dataSize =
 			*reinterpret_cast<const uint32_t*>(hdrPtr + 0x38);
-		if (!defaultData || dataSize < 8)
+		if (!defaultData || dataSize < 8 || dataSize > kSettingsBlockCap)
 		{
 			Warning(eDLL_T::SERVER,
 				"[s21-bridge] class '%s' rpak loaded but defaultData=%p "
@@ -915,10 +1019,9 @@ static void EnsurePlayerSettingsApplied_Inner(uint64_t entPtr, const char* siteT
 
 		// kExtraSize must stay 64 (SettingsBlockExtraDataSize for player).
 		// Oversize to kSettingsBlockCap so same-size loadout reuse cannot overrun.
-		const uint32_t allocDataSize =
-			(dataSize > kSettingsBlockCap) ? dataSize : kSettingsBlockCap;
-		uint8_t* allocBase = reinterpret_cast<uint8_t*>(
-			pAlloc->Alloc(kExtraSize + allocDataSize));
+		const uint32_t allocDataSize = kSettingsBlockCap;
+		const size_t nAlloc = static_cast<size_t>(kExtraSize) + static_cast<size_t>(allocDataSize);
+		uint8_t* allocBase = reinterpret_cast<uint8_t*>(pAlloc->Alloc(nAlloc));
 		if (!allocBase) return;
 
 		uint8_t* data = allocBase + kExtraSize;
@@ -1096,11 +1199,62 @@ void EnsurePlayerSettingsApplied(uint64_t entPtr, const char* siteTag)
 	if (!entPtr) return;
 
 	g_settingsAppliedMutex.lock();
-	bool isNew = g_settingsAppliedEntities.insert(entPtr).second;
+	const uint32_t handle = SDKEntityState_GetHandle(reinterpret_cast<const void*>(entPtr)).Raw();
+	const auto it = g_settingsAppliedEntities.find(entPtr);
+	bool bDone = false;
+	if (it != g_settingsAppliedEntities.end())
+	{
+		if (it->second == handle)
+			bDone = true;
+		else if (it->second == 0 && handle != 0 && handle != INVALID_EHANDLE_INDEX)
+		{
+			it->second = handle;
+			bDone = true;
+		}
+		else
+			it->second = handle;
+	}
+	else
+		g_settingsAppliedEntities.emplace(entPtr, handle);
 	g_settingsAppliedMutex.unlock();
-	if (!isNew) return;
+	if (bDone)
+		return;
 
 	EnsurePlayerSettingsApplied_Inner(entPtr, siteTag);
+}
+
+bool PlayerSettingsApplyDue(uint64_t entPtr)
+{
+	if (!sdk_bridge_preinstall_settings.GetBool() || !v_Pak_StringHash || !v_Pak_FindAssetVoid || !entPtr)
+		return false;
+	g_settingsAppliedMutex.lock();
+	const uint32_t handle = SDKEntityState_GetHandle(reinterpret_cast<const void*>(entPtr)).Raw();
+	const auto it = g_settingsAppliedEntities.find(entPtr);
+	bool bDue = true;
+	if (it != g_settingsAppliedEntities.end())
+	{
+		if (it->second == handle)
+			bDue = false;
+		else if (it->second == 0 && handle != 0 && handle != INVALID_EHANDLE_INDEX)
+		{
+			it->second = handle;
+			bDue = false;
+		}
+	}
+	g_settingsAppliedMutex.unlock();
+	return bDue;
+}
+
+// Mirrors EnsureObserverModeTrackers' early outs: while the handle table is missing it
+// does nothing and never marks itself installed.
+bool ObserverModeTrackersDue(void)
+{
+	if (!v_CGlobalNonRewinding_ctor || s_observerTrackersInstalled.load(std::memory_order_relaxed))
+		return false;
+	const uintptr_t base = static_cast<uintptr_t>(g_GameDll.GetModuleBase());
+	const uint64_t mgrRoot = base ? *reinterpret_cast<const uint64_t*>(base + 0xD4EC368) : 0;
+	const uint64_t entTable = mgrRoot ? *reinterpret_cast<const uint64_t*>(mgrRoot + 0x78) : 0;
+	return entTable && *reinterpret_cast<const uint64_t*>(entTable + 0x3C448) != 0;
 }
 
 //-----------------------------------------------------------------------------
@@ -2038,37 +2192,49 @@ static bool MapSkip_IsBlockedClass(const char* const pszClassName)
 }
 
 // Read-only classname peek; pStream is just past '{'.
+static bool MapSkip_InBudget(const char* const pBegin, const char* const pCur)
+{
+	return pCur >= pBegin && static_cast<size_t>(pCur - pBegin) < 8192u;
+}
+
 static bool MapSkip_PeekClassName(const char* pStream, char* const pszOut, const size_t nOutLen)
 {
 	pszOut[0] = '\0';
+	if (!pStream)
+		return false;
 
+	const char* const pBegin = pStream;
 	int nSafety = 0;
-	while (*pStream && nSafety++ < 8192)
+	while (MapSkip_InBudget(pBegin, pStream) && *pStream && nSafety++ < 8192)
 	{
-		while (*pStream && static_cast<unsigned char>(*pStream) <= ' ')
+		while (MapSkip_InBudget(pBegin, pStream) && *pStream && static_cast<unsigned char>(*pStream) <= ' ')
 			++pStream;                       // skip whitespace
-		if (*pStream == '}' || !*pStream)
+		if (!MapSkip_InBudget(pBegin, pStream) || *pStream == '}' || !*pStream)
 			break;
 		if (*pStream != '"')                 // malformed -- bail
 			break;
 
 		++pStream;                           // key token
 		const char* const pszKey = pStream;
-		while (*pStream && *pStream != '"')
+		while (MapSkip_InBudget(pBegin, pStream) && *pStream && *pStream != '"')
 			++pStream;
+		if (!MapSkip_InBudget(pBegin, pStream))
+			break;
 		const size_t nKeyLen = static_cast<size_t>(pStream - pszKey);
 		if (*pStream == '"')
 			++pStream;
 
-		while (*pStream && static_cast<unsigned char>(*pStream) <= ' ')
+		while (MapSkip_InBudget(pBegin, pStream) && *pStream && static_cast<unsigned char>(*pStream) <= ' ')
 			++pStream;                       // skip whitespace before value
-		if (*pStream != '"')                 // key without value -- bail
+		if (!MapSkip_InBudget(pBegin, pStream) || *pStream != '"') // key without value -- bail
 			break;
 
 		++pStream;                           // value token
 		const char* const pszVal = pStream;
-		while (*pStream && *pStream != '"')
+		while (MapSkip_InBudget(pBegin, pStream) && *pStream && *pStream != '"')
 			++pStream;
+		if (!MapSkip_InBudget(pBegin, pStream))
+			break;
 		const size_t nValLen = static_cast<size_t>(pStream - pszVal);
 		if (*pStream == '"')
 			++pStream;
@@ -2177,18 +2343,20 @@ static bool HasGibModel_Impl(const int64_t entity, const ptrdiff_t blockOff)
 
 	const uint32_t A = *reinterpret_cast<const uint32_t*>(mod + kGibModelsOffRva);
 	const uint32_t B = *reinterpret_cast<const uint32_t*>(mod + kGibModelsLeafRva);
-	if (A == 0xFFFFFFFFu || B == 0xFFFFFFFFu)
+	const uint32_t elemSize = *reinterpret_cast<const uint32_t*>(mod + kGibModelsOffRva + 8);
+	if (!SettingsFinderOffFits(A, B, elemSize, kSettingsBlockCap))
 	{
 		GibGuard_WarnLimited(s_gibGuardWarnCount,
-			"HasGibModel refused -- finder offset sentinel");
+			"HasGibModel refused -- finder offset past settings block");
 		return false;
 	}
 
 	uint32_t base = A;
 	if (A & 0x80000000u)
 	{
+		const uint32_t ind = A & 0x7FFFFFFFu;
 		const uint8_t* const pHdr =
-			reinterpret_cast<const uint8_t*>(data) + (A & 0x7FFFFFFFu) + 4;
+			reinterpret_cast<const uint8_t*>(data) + ind + 4;
 		if (!Mem_IsReadableCached(pHdr, 4))
 		{
 			GibGuard_WarnLimited(s_gibGuardWarnCount,
@@ -2196,6 +2364,13 @@ static bool HasGibModel_Impl(const int64_t entity, const ptrdiff_t blockOff)
 			return false;
 		}
 		base = *reinterpret_cast<const uint32_t*>(pHdr);
+	}
+
+	if (!SettingsSlotFits(base, B, kSettingsBlockCap))
+	{
+		GibGuard_WarnLimited(s_gibGuardWarnCount,
+			"HasGibModel refused -- resolved slot past settings block");
+		return false;
 	}
 
 	const uint8_t* const pSlot =
@@ -2243,16 +2418,17 @@ static bool GibSpawn_FindersUnresolved(void)
 	if (!mod)
 		return true;
 
-	const uint32_t offs[4] =
+	const uintptr_t pairs[2][2] =
 	{
-		*reinterpret_cast<const uint32_t*>(mod + kGibModelsOffRva),
-		*reinterpret_cast<const uint32_t*>(mod + kGibModelsLeafRva),
-		*reinterpret_cast<const uint32_t*>(mod + kGibSoftenedOffRva),
-		*reinterpret_cast<const uint32_t*>(mod + kGibSoftenedLeafRva),
+		{ kGibModelsOffRva, kGibModelsLeafRva },
+		{ kGibSoftenedOffRva, kGibSoftenedLeafRva },
 	};
-	for (const uint32_t off : offs)
+	for (int i = 0; i < 2; ++i)
 	{
-		if (off == 0xFFFFFFFFu)
+		const uint32_t off = *reinterpret_cast<const uint32_t*>(mod + pairs[i][0]);
+		const uint32_t leaf = *reinterpret_cast<const uint32_t*>(mod + pairs[i][1]);
+		const uint32_t stride = *reinterpret_cast<const uint32_t*>(mod + pairs[i][0] + 8);
+		if (!SettingsFinderOffFits(off, leaf, stride, kSettingsBlockCap))
 			return true;
 	}
 	return false;

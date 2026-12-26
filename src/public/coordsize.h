@@ -17,6 +17,7 @@
 #define COORD_FRACTIONAL_BITS                 5
 #define COORD_DENOMINATOR                     (1<<(COORD_FRACTIONAL_BITS))
 #define COORD_RESOLUTION                      (1.0f/(COORD_DENOMINATOR))
+#define COORD_INTEGER_BITS_WORLD              (COORD_INTEGER_BITS + WORLD_EXTENT_SHIFT)
 
 // Special threshold for networking multiplayer origins
 #define COORD_INTEGER_BITS_MP                 11

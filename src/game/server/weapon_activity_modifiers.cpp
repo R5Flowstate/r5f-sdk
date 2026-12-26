@@ -20,7 +20,7 @@
 #include "game/shared/weapon_script_vars.h"
 #include <cstring>
 
-extern CGlobalVars* gpGlobals;
+#include "game/server/game_globals.h"
 
 typedef unsigned int (__fastcall* WeaponActivityModifiers_t)(__int64 weapon, uint16_t* pMods);
 static WeaponActivityModifiers_t v_CWeaponX__GetActivityModifiers = nullptr;

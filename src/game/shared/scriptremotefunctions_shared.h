@@ -3,6 +3,8 @@
 // Purpose: Script remote-function shared path
 //
 //=============================================================================//
+#include "scriptremote_limits.h"
+
 #if defined(CLIENT_DLL)
 #ifndef SCRIPTREMOTEFUNCTIONS_SHARED_H
 #define SCRIPTREMOTEFUNCTIONS_SHARED_H
@@ -37,7 +39,7 @@ struct ScriptRemoteParamDesc_t
 
 struct ScriptRemoteFuncDesc_t
 {
-	char szName[128];
+	char szName[BRIDGE_S2C_SCRIPTREMOTE_MAX_NAME_LEN + 1];
 	uint16_t nIndex;
 	int nParamCount;
 	ScriptRemoteParamDesc_t params[SCRIPT_REMOTE_SERVER_MAX_PARAMS];
@@ -103,7 +105,7 @@ typedef void(*ScriptRemoteRecvNativeCb_t)(const ScriptVariant_t* args, int argCo
 
 struct ScriptRemoteFuncDesc_t
 {
-	char szName[128];
+	char szName[BRIDGE_S2C_SCRIPTREMOTE_MAX_NAME_LEN + 1];
 	uint16_t nIndex;
 	int nParamCount;
 	ScriptRemoteParamDesc_t params[SCRIPT_REMOTE_SERVER_MAX_PARAMS];
@@ -157,9 +159,17 @@ constexpr uint32_t BRIDGE_S2C_SCRIPTREMOTE_MAGIC = 0x53523244u;
 // Mantle-boost verdict frame on the same lane: magic + packed state (MantleBoost_EncodeState).
 constexpr uint32_t BRIDGE_S2C_MANTLEBOOST_MAGIC = 0x3156424Du;
 
-constexpr int BRIDGE_S2C_SCRIPTREMOTE_MAX_NAME_LEN = 64;
+// C->S name-carried call (S30 client bridge) on the untyped lane:
+// [u32 magic][u32 relSeq][u8 nameLen][name][u8 argc] then per arg [u8 tag][value]:
+// 1 float f32, 3 vector 3xf32, 5 int i32, 6 bool u8, 40/41 entity u32 EHandle, 42 itemflavor i32.
+// The client registers server functions in its own order, so they go by name.
+constexpr uint32_t BRIDGE_C2S_SCRIPTREMOTE_MAGIC = 0x53523243u;
 constexpr int BRIDGE_S2C_SCRIPTREMOTE_MAX_ARGS = 16;
 constexpr int BRIDGE_S2C_SCRIPTREMOTE_MAX_STRING_LEN = 255;
+
+// The one client callback a server may hand an (int, string) pair. Script remotes
+// cannot register a string arg on either engine, so this name carries a fixed schema.
+#define BRIDGE_S2C_SCRIPTTEXT_FN "CodeCallback_ServerScriptText"
 
 // Native S21 schema type codes as the wire typeTag. Excludes itemflavor (0x2A).
 enum class BridgeS2CScriptRemoteType_e : uint8_t

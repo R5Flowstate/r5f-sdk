@@ -250,31 +250,6 @@ static bool ApplyDisp32(uintptr_t moduleBase, const Disp32Patch& p, bool patchIn
 	return true;
 }
 
-static uint8_t* AllocExecNear(uintptr_t nearAddr, size_t size)
-{
-	for (int dir = 1; dir >= -1; dir -= 2)
-	{
-		uintptr_t scanAddr = (nearAddr + dir * 0x10000000ULL) & ~0xFFFFULL;
-		for (int attempt = 0; attempt < 4096; ++attempt)
-		{
-			const uintptr_t tryAddr = scanAddr + dir * attempt * 0x10000ULL;
-			const int64_t dist = (int64_t)tryAddr - (int64_t)nearAddr;
-			if (dist > 0x70000000LL || dist < -0x70000000LL)
-				break;
-			MEMORY_BASIC_INFORMATION mbi{};
-			if (VirtualQuery((void*)tryAddr, &mbi, sizeof(mbi)) != sizeof(mbi))
-				continue;
-			if (mbi.State != MEM_FREE || mbi.RegionSize < size)
-				continue;
-			void* p = VirtualAlloc((void*)tryAddr, size,
-				MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-			if (p)
-				return static_cast<uint8_t*>(p);
-		}
-	}
-	return nullptr;
-}
-
 static void AudioDigest_RemoveIncHook(uintptr_t moduleBase)
 {
 	if (!s_incSitePatched)
@@ -300,7 +275,7 @@ static bool AudioDigest_InstallIncHook(uintptr_t moduleBase, uint8_t* digest)
 		return false;
 	}
 
-	s_pIncStub = AllocExecNear(reinterpret_cast<uintptr_t>(site), 64);
+	s_pIncStub = Mem_AllocNearModule(g_GameDll, 64);
 	if (!s_pIncStub)
 	{
 		Warning(eDLL_T::ENGINE,
@@ -327,6 +302,14 @@ static bool AudioDigest_InstallIncHook(uintptr_t moduleBase, uint8_t* digest)
 	*p++ = 0x48; *p++ = 0x89; *p++ = 0x10;
 	*p++ = 0x48; *p++ = 0x89; *p++ = 0xD0;
 	*p++ = 0xC3;
+	DWORD stubProt = 0;
+	if (!VirtualProtect(s_pIncStub, 64, PAGE_EXECUTE_READ, &stubProt))
+	{
+		Warning(eDLL_T::ENGINE, "[ADIG-EXT] VirtualProtect failed on increment stub\n");
+		VirtualFree(s_pIncStub, 0, MEM_RELEASE);
+		s_pIncStub = nullptr;
+		return false;
+	}
 	FlushInstructionCache(GetCurrentProcess(), s_pIncStub, 64);
 
 	memcpy(s_incSiteOrig, site, sizeof(s_incSiteOrig));

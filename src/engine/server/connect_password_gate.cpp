@@ -12,13 +12,66 @@
 #include "thirdparty/detours/include/detours.h"
 #include "connect_password_gate.h"
 #include "engine/shared/connect_password_tag.h"
+#include "engine/net.h"
 
 #include <cstdint>
+
+static ConVar sv_loopback_only("sv_loopback_only", "0", FCVAR_RELEASE,
+	"When 1, refuse every connect that is not a loopback address.");
 
 static ConVar sv_connect_challenge_bind("sv_connect_challenge_bind", "1",
 	FCVAR_RELEASE,
 	"Require the challenge-bound connect password tag from bridge clients. "
 	"Deploy client.dll and server.dll in lockstep when toggling.");
+
+struct LoopbackSeen_s
+{
+	in6_addr ip;
+	bool used;
+};
+
+static LoopbackSeen_s s_loopbackSeen[32];
+
+static bool LoopbackSeen(const in6_addr& ip)
+{
+	for (int i = 0; i < 32; ++i)
+	{
+		if (s_loopbackSeen[i].used && memcmp(&s_loopbackSeen[i].ip, &ip, sizeof(ip)) == 0)
+			return true;
+	}
+	for (int i = 0; i < 32; ++i)
+	{
+		if (!s_loopbackSeen[i].used)
+		{
+			s_loopbackSeen[i].ip = ip;
+			s_loopbackSeen[i].used = true;
+			return false;
+		}
+	}
+	return true;
+}
+
+bool ConnectLoopbackOnly_Enabled(void)
+{
+	return sv_loopback_only.GetBool();
+}
+
+bool ConnectLoopbackOnly_Allow(const netadr_t& adr)
+{
+	if (!sv_loopback_only.GetBool())
+		return true;
+	if (NET_IsAddressLoopback(adr))
+		return true;
+
+	const in6_addr* const pIP = adr.GetIP();
+	if (pIP && !LoopbackSeen(*pIP))
+	{
+		char szAddr[128];
+		adr.ToString(szAddr, sizeof(szAddr), true);
+		Warning(eDLL_T::SERVER, "[LOOPBACK-ONLY] refused %s\n", szAddr);
+	}
+	return false;
+}
 
 static constexpr uint64_t kFnvOffsetBasis = 1469598103934665603ULL;
 static constexpr uint64_t kFnvPrime = 1099511628211ULL;

@@ -804,6 +804,14 @@ static SQRESULT ClientScript_SetLocalClassVar(HSQUIRRELVM v)
 		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 	}
 
+	char szReason[128] = { 0 };
+	if (!ClassVar_ValidateSet(pszKey, pszValue, szReason, sizeof(szReason)))
+	{
+		Warning(eDLL_T::CLIENT, "[CLASSVAR] refused '%s': %s\n", pszKey, szReason);
+		sq_pushbool(v, SQFalse);
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	}
+
 	v_ClassVar_Write(nBase, 0, 0, nType, nOffset, pszValue);
 	v_ClassVar_Apply(pPlayer);
 	ClientScript_ClassVarRemember(pPlayer, pszKey, pszValue);

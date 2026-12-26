@@ -49,10 +49,12 @@
 #include "engine/cmd.h"
 #include "engine/net.h"
 #include "engine/net_chan.h"
+#include "engine/net_cmd_tokenize.h"
 #include "engine/client/discord_presence.h"
 #include "engine/client/net_observer.h"
 #include "engine/client/host_frame_probe.h"
 #include "engine/splitpacket_recv_clamp.h"
+#include "engine/world_extent.h"
 #include "rtech/vfx_alias.h"
 #include "engine/cmodel_surfdata.h"
 #include "game/client/body_skin.h"
@@ -67,10 +69,11 @@
 #include "game/client/phase_door_depth.h"
 #if defined(SDK_WIP)
 #include "game/client/sceneview.h"
-#include "game/client/portal/portal_render.h"
+#include "slop/portal/client/portal_render.h"
 #endif // SDK_WIP
 #include "game/client/visual_clutter.h"
 #include "game/client/mantle_boost_rui.h"
+#include "slop/aimtrainer/client/recoil_practice.h"
 #include "game/shared/pose_param.h"
 #include "datacache/anim_desc.h"
 #include "materialsystem/shader_teardown.h"
@@ -124,9 +127,11 @@
 #include "game/shared/activity.h"
 #include "game/shared/util_shared.h"
 #include "game/client/pred_diag.h"
+#include "game/client/hover_vehicle_probe.h"
 #include "game/client/grapple_rope_diag.h"
 #include "game/client/mantle_boost.h"
 #include "game/client/mantle_boost_anim.h"
+#include "game/client/animstate_moveyaw.h"
 #include "game/client/glide_flight.h"
 #include "game/client/dodge_bind.h"
 #include "game/client/dodge_rules.h"
@@ -138,7 +143,10 @@
 #include "game/client/zipline_disconnect.h"
 #include "game/client/move_sim_trace.h"
 #include "game/client/wall_launch.h"
+#include "game/client/map_bloom_settings.h"
+#include "game/client/colorcorrection_script_grow.h"
 #include "game/client/slope_launch.h"
+#include "game/client/jump_rise_hold.h"
 #include "game/client/source_push.h"
 #include "game/client/double_jump_power.h"
 #include "game/client/melee_lunge_probe.h"
@@ -150,6 +158,7 @@
 #include "game/client/ruitracks.h"
 #include "game/client/hud_basechat.h"
 #include "rtech/rui/rui.h"
+#include "rtech/rui/rui_stretch.h"
 
 // Public
 #include "public/edict.h"
@@ -607,7 +616,9 @@ void DetourRegister()
 	// Engine - Core systems
 	//-------------------------------------------------------------------------
 	REGISTER(VNet);
+	REGISTER(VNetCmdTokenize);        // CCommand::Tokenize: refuse tokens with no room left in the argv buffer
 	REGISTER(VSplitPacketRecvClamp);
+	REGISTER(VWorldExtent);
 	REGISTER(VNetChan);
 	REGISTER(VNetDecodeDiagS21);
 	REGISTER(VNetFrameDiagS21);
@@ -646,11 +657,13 @@ void DetourRegister()
 	// Game/client - prediction diagnostics
 	//-------------------------------------------------------------------------
 	REGISTER(VPredDiag);
+	REGISTER(VHoverVehicleProbe);
 	REGISTER(VPredIconDiag);
 	REGISTER(VGrappleRopeDiag);
 	REGISTER(VJumpPadPredict);
 	REGISTER(VMantleBoostClient);
 	REGISTER(VMantleBoostAnimClient);
+	REGISTER(VAnimStateMoveYaw);
 	REGISTER(VGlideFlightClient);
 	REGISTER(VDodgeBind);
 	REGISTER(VDodgeRules);
@@ -658,13 +671,17 @@ void DetourRegister()
 	REGISTER(VTitanGate);
 	REGISTER(VAimAssist);
 	REGISTER(VMantleBoostRuiCl);
+	REGISTER(VRecoilPractice);
 	REGISTER(VTriggerCannonClient);
 	REGISTER(VMeleeLungeProbe);
 	REGISTER(VMeleeActivityTrace);
 	REGISTER(VHalfDuckZipParityClient);
 	REGISTER(VZipDiscClient);
 	REGISTER(VWallLaunchClient);
+	REGISTER(VMapBloomSettings);
+	REGISTER(VColorCorrectionScriptGrow);
 	REGISTER(VSlopeLaunchClient);
+	REGISTER(VJumpRiseHoldClient);
 	REGISTER(VSourcePushClient);
 	REGISTER(VDoubleJumpPowerClient);
 	REGISTER(VMoveSimTraceClient);
@@ -684,11 +701,13 @@ void DetourRegister()
 	REGISTER(VHudChat);
 	REGISTER(VMatSystemSurface);
 	REGISTER(VRuiDrawEnable);
+	REGISTER(VRuiStretch);
 	REGISTER(VGame);
 	REGISTER(VRawInputAccum); // WM_INPUT still fires while EnableInput(false)
 	REGISTER(VWeapCycleKbm);
 	REGISTER(VBridgeFlagSet);
 	REGISTER(VModelLoader);
+	REGISTER(VHost);
 	REGISTER(VModelPrecacheClientGrowS21);
 	REGISTER(VCLParsePacketEntitiesBound);
 	REGISTER(VPdefParseBound);

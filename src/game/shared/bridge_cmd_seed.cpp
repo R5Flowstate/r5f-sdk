@@ -5,6 +5,7 @@
 //=============================================================================//
 #include "core/stdafx.h"
 #include "bridge_cmd_seed.h"
+#include "activity_s3_to_s21.h"
 
 //-----------------------------------------------------------------------------
 // RFC 1321 MD5, identical to the client copy and the engine MD5_PseudoRandom recipe.
@@ -96,6 +97,50 @@ uint32_t BridgeSeed_FromCommandNumber(const uint32_t commandNumber)
 	return out & 0x7FFFFFFFu;
 }
 
+//-----------------------------------------------------------------------------
+// Purpose: S30 client seed: MD5 over command number, (int)pitch % 360 and
+// (int)yaw % 360 (C truncation, a negative angle keeps its sign); the first
+// state word & 0x7FFFFFFF.
+//-----------------------------------------------------------------------------
+uint32_t BridgeSeed_S30(const uint32_t commandNumber, const int nPitchMod, const int nYawMod)
+{
+	using namespace BridgeSeedMD5;
+
+	uint8_t block[64] = {};
+	memcpy(block + 0, &commandNumber, 4);
+	memcpy(block + 4, &nPitchMod, 4);
+	memcpy(block + 8, &nYawMod, 4);
+	block[12] = 0x80;
+	block[56] = 96;
+
+	Ctx st = { 0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u };
+	Transform(st, block);
+	return st.a & 0x7FFFFFFFu;
+}
+
+uint8_t BridgeSeed_S30SpreadByte(const uint64_t nKey, const uint32_t nCommandSeed)
+{
+	using namespace BridgeSeedMD5;
+
+	uint8_t block[64] = {};
+	memcpy(block + 0, &nKey, 8);
+	memcpy(block + 8, &nCommandSeed, 4);
+	block[12] = 0x80;
+	block[56] = 96;
+
+	Ctx st = { 0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u };
+	Transform(st, block);
+	return static_cast<uint8_t>(st.a);
+}
+
+static int BridgeSeed_AngleMod360(const float fl)
+{
+	// Out-of-range floats would make the int conversion undefined; the client's own cvtt yields INT_MIN there.
+	if (!isfinite(fl) || fl >= 2147483648.0f || fl < -2147483648.0f)
+		return INT_MIN % 360;
+	return static_cast<int>(fl) % 360;
+}
+
 #ifndef CLIENT_DLL
 
 typedef int (__fastcall* PFN_UserCmdComputeSeed)(uint8_t* cmd);
@@ -103,17 +148,16 @@ static PFN_UserCmdComputeSeed v_UserCmd_ComputeRandomSeed_Srv = nullptr; // (ser
 static PFN_UserCmdComputeSeed v_UserCmd_ComputeRandomSeed_Cl  = nullptr; // (client-layout twin linked into the dedi; also seeds bot/replayed cmds via )
 
 static ConVar bridge_cmd_seed_parity("bridge_cmd_seed_parity", "1", FCVAR_RELEASE,
-	"Derive each usercmd's prediction-RNG seed from command_number (engine-legacy "
-	"MD5_PseudoRandom recipe) instead of the native MD5 over version-specific cmd "
-	"fields. Must match the CLIENT bridge_cmd_seed_parity so the S21 client's "
-	"predicted weapon RNG (view-kick jitter, pellet scatter) pairs bit-exact with "
-	"this dedi's authoritative rolls. 0 = native derivation (cross-build mismatch), "
-	"1 = command-number derivation (default).");
+	"Derive each usercmd's prediction-RNG seed the way the connected client build does "
+	"(S21: MD5_PseudoRandom of command_number; S30: MD5 of command_number, pitch and yaw) "
+	"so predicted weapon RNG (view-kick jitter, pellet scatter) pairs bit-exact with this "
+	"dedi's rolls. 0 = native S3 derivation (cross-build mismatch), 1 = client recipe (default).");
 
 static bool s_bSeedSelfTestOk = false;
 
-// CUserCmd::command_number at +0x00, random_seed at +0x184.
+// CUserCmd::command_number at +0x00, viewangles at +0x0C, random_seed at +0x184.
 static constexpr ptrdiff_t S3CMD_OFF_COMMANDNUMBER = 0x00;
+static constexpr ptrdiff_t S3CMD_OFF_VIEWANGLES    = 0x0C;
 static constexpr ptrdiff_t S3CMD_OFF_RANDOMSEED    = 0x184;
 
 static int __fastcall BridgeCmdSeed_Compute(uint8_t* const cmd, const PFN_UserCmdComputeSeed pOriginal)
@@ -123,7 +167,15 @@ static int __fastcall BridgeCmdSeed_Compute(uint8_t* const cmd, const PFN_UserCm
 
 	uint32_t cmdNum;
 	memcpy(&cmdNum, cmd + S3CMD_OFF_COMMANDNUMBER, 4);
-	const uint32_t seed = BridgeSeed_FromCommandNumber(cmdNum);
+	uint32_t seed;
+	if (Bridge_ClientIsS30())
+	{
+		float angles[2];
+		memcpy(angles, cmd + S3CMD_OFF_VIEWANGLES, sizeof(angles));
+		seed = BridgeSeed_S30(cmdNum, BridgeSeed_AngleMod360(angles[0]), BridgeSeed_AngleMod360(angles[1]));
+	}
+	else
+		seed = BridgeSeed_FromCommandNumber(cmdNum);
 	memcpy(cmd + S3CMD_OFF_RANDOMSEED, &seed, 4);
 
 	return static_cast<int>(seed);
@@ -151,7 +203,10 @@ void VBridgeCmdSeed::GetFun(void) const
 	s_bSeedSelfTestOk =
 		BridgeSeed_FromCommandNumber(0u) == 0x2D863277u &&
 		BridgeSeed_FromCommandNumber(1u) == 0x770B7539u &&
-		BridgeSeed_FromCommandNumber(0x12345678u) == 0x6C8AB800u;
+		BridgeSeed_FromCommandNumber(0x12345678u) == 0x6C8AB800u &&
+		BridgeSeed_S30(0u, 0, 0) == 0x73BBD68Du &&
+		BridgeSeed_S30(1u, 0, 0) == 0x4DEC1390u &&
+		BridgeSeed_S30(0u, BridgeSeed_AngleMod360(-10.2f), BridgeSeed_AngleMod360(90.9f)) == 0x22252008u;
 	if (!s_bSeedSelfTestOk)
 		Warning(eDLL_T::SERVER, "[CMD-SEED] MD5 self-test FAILED -- parity seed disabled, native derivation kept\n");
 

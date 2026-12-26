@@ -24,11 +24,26 @@ static ConVar sdk_akimbo_reload_anims("sdk_akimbo_reload_anims", "1", FCVAR_RELE
 static ConVar sdk_akimbo_activity_log("sdk_akimbo_activity_log", "0", FCVAR_DEVELOPMENTONLY,
 	"Log akimbo activity translations, hand state, fire and zoom decisions. [AKIMBO-ACT] [AKIMBO-CL]");
 
-static constexpr int kActOneHandedReloadFirst = 0x267; // ACT_VM_ONEHANDED_RELOAD
-static constexpr int kActOneHandedReloadCount = 12;    // ..ACT_VM_ONEHANDED_RELOADEMPTY_LATE5
+static constexpr int kActOneHandedReloadCount = 12;    // ACT_VM_ONEHANDED_RELOAD..ACT_VM_ONEHANDED_RELOADEMPTY_LATE5
 static constexpr uintptr_t kWeaponOwnerOffset = 0x1560;
 static constexpr uintptr_t kAkimboStateOffset = 0x199C;
 static constexpr char kAkimboStateActive = 3;
+
+// Resolved by name on both sides: the S30 client's one-handed reload ids are not the S21 ones.
+static const char* const s_oneHandedReloadActs[kActOneHandedReloadCount] = {
+	"ACT_VM_ONEHANDED_RELOAD",
+	"ACT_VM_ONEHANDED_RELOAD_LATE1",
+	"ACT_VM_ONEHANDED_RELOAD_LATE2",
+	"ACT_VM_ONEHANDED_RELOAD_LATE3",
+	"ACT_VM_ONEHANDED_RELOAD_LATE4",
+	"ACT_VM_ONEHANDED_RELOAD_LATE5",
+	"ACT_VM_ONEHANDED_RELOADEMPTY",
+	"ACT_VM_ONEHANDED_RELOADEMPTY_LATE1",
+	"ACT_VM_ONEHANDED_RELOADEMPTY_LATE2",
+	"ACT_VM_ONEHANDED_RELOADEMPTY_LATE3",
+	"ACT_VM_ONEHANDED_RELOADEMPTY_LATE4",
+	"ACT_VM_ONEHANDED_RELOADEMPTY_LATE5",
+};
 
 static const char* const s_akimboReloadActs[kActOneHandedReloadCount] = {
 	"ACT_VM_ONEHANDED_AKIMBO_RELOAD",
@@ -59,6 +74,7 @@ static char (__fastcall* v_C_WeaponX_SetIdealActivity)(void* pWeapon, uint16_t a
 static constexpr uintptr_t kWeaponIsAkimboOffset = 0x2BBE;
 static constexpr uintptr_t kWeaponActiveSlotOffset = 0x2E44;
 static const char* s_pEntityList = nullptr;
+static int s_oneHandedActIds[kActOneHandedReloadCount] = {};
 static int s_akimboActIds[kActOneHandedReloadCount] = {};
 static bool s_akimboActIdsResolved = false;
 
@@ -80,17 +96,22 @@ static bool ResolveAkimboActIds(void)
 
 	for (int i = 0; i < kActOneHandedReloadCount; ++i)
 	{
-		const int id = FindActivityByName(s_akimboReloadActs[i]);
-		if (id < 0)
+		const int from = FindActivityByName(s_oneHandedReloadActs[i]);
+		const int to = FindActivityByName(s_akimboReloadActs[i]);
+		if (from < 0 || to < 0)
 			return false;
-		s_akimboActIds[i] = id;
+		s_oneHandedActIds[i] = from;
+		s_akimboActIds[i] = to;
 	}
 
 	s_akimboActIdsResolved = true;
-	Msg(eDLL_T::CLIENT, "[AKIMBO-ACT] akimbo reload activities %d..%d\n",
+	Msg(eDLL_T::CLIENT, "[AKIMBO-ACT] reload activities one-handed %d..%d akimbo %d..%d\n",
+		s_oneHandedActIds[0], s_oneHandedActIds[kActOneHandedReloadCount - 1],
 		s_akimboActIds[0], s_akimboActIds[kActOneHandedReloadCount - 1]);
 	return true;
 }
+
+static bool AkimboClient_IsPlayer(const void* pEntity);
 
 static __int64 __fastcall Hook_C_WeaponX_TranslateWeaponActivity(void* pWeapon, __int16 act)
 {
@@ -99,14 +120,10 @@ static __int64 __fastcall Hook_C_WeaponX_TranslateWeaponActivity(void* pWeapon, 
 	if (!sdk_akimbo_reload_anims.GetBool() || !pWeapon)
 		return translated;
 
-	const int idx = static_cast<int>(translated) - kActOneHandedReloadFirst;
-	if (idx < 0 || idx >= kActOneHandedReloadCount)
-		return translated;
-
 	const uint32_t nOwner = *reinterpret_cast<const uint32_t*>(
 		reinterpret_cast<const char*>(pWeapon) + kWeaponOwnerOffset);
 	const char* const pOwner = reinterpret_cast<const char*>(EntityFromHandle(nOwner));
-	if (!pOwner || pOwner[kAkimboStateOffset] != kAkimboStateActive)
+	if (!pOwner || !AkimboClient_IsPlayer(pOwner) || pOwner[kAkimboStateOffset] != kAkimboStateActive)
 		return translated;
 
 	if (!ResolveAkimboActIds())
@@ -121,11 +138,16 @@ static __int64 __fastcall Hook_C_WeaponX_TranslateWeaponActivity(void* pWeapon, 
 		return translated;
 	}
 
-	if (sdk_akimbo_activity_log.GetBool())
-		Msg(eDLL_T::CLIENT, "[AKIMBO-ACT] weapon=%p act %d -> %d -> %d\n",
-			pWeapon, static_cast<int>(act), static_cast<int>(translated), s_akimboActIds[idx]);
-
-	return s_akimboActIds[idx];
+	for (int i = 0; i < kActOneHandedReloadCount; ++i)
+	{
+		if (static_cast<int>(translated) != s_oneHandedActIds[i])
+			continue;
+		if (sdk_akimbo_activity_log.GetBool())
+			Msg(eDLL_T::CLIENT, "[AKIMBO-ACT] weapon=%p act %d -> %d -> %d\n",
+				pWeapon, static_cast<int>(act), static_cast<int>(translated), s_akimboActIds[i]);
+		return s_akimboActIds[i];
+	}
+	return translated;
 }
 
 // One line per distinct (weapon, state, slot, count) so a run shows which
@@ -238,10 +260,11 @@ static constexpr uintptr_t kPlayerActiveWeaponsOffset = 0x1930;
 static constexpr int kAkimboWireSlots = 256;
 static constexpr int kNetworkableGetClientClassSlot = 3;
 static const ClientClass* s_pWeaponXClass = nullptr;
+static const ClientClass* s_pPlayerClass = nullptr;
 
-// The wire chooses what a weapon handle resolves to; only a CWeaponX may
-// reach the weapon calls and offsets below.
-static bool AkimboClient_IsWeaponX(const void* pEntity)
+// The wire chooses what a handle resolves to; check the class before reading
+// a fixed layout through it.
+static bool AkimboClient_HasClass(const void* pEntity, const char* pszNetworkName, const ClientClass*& pCached)
 {
 	const char* const pNetworkable = static_cast<const char*>(pEntity) + kNetworkableToEntity;
 	typedef const ClientClass* (__fastcall* GetClientClassFn)(const void*);
@@ -250,12 +273,29 @@ static bool AkimboClient_IsWeaponX(const void* pEntity)
 	const ClientClass* const pClass = pfn(pNetworkable);
 	if (!pClass)
 		return false;
-	if (pClass == s_pWeaponXClass)
+	if (pClass == pCached)
 		return true;
-	if (s_pWeaponXClass || !pClass->m_pNetworkName || strcmp(pClass->m_pNetworkName, "CWeaponX") != 0)
+	if (pCached || !pClass->m_pNetworkName || strcmp(pClass->m_pNetworkName, pszNetworkName) != 0)
 		return false;
-	s_pWeaponXClass = pClass;
+	pCached = pClass;
 	return true;
+}
+
+static bool AkimboClient_IsWeaponX(const void* pEntity)
+{
+	return AkimboClient_HasClass(pEntity, "CWeaponX", s_pWeaponXClass);
+}
+
+static bool AkimboClient_IsPlayer(const void* pEntity)
+{
+	return AkimboClient_HasClass(pEntity, "CPlayer", s_pPlayerClass);
+}
+
+// The partner comes from the owner's networked hand slots.
+static char* AkimboClient_Partner(void* pMain)
+{
+	void* const pPartner = v_C_WeaponX_GetAkimboPartner(pMain);
+	return (pPartner && AkimboClient_IsWeaponX(pPartner)) ? static_cast<char*>(pPartner) : nullptr;
 }
 
 // nHand 0 is the main hand, 1 the alt hand.
@@ -306,7 +346,7 @@ static void AkimboClient_IdlePartner(void* pPlayer)
 	void* const main = AkimboClient_ActiveWeapon(pPlayer, 0);
 	if (!main || !*reinterpret_cast<void* const*>(reinterpret_cast<const char*>(main) + kWeaponInfoOffset))
 		return;
-	char* const partner = reinterpret_cast<char*>(v_C_WeaponX_GetAkimboPartner(main));
+	char* const partner = AkimboClient_Partner(main);
 	if (!partner || !*reinterpret_cast<void* const*>(partner + kWeaponInfoOffset))
 		return;
 	const int act = *reinterpret_cast<const int16_t*>(partner + kWeaponIdealActivityOffset);
@@ -362,7 +402,7 @@ static void AkimboClient_WatchHands(const char* pPlayer)
 	if (!main || !*reinterpret_cast<void* const*>(main + kWeaponInfoOffset))
 		return;
 	char* const alt = AkimboClient_ActiveWeapon(pPlayer, 1);
-	char* const partner = reinterpret_cast<char*>(v_C_WeaponX_GetAkimboPartner(main));
+	char* const partner = AkimboClient_Partner(main);
 	auto weapon = [](const char* w, int* out) {
 		if (!w)
 		{
@@ -437,7 +477,7 @@ static void __fastcall Hook_C_Player_PostDataUpdate(void* pNetworkable, int upda
 	void* const main = AkimboClient_ActiveWeapon(pPlayer, 0);
 	if (!AkimboClient_WeaponReady(main))
 		return;
-	void* const other = v_C_WeaponX_GetAkimboPartner(main);
+	void* const other = AkimboClient_Partner(main);
 	if (other && !AkimboClient_WeaponReady(other))
 		return;
 	// SetState writes mod bodygroups onto the viewmodels; a viewmodel still on

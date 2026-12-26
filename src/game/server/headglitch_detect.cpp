@@ -219,7 +219,7 @@ bool HeadGlitch_IsEnabled(void)
 	return _stricmp(mp_gamemode->GetString(), bridge_headglitch_gamemode.GetString()) == 0;
 }
 
-static bool HeadGlitch_TraceClear(const Vector3D& start, const Vector3D& end)
+bool Trace_CoverLineClear(const Vector3D& start, const Vector3D& end)
 {
 	Ray_t ray(start, end);
 	CTraceFilterCoverOnly filter;
@@ -246,7 +246,7 @@ static float HeadGlitch_FindCrest(const Vector3D& viewer, const Vector3D& axis,
 	{
 		probe.z = (blockedZ + clearZ) * 0.5f;
 
-		if (HeadGlitch_TraceClear(viewer, probe))
+		if (Trace_CoverLineClear(viewer, probe))
 			clearZ = probe.z;
 		else
 			blockedZ = probe.z;
@@ -283,7 +283,7 @@ static bool HeadGlitch_EvaluatePair(CPlayer* const pShooter, CPlayer* const pTar
 	const Vector3D targetChest(targetOrigin.x, targetOrigin.y,
 		targetOrigin.z + targetMins.z + (targetMaxs.z - targetMins.z) * 0.6f);
 
-	if (!HeadGlitch_TraceClear(shooterEye, targetChest))
+	if (!Trace_CoverLineClear(shooterEye, targetChest))
 		return false;
 
 	const Vector3D& shooterMins = pShooterColl->OBBMins();
@@ -306,7 +306,7 @@ static bool HeadGlitch_EvaluatePair(CPlayer* const pShooter, CPlayer* const pTar
 		probe.z = hullBase + hullHeight * kLadderFrac[i];
 		total += kLadderWeight[i];
 
-		if (HeadGlitch_TraceClear(targetEye, probe))
+		if (Trace_CoverLineClear(targetEye, probe))
 		{
 			exposed += kLadderWeight[i];
 

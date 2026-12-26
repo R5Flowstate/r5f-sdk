@@ -9,6 +9,13 @@
 
 #include "thirdparty/detours/include/idetour.h"
 
+bool SNDC_ClientCatsExpanded(void);
+
+// Slot limit and live registered count of a category's internal type
+// (0 bool, 1 range, 2 int32, 3 time, 4 entity).
+void SNDCAlloc_SetLimit(int nCategory, int nType, int nLimit);
+int SNDCAlloc_RegisteredCount(int nCategory, int nType);
+
 ///////////////////////////////////////////////////////////////////////////////
 class VSNDCAllocHook : public IDetour
 {

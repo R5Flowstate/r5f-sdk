@@ -69,10 +69,15 @@ struct PlayerExtendWire
 	float m_stickySprintForwardEnableTime;
 	float m_glideUpwardsBoostEndTime;
 	float m_timeShouldTryGivePlayerDoubleJump;
+	float m_fallSpeedGlideMultiplier;
+	float m_prevMantleAngleOffset;
+	float m_lastMantleBoostTime;
+	float m_slideGateDebounceExpireTime;
 
 	int64_t m_EadpUserId;
 	int64_t m_progressionUserId;
 	int64_t m_unSpoofedPlatformUserId;
+	int64_t m_passivesHi[3]; // passives 128..319, m_passives[2..4]
 
 	float m_armoredLeapAirPos[3];
 	float m_armoredLeapEndPos[3];
@@ -113,8 +118,11 @@ void PlayerExtend_SetI32(void* pEntity, size_t fieldOff, int32_t value);
 void PlayerExtend_SetF32(void* pEntity, size_t fieldOff, float value);
 void PlayerExtend_SetI64(void* pEntity, size_t fieldOff, int64_t value);
 void PlayerExtend_SetVec(void* pEntity, size_t fieldOff, const float xyz[3]);
+// One seqlock commit for a vector and a float read together (e.g. a spawn point and its yaw).
+void PlayerExtend_SetVecAndF32(void* pEntity, size_t vecOff, const float xyz[3], size_t f32Off, float value);
 int32_t PlayerExtend_GetI32(const void* pEntity, size_t fieldOff);
 float PlayerExtend_GetF32(const void* pEntity, size_t fieldOff);
+int64_t PlayerExtend_GetI64(const void* pEntity, size_t fieldOff);
 
 void BCCExtend_SetI32(void* pEntity, size_t fieldOff, int32_t value);
 void BCCExtend_SetF32(void* pEntity, size_t fieldOff, float value);

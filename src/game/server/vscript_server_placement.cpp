@@ -11,6 +11,7 @@
 #include "engine/server/sv_main.h"
 #include "engine/host_state.h"
 #include "engine/debugoverlay.h"
+#include "engine/world_extent.h"
 #include "pluginsystem/pluginsystem.h"
 #include "vscript/vscript.h"
 #include "vscript/languages/squirrel_re/include/sqvm.h"
@@ -142,10 +143,10 @@ struct ServerObjectPlacementState
 {
     bool valid = false;
     bool special = false;
-    Vector3D origin;
-    Vector3D angles;
-    Vector3D specialOrigin;
-    Vector3D specialAngles;
+    Vector3D origin = Vector3D(0.0f, 0.0f, 0.0f);
+    Vector3D angles = Vector3D(0.0f, 0.0f, 0.0f);
+    Vector3D specialOrigin = Vector3D(0.0f, 0.0f, 0.0f);
+    Vector3D specialAngles = Vector3D(0.0f, 0.0f, 0.0f);
     uint32_t parentHandle = INVALID_EHANDLE_INDEX;
     uint32_t specialParentHandle = INVALID_EHANDLE_INDEX;
     int specialResult = 1;
@@ -156,28 +157,28 @@ struct ServerPlacementCache
     ServerObjectPlacementState state;
     float curTime = -1.0f;
     bool useSpecial = false;
-    Vector3D eyeOrigin;
-    QAngle eyeAngles;
+    Vector3D eyeOrigin = Vector3D(0.0f, 0.0f, 0.0f);
+    QAngle eyeAngles = QAngle(0.0f, 0.0f, 0.0f);
 
     // Cached parent-relative pose reused when a fresh compute fails and the eye
     // has not moved/rotated much. Parent is a raw EHANDLE index, not a pointer.
     bool hasLastGood = false;
-    Vector3D lastGoodLocalOrigin;
-    Vector3D lastGoodLocalAngles;
-    Vector3D lastGoodEyeOrigin;
-    Vector3D lastGoodEyeDir;
+    Vector3D lastGoodLocalOrigin = Vector3D(0.0f, 0.0f, 0.0f);
+    Vector3D lastGoodLocalAngles = Vector3D(0.0f, 0.0f, 0.0f);
+    Vector3D lastGoodEyeOrigin = Vector3D(0.0f, 0.0f, 0.0f);
+    Vector3D lastGoodEyeDir = Vector3D(0.0f, 0.0f, 0.0f);
     uint32_t lastGoodParentHandle = INVALID_EHANDLE_INDEX;
     float lastGoodParentYaw = 0.0f; // parent's abs yaw at cache-store time, for rotation composition on reuse.
-    Vector3D lastGoodParentOrigin;
-    Vector3D lastGoodParentAngles;
+    Vector3D lastGoodParentOrigin = Vector3D(0.0f, 0.0f, 0.0f);
+    Vector3D lastGoodParentAngles = Vector3D(0.0f, 0.0f, 0.0f);
 
     // Special (exit) pose, independent of the entrance last-good above.
-    Vector3D lastGoodLocalSpecialOrigin;
-    Vector3D lastGoodLocalSpecialAngles;
+    Vector3D lastGoodLocalSpecialOrigin = Vector3D(0.0f, 0.0f, 0.0f);
+    Vector3D lastGoodLocalSpecialAngles = Vector3D(0.0f, 0.0f, 0.0f);
     uint32_t lastGoodSpecialParentHandle = INVALID_EHANDLE_INDEX;
     float lastGoodSpecialParentYaw = 0.0f;
-    Vector3D lastGoodSpecialParentOrigin;
-    Vector3D lastGoodSpecialParentAngles;
+    Vector3D lastGoodSpecialParentOrigin = Vector3D(0.0f, 0.0f, 0.0f);
+    Vector3D lastGoodSpecialParentAngles = Vector3D(0.0f, 0.0f, 0.0f);
 
     int cmdNumber = 0;
     bool hasValidSpot = false;
@@ -243,7 +244,7 @@ void ServerScript_PlacementLevelShutdown(void)
 static std::unordered_map<std::string, ServerObjectPlacementSettings> s_serverPlacementSettings;
 static bool s_serverPlacementPrecacheScanned = false;
 static int s_serverPlacementScanCount = 0;
-static int s_serverPlacementDiagBudget = 20000;
+static int s_serverPlacementDiagBudget = 256;
 // Separate from the general diag budget so a shallow-exit Warning cannot be
 // silenced by probe spam (or silence the probes itself).
 static int s_serverPlacementShallowLogBudget = 200;
@@ -252,6 +253,9 @@ static void ServerScript_PlacementDiag(const char* stage, void* pWeapon, CPlayer
 {
     if (s_serverPlacementDiagBudget <= 0)
         return;
+
+    if (pWeapon && !DTExtend_EntityHasSendTable(pWeapon, "DT_WeaponX"))
+        pWeapon = nullptr;
 
     --s_serverPlacementDiagBudget;
     const uint32_t ownerHandle = pWeapon
@@ -335,12 +339,35 @@ static QAngle ServerScript_PlayerPlacementEyeAngles(CPlayer* player)
 
 static CPlayer* ServerScript_GetWeaponOwnerPlayer(void* pWeapon)
 {
-    if (!pWeapon)
+    if (!pWeapon || !DTExtend_EntityHasSendTable(pWeapon, "DT_WeaponX"))
         return nullptr;
 
     const uint32_t rawHandle = *reinterpret_cast<uint32_t*>(
         reinterpret_cast<uintptr_t>(pWeapon) + SERVER_WEAPON_OWNER_HANDLE_OFFSET);
-    return reinterpret_cast<CPlayer*>(ServerScript_LookupEntityFromRawHandle(rawHandle));
+    void* const pOwner = ServerScript_LookupEntityFromRawHandle(rawHandle);
+    if (!ServerScript_EntityIsPlayer(pOwner))
+        return nullptr;
+    return reinterpret_cast<CPlayer*>(pOwner);
+}
+
+static bool ServerScript_ResolveWeaponEntity(HSQUIRRELVM v, void** ppWeapon)
+{
+    void* pWeapon = nullptr;
+    if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pWeapon)) || !pWeapon)
+    {
+        *ppWeapon = nullptr;
+        return false;
+    }
+    if (!DTExtend_EntityHasSendTable(pWeapon, "DT_WeaponX"))
+    {
+        static int s_nWarns = 0;
+        if (s_nWarns++ < 8)
+            Warning(eDLL_T::SERVER, "[OPL-SRV] entity is not a weapon\n");
+        *ppWeapon = nullptr;
+        return false;
+    }
+    *ppWeapon = pWeapon;
+    return true;
 }
 
 static bool ServerScript_IsFiniteVector(const Vector3D& value)
@@ -846,16 +873,33 @@ static void ServerScript_PrecacheObjectPlacementModels()
     }
 }
 
+//-----------------------------------------------------------------------------
+// The scan runs once per process, but every level gets a new modelprecache
+// table. A client that holds a placement weapon crashes on a model that is not
+// in it, so the scanned models are added again after each level load.
+//-----------------------------------------------------------------------------
+void ServerScript_PlacementPrecacheOnMapSpawn(void)
+{
+	for (const auto& entry : s_serverPlacementSettings)
+	{
+		if (!entry.second.modelName.empty())
+			PrecacheModel_RegisterReplicated(entry.second.modelName.c_str());
+	}
+}
+
 static const ServerObjectPlacementSettings& ServerScript_GetPlacementSettings(void* pWeapon)
 {
     static const ServerObjectPlacementSettings emptySettings;
 
-    if (!pWeapon)
+    if (!pWeapon || !DTExtend_EntityHasSendTable(pWeapon, "DT_WeaponX"))
         return emptySettings;
 
-    const char* const weaponName = reinterpret_cast<const char*>(
-        reinterpret_cast<uintptr_t>(pWeapon) + SERVER_WEAPON_NAME_OFFSET);
-    if (!weaponName || !*weaponName)
+    char weaponName[65];
+    V_strncpy(weaponName,
+        reinterpret_cast<const char*>(reinterpret_cast<uintptr_t>(pWeapon) + SERVER_WEAPON_NAME_OFFSET),
+        sizeof(weaponName));
+    weaponName[sizeof(weaponName) - 1] = '\0';
+    if (!weaponName[0])
         return emptySettings;
 
     ServerScript_PrecacheObjectPlacementModels();
@@ -1118,12 +1162,15 @@ static uint16_t ServerScript_TraceSurfFlags(const trace_t& tr)
 
 static bool ServerScript_IsPhaseDoorWeapon(void* pWeapon)
 {
-    if (!pWeapon)
+    if (!pWeapon || !DTExtend_EntityHasSendTable(pWeapon, "DT_WeaponX"))
         return false;
 
-    const char* const weaponName = reinterpret_cast<const char*>(
-        reinterpret_cast<uintptr_t>(pWeapon) + SERVER_WEAPON_NAME_OFFSET);
-    if (weaponName && strncmp(weaponName, "mp_ability_phase_door", 21) == 0)
+    char weaponName[65];
+    V_strncpy(weaponName,
+        reinterpret_cast<const char*>(reinterpret_cast<uintptr_t>(pWeapon) + SERVER_WEAPON_NAME_OFFSET),
+        sizeof(weaponName));
+    weaponName[sizeof(weaponName) - 1] = '\0';
+    if (strncmp(weaponName, "mp_ability_phase_door", 21) == 0)
         return true;
 
     if (!v_UTIL_GetEntityScriptInfo)
@@ -1839,8 +1886,64 @@ static bool ServerScript_CheckEntombmentAlongLine(
     return true; // all shells/probes exhausted with no escape.
 }
 
-// No-placement volume scan (NUM_ENT_ENTRIES). Containment is
-// ClipRayToCollideable, not OBB, so hollow OOB brushes do not veto interiors.
+// GT blockers: DisallowsObjectPlacementSpecial / OOB / slip. func_brush / func_door / trigger_hurt are not.
+static bool ServerScript_IsPlacementVetoClass(const char* const classname)
+{
+    return ServerScript_ClassnameContains(classname, "trigger_no_object_placement_special") ||
+        ServerScript_ClassnameContains(classname, "trigger_networked_no_ops") ||
+        ServerScript_ClassnameContains(classname, "trigger_networked_block_all_op") ||
+        ServerScript_ClassnameContains(classname, "trigger_networked_out_of_bounds") ||
+        ServerScript_ClassnameContains(classname, "trigger_out_of_bounds");
+}
+
+// Placement probes run many times per tick per player, so the entity table is
+// scanned once per interval and each probe walks only these handles. A trigger
+// spawned after a rebuild is seen at the next one.
+struct PlacementBlockerCache_s
+{
+    std::vector<uint32_t> veto;
+    std::vector<uint32_t> hurt;
+    float builtAt = -1.0f;
+};
+static PlacementBlockerCache_s s_placementBlockers;
+static constexpr float kPlacementBlockerRebuildSec = 1.0f;
+
+static const PlacementBlockerCache_s& ServerScript_PlacementBlockers(void)
+{
+    PlacementBlockerCache_s& c = s_placementBlockers;
+    const float now = gpGlobals ? gpGlobals->curTime : 0.0f;
+    if (c.builtAt >= 0.0f && now >= c.builtAt && now - c.builtAt < kPlacementBlockerRebuildSec)
+        return c;
+
+    c.veto.clear();
+    c.hurt.clear();
+    c.builtAt = now;
+    for (int i = 0; i < NUM_ENT_ENTRIES; ++i)
+    {
+        CBaseEntity* const ent = reinterpret_cast<CBaseEntity*>(
+            g_serverEntityList->LookupEntityByNetworkIndex(i));
+        if (!ent)
+            continue;
+        const char* const classname = ServerScript_EntityClassname(ent);
+        if (!classname)
+            continue;
+        const uint32_t handle = ServerScript_PlacementHandleFromEntity(ent);
+        if (ServerScript_IsPlacementVetoClass(classname) || (ServerScript_EntitySolidFlags(ent) & kFSolidTriggerSlip))
+            c.veto.push_back(handle);
+        if (ServerScript_ClassnameContains(classname, "trigger_hurt"))
+            c.hurt.push_back(handle);
+    }
+    return c;
+}
+
+static CBaseEntity* ServerScript_PlacementBlockerEntity(const uint32_t handle)
+{
+    return reinterpret_cast<CBaseEntity*>(
+        g_serverEntityList->LookupEntity(CBaseHandle::UnsafeFromIndex(static_cast<int>(handle))));
+}
+
+// No-placement volume scan. Containment is ClipRayToCollideable, not OBB, so
+// hollow OOB brushes do not veto interiors.
 static bool ServerScript_MayPlaceObjectAtPoint(const Vector3D& point, void* excludeParent)
 {
     if (!g_serverEntityList)
@@ -1850,28 +1953,16 @@ static bool ServerScript_MayPlaceObjectAtPoint(const Vector3D& point, void* excl
     // before the collideable embed test.
     constexpr float kPlacementBoxHalfExtent = 1.0f;
 
-    for (int i = 0; i < NUM_ENT_ENTRIES; ++i)
+    for (const uint32_t handle : ServerScript_PlacementBlockers().veto)
     {
-        CBaseEntity* const ent = reinterpret_cast<CBaseEntity*>(
-            g_serverEntityList->LookupEntityByNetworkIndex(i));
+        CBaseEntity* const ent = ServerScript_PlacementBlockerEntity(handle);
         if (!ent || reinterpret_cast<void*>(ent) == excludeParent)
             continue;
 
         const char* const classname = ServerScript_EntityClassname(ent);
         if (!classname)
             continue;
-
-        // GT blockers: DisallowsObjectPlacementSpecial / OOB / slip. func_brush / func_door / trigger_hurt are not.
-        const bool isNoPlace =
-            ServerScript_ClassnameContains(classname, "trigger_no_object_placement_special") ||
-            ServerScript_ClassnameContains(classname, "trigger_networked_no_ops") ||
-            ServerScript_ClassnameContains(classname, "trigger_networked_block_all_op");
-        const bool isOob =
-            ServerScript_ClassnameContains(classname, "trigger_networked_out_of_bounds") ||
-            ServerScript_ClassnameContains(classname, "trigger_out_of_bounds");
-        const bool isSlip =
-            (ServerScript_EntitySolidFlags(ent) & kFSolidTriggerSlip) != 0;
-        if (!isNoPlace && !isOob && !isSlip)
+        if (!ServerScript_IsPlacementVetoClass(classname) && !(ServerScript_EntitySolidFlags(ent) & kFSolidTriggerSlip))
             continue;
 
         // Coarse local OBB cull (point +/- 1) before the exact embed test.
@@ -2006,10 +2097,9 @@ static bool ServerScript_PostValidatePlacement(
             ServerScript_ScaleVector(worstLandingPoint, t));
     }
 
-    for (int i = 0; i < NUM_ENT_ENTRIES; ++i)
+    for (const uint32_t handle : ServerScript_PlacementBlockers().hurt)
     {
-        CBaseEntity* const ent = reinterpret_cast<CBaseEntity*>(
-            g_serverEntityList->LookupEntityByNetworkIndex(i));
+        CBaseEntity* const ent = ServerScript_PlacementBlockerEntity(handle);
         if (!ent)
             continue;
 
@@ -4725,7 +4815,12 @@ void ServerScript_UpdateHeldObjectPlacement(CPlayer* player, int commandNumber)
             player, commandNumber, sv_alter_portal_pred_store.GetBool() ? 1 : 0);
     }
 
-    if (!player || !sv_alter_portal_pred_store.GetBool())
+    if (!player || !ServerScript_EntityIsPlayer(player) || !sv_alter_portal_pred_store.GetBool())
+        return;
+
+    // The per-command store exists to agree with a client's hologram. A bot has
+    // none, and its toss computes the placement itself.
+    if (player->IsBot())
         return;
 
     int cmdNumber = commandNumber;
@@ -4797,9 +4892,10 @@ void ServerScript_ReadPlacementPoseTrailer(bf_read* buf, const int edictIndex, c
     if (cmdNumber > s_clientPoseMaxCmd[edictIndex])
         s_clientPoseMaxCmd[edictIndex] = cmdNumber;
 
+    const float flMaxCoord = WorldExtent_MaxCoord();
     bool sane = present;
     for (int k = 0; k < 12 && sane; ++k)
-        sane = isfinite(f[k]) && fabsf(f[k]) < 100000.0f;
+        sane = isfinite(f[k]) && fabsf(f[k]) <= flMaxCoord;
 
     ClientPlacementPose& rec = s_clientPose[edictIndex][cmdNumber % kClientPoseHistory];
     rec.cmdNumber = cmdNumber;
@@ -5065,9 +5161,7 @@ static SQRESULT ServerScript_PushWeaponPlacementVector(HSQUIRRELVM v, const bool
 {
     void* pWeapon = nullptr;
     ServerObjectPlacementState placement;
-    const bool gotWeapon = v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pWeapon));
-    if (gotWeapon &&
-        pWeapon &&
+    if (ServerScript_ResolveWeaponEntity(v, &pWeapon) &&
         ServerScript_GetWeaponPlacement(pWeapon, special, placement) &&
         placement.valid)
     {
@@ -5076,7 +5170,7 @@ static SQRESULT ServerScript_PushWeaponPlacementVector(HSQUIRRELVM v, const bool
         return ServerScript_PushPlacementVector(v, placement.origin);
     }
 
-    if (!gotWeapon || !pWeapon)
+    if (!pWeapon)
         ServerScript_PlacementDiag("sq_getentity weapon failed", pWeapon);
 
     return ServerScript_PushPlacementVector(v, Vector3D(0.0f, 0.0f, 0.0f));
@@ -5085,7 +5179,7 @@ static SQRESULT ServerScript_PushWeaponPlacementVector(HSQUIRRELVM v, const bool
 static SQRESULT ServerScript_GetPlacementParentShim(HSQUIRRELVM v)
 {
     void* pWeapon = nullptr;
-    if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pWeapon)) || !pWeapon)
+    if (!ServerScript_ResolveWeaponEntity(v, &pWeapon))
     {
         sq_pushnull(v);
         SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
@@ -5113,8 +5207,7 @@ static SQRESULT ServerScript_GetPlacementAnglesShim(HSQUIRRELVM v)
 {
     void* pWeapon = nullptr;
     ServerObjectPlacementState placement;
-    if (v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pWeapon)) &&
-        pWeapon &&
+    if (ServerScript_ResolveWeaponEntity(v, &pWeapon) &&
         ServerScript_GetWeaponPlacement(pWeapon, false, placement) &&
         placement.valid)
     {
@@ -5133,8 +5226,7 @@ static SQRESULT ServerScript_GetPlacementSpecialAnglesShim(HSQUIRRELVM v)
 {
     void* pWeapon = nullptr;
     ServerObjectPlacementState placement;
-    if (v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pWeapon)) &&
-        pWeapon &&
+    if (ServerScript_ResolveWeaponEntity(v, &pWeapon) &&
         ServerScript_GetWeaponPlacement(pWeapon, true, placement) &&
         placement.valid)
     {
@@ -5149,7 +5241,7 @@ static SQRESULT ServerScript_GetPlacementSpecialAnglesShim(HSQUIRRELVM v)
 static SQRESULT ServerScript_GetPlacementSpecialParentShim(HSQUIRRELVM v)
 {
     void* pWeapon = nullptr;
-    if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pWeapon)) || !pWeapon)
+    if (!ServerScript_ResolveWeaponEntity(v, &pWeapon))
     {
         sq_pushnull(v);
         SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
@@ -5174,8 +5266,7 @@ static SQRESULT ServerScript_PlacementHasValidSpotShim(HSQUIRRELVM v)
 {
     void* pWeapon = nullptr;
     ServerObjectPlacementState placement;
-    const bool valid = v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pWeapon)) &&
-        pWeapon &&
+    const bool valid = ServerScript_ResolveWeaponEntity(v, &pWeapon) &&
         ServerScript_GetWeaponPlacement(pWeapon, false, placement) &&
         placement.valid;
     sq_pushbool(v, valid);
@@ -5186,7 +5277,7 @@ static SQRESULT ServerScript_GetPlacementSpecialPlacementResultShim(HSQUIRRELVM 
 {
     void* pWeapon = nullptr;
     ServerObjectPlacementState placement;
-    if (v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pWeapon)) && pWeapon)
+    if (ServerScript_ResolveWeaponEntity(v, &pWeapon))
         ServerScript_GetWeaponPlacement(pWeapon, true, placement);
     sq_pushinteger(v, placement.specialResult);
     SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
@@ -5484,6 +5575,9 @@ static Vector3D ServerScript_SimulateGrenadeImpactPos(
     static constexpr ptrdiff_t WEAPON_OFF_DRAG_COEFF = 7220;           // modvars+1108 "projectile_drag_coefficient", WARN-ONLY (unsupported)
     static constexpr ptrdiff_t PLAYER_OFF_BASE_VELOCITY = 972;         // CPlayer m_vecBaseVelocity (3 floats)
 
+    if (!pWeapon || !DTExtend_EntityHasSendTable(pWeapon, "DT_WeaponX"))
+        return s_zero;
+
     const uintptr_t weaponAddr = reinterpret_cast<uintptr_t>(pWeapon);
     CPlayer* const owner = ServerScript_GetWeaponOwnerPlayer(pWeapon);
 
@@ -5632,7 +5726,7 @@ static Vector3D ServerScript_SimulateGrenadeImpactPos(
 static SQRESULT Script_SimulateGrenadeImpactPos(HSQUIRRELVM v)
 {
     void* pWeapon = nullptr;
-    if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pWeapon)) || !pWeapon)
+    if (!ServerScript_ResolveWeaponEntity(v, &pWeapon))
         SCRIPT_CHECK_AND_RETURN(v, SQ_ERROR);
 
     const SQVector3D* posOverrideSQ = nullptr;
@@ -5667,7 +5761,7 @@ static SQRESULT Script_SimulateGrenadeImpactPos(HSQUIRRELVM v)
 static SQRESULT Script_IsWeaponActivated(HSQUIRRELVM v)
 {
     void* pWeapon = nullptr;
-    if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pWeapon)) || !pWeapon)
+    if (!ServerScript_ResolveWeaponEntity(v, &pWeapon))
         SCRIPT_CHECK_AND_RETURN(v, SQ_ERROR);
 
     sq_pushbool(v, *reinterpret_cast<const bool*>(

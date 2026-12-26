@@ -6,6 +6,7 @@
 
 #include "core/stdafx.h"
 #include "game/shared/scriptnetdata_limits.h"
+#include "game/server/sndc_alloc.h"
 #include "game/shared/heap_canary.h"
 #include "thirdparty/detours/include/detours.h"
 #include <unordered_map>
@@ -307,6 +308,7 @@ static ConCommand sndc_set_ext("SDK_SetNetVarExt", CC_SNDC_SetExt, "Sync overflo
 // Deferred callback queue (for listen server -- can't call client VM from server frame)
 struct DeferredCallback { std::string name; int32_t oldVal; int32_t newVal; };
 static std::vector<DeferredCallback> s_deferredCallbacks;
+static constexpr size_t kDeferredCallbackCap = 1024;
 
 // NonRewind callback polling (entity-backed, DT delivers data, we detect changes)
 struct NonRewindCallbackVar { std::string name; int internalType; int slot; int32_t prevValue; };
@@ -315,8 +317,23 @@ static std::vector<NonRewindCallbackVar> s_nonRewindCallbackVars;
 // Category data element sizes per internal type (used by NonRewind entity polling).
 static constexpr int CATEGORY_ELEM_SIZES[5] = { 1, 2, 4, 4, 4 }; // Bool, Range, BigInt, Time, Entity
 
+static void SNDC_DrainDeferredCallbacks(void)
+{
+	if (s_deferredCallbacks.empty())
+		return;
+
+	auto pending = std::move(s_deferredCallbacks);
+	s_deferredCallbacks.clear();
+	for (auto& cb : pending)
+		SNDC_FireOverflowCallbacks(cb.name.c_str(), cb.oldVal, cb.newVal);
+}
+
 void SNDC_QueueDeferredCallback(const char* name, int32_t oldVal, int32_t newVal)
 {
+	if (!name || !name[0])
+		return;
+	if (s_deferredCallbacks.size() >= kDeferredCallbackCap)
+		return;
 	s_deferredCallbacks.push_back({ name, oldVal, newVal });
 }
 
@@ -345,14 +362,7 @@ void SNDC_TrackNonRewindCallback(const char* name)
 SQRESULT ClientScript_SDKProcessCallbacks(HSQUIRRELVM v)
 {
 	// Phase 1: Deferred callbacks (from server Set wrappers + overflow replication)
-	if (!s_deferredCallbacks.empty())
-	{
-		auto pending = std::move(s_deferredCallbacks);
-		s_deferredCallbacks.clear();
-
-		for (auto& cb : pending)
-			SNDC_FireOverflowCallbacks(cb.name.c_str(), cb.oldVal, cb.newVal);
-	}
+	SNDC_DrainDeferredCallbacks();
 
 	// Phase 2: NonRewind entity change detection
 	// DT replicates NonRewind entity to client. We compare with previous values
@@ -910,6 +920,8 @@ static bool SNDC_BuildDeltaMessage(NET_ScriptMessage& msg, int cat, int playerSl
 // Called from CServer::RunFrame after the original frame completes.
 void SNDC_FlushDirtyVars(void* pServerRaw)
 {
+	SNDC_DrainDeferredCallbacks();
+
 	if (!g_sndcExtActive || !pServerRaw)
 		return;
 
@@ -1287,6 +1299,16 @@ static int ApplyDispPatch(uint8_t* fn, int fnSize, int s3Disp, int targetDisp,
 	}
 	if (sites != expectedSites)
 	{
+		int patchedSites = 0;
+		for (int i = 0; i + 4 <= fnSize; ++i)
+		{
+			if (*reinterpret_cast<int32_t*>(fn + i) == targetDisp) ++patchedSites;
+		}
+		if (sites == 0 && patchedSites == expectedSites)
+		{
+			Msg(eDLL_T::ENGINE, "[SNDC_Native] %s: disp32 already %d at %d sites\n", label, targetDisp, patchedSites);
+			return expectedSites;
+		}
 		Warning(eDLL_T::ENGINE,
 			"[SNDC_Native] %s: disp32=%d found %d sites, expected %d -- SKIP\n",
 			label, s3Disp, sites, expectedSites);
@@ -1673,6 +1695,98 @@ void SNDC_ApplyNativeLayoutIfBacked(void)
 	s_nativeLayoutApplied = true;
 }
 
+static int SNDC_CountDisp(const uint8_t* const pFn, const int nSize, const int nDisp)
+{
+	int nSites = 0;
+	for (int i = 0; i + 4 <= nSize; ++i)
+		if (*reinterpret_cast<const int32_t*>(pFn + i) == nDisp)
+			++nSites;
+	return nSites;
+}
+
+// PLAYER_EXCLUSIVE m_times grows in place to nTimes slots and m_entities moves up
+// behind it, in the base class and in the expanded one. nUsableSize is the part of
+// the entity allocation the arrays may occupy. Returns the bytes m_entities moved, 0
+// when nothing was changed.
+int SNDC_GrowPlayerExclusiveTimes(const int nTimes, const int nUsableSize)
+{
+	SNDCArrayConfig& times = s_entityConfigs[SNDC_ENT_PLAYER_EXCLUSIVE].arrays[SNDC_ITYPE_TIME];
+	SNDCArrayConfig& ents = s_entityConfigs[SNDC_ENT_PLAYER_EXCLUSIVE].arrays[SNDC_ITYPE_ENTITY];
+	if (!s_nativeLayoutApplied || nTimes <= times.targetCount)
+		return 0;
+
+	const int nShift = (nTimes - times.targetCount) * times.elemSize;
+	const int nEntBytes = ents.targetCount * ents.elemSize;
+	const VtableInplacePatch* pGet = nullptr;
+	const VtableInplacePatch* pSet = nullptr;
+	for (const VtableInplacePatch& p : s_inplacePatches)
+	{
+		if (!strcmp(p.label, "PE.get_entity"))
+			pGet = &p;
+		else if (!strcmp(p.label, "PE.set_entity"))
+			pSet = &p;
+	}
+	const PEExpandedSlotPatch* pExpGet = nullptr;
+	const PEExpandedSlotPatch* pExpSet = nullptr;
+	for (const PEExpandedSlotPatch& p : s_peExpandedSlots)
+	{
+		if (p.slot == 285)
+			pExpGet = &p;
+		else if (p.slot == 290)
+			pExpSet = &p;
+	}
+	if (!pGet || !pSet || !pExpGet || !pExpSet || pGet->targetDisp != ents.origOffset)
+		return 0;
+
+	struct Site_t { uint8_t* pFn; int nSize; int nDisp; int nSites; const char* pszLabel; };
+	const uintptr_t base = g_GameDll.GetModuleBase();
+	Site_t sites[4] = {
+		{ reinterpret_cast<uint8_t*>(base + pGet->funcRVA), pGet->funcSize, pGet->targetDisp, pGet->expectedSites, "PE.get_entity(grow)" },
+		{ reinterpret_cast<uint8_t*>(base + pSet->funcRVA), pSet->funcSize, pSet->targetDisp, pSet->expectedSites, "PE.set_entity(grow)" },
+		{ nullptr, pExpGet->fnSize, pExpGet->peExpDisp, pExpGet->expectedSites, "PE_EXP.get_entity(grow)" },
+		{ nullptr, pExpSet->fnSize, pExpSet->peExpDisp, pExpSet->expectedSites, "PE_EXP.set_entity(grow)" },
+	};
+	int nSites = 2;
+	if (s_peExpandedVtable)
+	{
+		const uintptr_t* const pStockVt = reinterpret_cast<const uintptr_t*>(base + kPEVtableRVA);
+		// A slot still on the stock function has no fork to move.
+		if (s_peExpandedVtable[285] == pStockVt[285] || s_peExpandedVtable[290] == pStockVt[290])
+		{
+			Warning(eDLL_T::ENGINE, "[SNDC_Native] PLAYER_EXCLUSIVE m_times not grown: the expanded entity accessors are not forked\n");
+			return 0;
+		}
+		sites[2].pFn = reinterpret_cast<uint8_t*>(s_peExpandedVtable[285]);
+		sites[3].pFn = reinterpret_cast<uint8_t*>(s_peExpandedVtable[290]);
+		nSites = 4;
+	}
+
+	// Every accessor is checked before the first one is written.
+	for (int i = 0; i < nSites; ++i)
+	{
+		const Site_t& t = sites[i];
+		if (t.nDisp + nShift + nEntBytes > nUsableSize || SNDC_CountDisp(t.pFn, t.nSize, t.nDisp) != t.nSites
+			|| SNDC_CountDisp(t.pFn, t.nSize, t.nDisp + nShift) != 0)
+		{
+			Warning(eDLL_T::ENGINE, "[SNDC_Native] PLAYER_EXCLUSIVE m_times not grown: %s does not take m_entities at +%d (usable %d)\n",
+				t.pszLabel, t.nDisp + nShift, nUsableSize);
+			return 0;
+		}
+	}
+	for (int i = 0; i < nSites; ++i)
+	{
+		const Site_t& t = sites[i];
+		if (ApplyDispPatch(t.pFn, t.nSize, t.nDisp, t.nDisp + nShift, t.nSites, t.pszLabel) != t.nSites)
+			Error(eDLL_T::ENGINE, EXIT_FAILURE, "[SNDC_Native] %s: half-moved m_entities\n", t.pszLabel);
+	}
+
+	times.origCount = times.targetCount = nTimes;
+	ents.origOffset += nShift;
+	Msg(eDLL_T::ENGINE, "[SNDC_Native] PLAYER_EXCLUSIVE m_times %d slots, m_entities +%d (base @%d, expanded @%d)\n",
+		nTimes, nShift, ents.origOffset, pExpGet->peExpDisp + nShift);
+	return nShift;
+}
+
 //=============================================================================
 
 void VScriptNetDataLimits::GetAdr(void) const
@@ -1860,8 +1974,8 @@ void VScriptNetDataLimits::Detour(const bool bAttach) const
 						label, *p, (unsigned)rva);
 			};
 
-			patchCatBounds(0x888EE4, "SERVER");
-			patchCatBounds(0xC18470, "CLIENT");
+			if (SNDC_ClientCatsExpanded())
+				patchCatBounds(0xC18470, "CLIENT");
 		}
 
 		// Patch native SNDC layout (vtable disp32 + SendProp metadata) to the S21 offsets.

@@ -1,0 +1,6 @@
+[build]
+target = "wasm32-unknown-unknown"
+
+# The host refuses a module whose memory has no limit.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "link-arg=--max-memory=67108864", "-C", "link-arg=--initial-memory=1114112", "-C", "link-arg=-zstack-size=65536"]

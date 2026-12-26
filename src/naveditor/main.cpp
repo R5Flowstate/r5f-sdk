@@ -382,9 +382,12 @@ static void printBakeUsage(void)
 		"        Fold static prop collision into the soup. Point at an extracted\n"
 		"        .rmdl tree in RSX layout (<dir>/<name>/<name>.rmdl). Without it a\n"
 		"        .bsp's type-9 prop references are counted and skipped.\n"
-		"  --prop-detail\n"
-		"        Use a prop's full detail collision instead of the coarse hull that\n"
-		"        encases it. Far larger; the envelope is what obstructs an agent.\n"
+		"  --prop-headers <all|first|last>\n"
+		"        Which of a model's collision headers a prop contributes (default first).\n"
+		"  --no-prune\n"
+		"        Keep polys no walk or traverse link joins to the main play space.\n"
+		"  --no-contents-filter\n"
+		"        Keep collision an NPC cannot stand on (non-solid volumes, map shell).\n"
 		"  --no-clip-volumes\n"
 		"        Bake the full mesh extent, ignoring any out-of-bounds brushes.\n"
 		"  --force\n"
@@ -528,6 +531,7 @@ int not_main(int argc, char** argv)
 	bool noClipVolumes = false;
 	float cellSizeOverride = -1.0f;
 	bool forceBake = false;
+	bool noPrune = false;
 	int width = 0;
 	int height = 0;
 	SDL_Window* window = nullptr;
@@ -638,9 +642,37 @@ int not_main(int argc, char** argv)
 			hasBakeOptions = true;
 			argi += 2;
 		}
-		else if (strcmp(arg, "--prop-detail") == 0)
+		else if (strcmp(arg, "--prop-headers") == 0)
 		{
-			rcMeshLoaderBsp::setPropDetail(true);
+			if (argi + 1 >= argc)
+			{
+				printf("--prop-headers needs all, first or last\n");
+				return EXIT_FAILURE;
+			}
+			const char* mode = argv[argi + 1];
+			if (strcmp(mode, "all") == 0)
+				rcMeshLoaderBsp::setPropHeaders(rcMeshLoaderBsp::PROP_HEADERS_ALL);
+			else if (strcmp(mode, "first") == 0)
+				rcMeshLoaderBsp::setPropHeaders(rcMeshLoaderBsp::PROP_HEADERS_FIRST);
+			else if (strcmp(mode, "last") == 0)
+				rcMeshLoaderBsp::setPropHeaders(rcMeshLoaderBsp::PROP_HEADERS_LAST);
+			else
+			{
+				printf("--prop-headers: unknown mode '%s'\n", mode);
+				return EXIT_FAILURE;
+			}
+			hasBakeOptions = true;
+			argi += 2;
+		}
+		else if (strcmp(arg, "--no-prune") == 0)
+		{
+			noPrune = true;
+			hasBakeOptions = true;
+			argi += 1;
+		}
+		else if (strcmp(arg, "--no-contents-filter") == 0)
+		{
+			rcMeshLoaderBsp::setContentsFilter(false);
 			hasBakeOptions = true;
 			argi += 1;
 		}
@@ -831,6 +863,7 @@ int not_main(int argc, char** argv)
 					printf("[bake] cell size  : default per hull\n");
 			}
 
+			ts->setPruneUnreachable(!noPrune);
 			ts->buildAllHulls(hullFilter, cellSizeOverride, forceBake);
 			return EXIT_SUCCESS;
 		}

@@ -1,49 +1,32 @@
 # -----------------------------------------------------------------------------
-# Creates and writes the build string after building a project
+# Creates and writes the build string after building a client or server product
 # -----------------------------------------------------------------------------
-function( WriteBuildString OUTPUT_DIR )
-    # Get the current date and time
-    string( TIMESTAMP CURRENT_DATE "%Y_%m_%d_%I_%M" )  # Use %I for 12-hour clock
-
-    # Compute AM/PM
-    string( TIMESTAMP CURRENT_HOUR "%H" )
-    if( CURRENT_HOUR LESS 12 )
-        set( TIME_DESIGNATOR "AM" )
-    else()
-        set( TIME_DESIGNATOR "PM" )
+# S21 client / S3 server use the same shape the release builder stamps on shipped
+# builds:
+#   R5pc_r5-211_J12_CL6933961_<YYYY-MM-DD>_<NNN>_R5F
+# Local builds carry sequence 000; the release builder writes the real one.
+#
+# client_s30 deliberately does not write build.txt: its identity is the PE
+# version (resource/sdk_version.rc) plus the S30 image TimeDateStamp checked in
+# s30_image.h, not a build string.
+function( WriteBuildString PRODUCT OUTPUT_DIR )
+    if( NOT PRODUCT STREQUAL "client" AND NOT PRODUCT STREQUAL "server" )
+        message( FATAL_ERROR "PostBuild: unsupported PRODUCT '${PRODUCT}' (expected client or server)" )
     endif()
 
-    # Get the current git commit hash
-    execute_process( COMMAND
-        git rev-parse --short HEAD
-        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-        OUTPUT_VARIABLE GIT_COMMIT_HASH
-        OUTPUT_STRIP_TRAILING_WHITESPACE
-    )
+    string( TIMESTAMP CURRENT_DATE "%Y-%m-%d" )
 
-    # Convert the hash to uppercase
-    string( TOUPPER
-        "${GIT_COMMIT_HASH}" GIT_COMMIT_HASH
-    )
-
-    # Get the current git branch name
-    execute_process( COMMAND
-        git rev-parse --abbrev-ref HEAD
-        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-        OUTPUT_VARIABLE GIT_BRANCH_NAME
-        OUTPUT_STRIP_TRAILING_WHITESPACE
-    )
-
-    # Construct the build string
     set( BUILD_STRING
-        "R5pc_${GIT_BRANCH_NAME}_N1094_${GIT_COMMIT_HASH}_${CURRENT_DATE}_${TIME_DESIGNATOR}\n"
+        "R5pc_r5-211_J12_CL6933961_${CURRENT_DATE}_000_R5F\n"
     )
 
-    # Write the build string to a file
     file( WRITE
         "${CMAKE_SOURCE_DIR}/${OUTPUT_DIR}/build.txt" "${BUILD_STRING}"
     )
 endfunction()
 
 # Initiate the creation command
-WriteBuildString( "../../../game" )
+if( NOT DEFINED PRODUCT )
+    message( FATAL_ERROR "PostBuild: PRODUCT is not set (pass -DPRODUCT=<client|server>)" )
+endif()
+WriteBuildString( "${PRODUCT}" "../../../game" )

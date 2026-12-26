@@ -15,7 +15,6 @@
 #include "game/shared/sdk_entity_state.h"
 
 #include <cctype>
-#include <unordered_set>
 #include <string>
 
 typedef float(__fastcall* PFN_CPlayer_GetZoomFrac)(__int64 player);
@@ -32,11 +31,15 @@ typedef __int64(__fastcall* PFN_CWeaponX_UpdateWeaponSpread)(
 	float duckFrac, float zoomFrac, char onGround);
 typedef Vector3D*(__fastcall* PFN_InterpOwnerVel)(void* unused, Vector3D* out, void* owner);
 typedef void(__fastcall* PFN_CBaseEntity_SetAbsVelocity)(void* entity, const Vector3D* velocity);
-typedef Vector3D*(__fastcall* PFN_CBaseEntity_GetAbsVelocity)(void* entity, Vector3D* out, int unused);
+// Fills *velocity / *angVelocity; rax is left holding whatever the override last stored.
+typedef void(__fastcall* PFN_CBaseEntity_GetVelocity)(void* entity, Vector3D* velocity, Vector3D* angVelocity);
 
 static PFN_CPlayer_GetZoomFrac       v_CPlayer_GetZoomFrac       = nullptr;
 static PFN_CPlayer_UpdateZoom        v_CPlayer_UpdateZoom        = nullptr;
-extern CGlobalVars* gpGlobals;
+#include "game/server/game_globals.h"
+#include "slop/aimtrainer/server/recoil_practice.h"
+#include "pred_watch.h"
+#include "game/server/player.h"
 static PFN_CPlayer_StartZooming      v_CPlayer_StartZooming      = nullptr;
 static char (__fastcall* v_CPlayer_CanZoom)(__int64 player) = nullptr;
 static bool (__fastcall* v_CPlayer_IsDualWieldingNative)(__int64 player) = nullptr;
@@ -55,11 +58,11 @@ static ConVar bridge_zoom_gate("bridge_zoom_gate", "0", FCVAR_RELEASE,
 	"every input to the ADS gate at each CWeaponX::FireWeaponBolt. Join to the "
 	"CLIENT [FIRE-TAP] fwb line by command number.");
 
-static ConVar bridge_zoom_gate_edges("bridge_zoom_gate_edges", "1", FCVAR_RELEASE,
+static ConVar bridge_zoom_gate_edges("bridge_zoom_gate_edges", "0", FCVAR_DEVELOPMENTONLY,
 	"Log a [ZOOM-EDGE] line whenever the server's m_bZooming changes, with the "
 	"button and gate state at the transition. 0 = per-shot lines only.");
 
-static ConVar bridge_zoom_gate_spring("bridge_zoom_gate_spring", "0", FCVAR_RELEASE,
+static ConVar bridge_zoom_gate_spring("bridge_zoom_gate_spring", "0", FCVAR_DEVELOPMENTONLY,
 	"Log a [PUNCH-SPRING] line per command while the view punch is non-zero: the "
 	"frametime the server integrates the spring with, and the angle/velocity step "
 	"it produced. Join to the client's punch by command number.");
@@ -138,7 +141,7 @@ static constexpr ptrdiff_t WEAPON_OFF_LASTPRIMARYATTACK = 4596;  // m_lastPrimar
 static constexpr ptrdiff_t WEAPON_OFF_INHERIT_OWNER_VEL = 7200; // projectile_inherit_owner_velocity_scale
 static constexpr ptrdiff_t WEAPON_OFF_WEAPONNAME        = 0x15B0; // m_weaponName[65]
 static constexpr ptrdiff_t BOLT_OFF_STORED_SPEED        = 9328;  // CrossbowBolt launch speed
-static constexpr ptrdiff_t VTBL_GETABSVELOCITY          = 0x4F0;
+static constexpr ptrdiff_t VTBL_GETVELOCITY             = 0x4F0;
 static constexpr ptrdiff_t WEAPON_OFF_NEXTREADYTIME     = 4600;
 static constexpr ptrdiff_t WEAPON_OFF_ATTACKTIMETHISFRAME = 4608; // m_attackTimeThisFrame
 static constexpr ptrdiff_t WEAPON_OFF_AMMOINCLIP        = 0x1224; // m_ammoInClip
@@ -189,9 +192,9 @@ static constexpr ptrdiff_t GLOBALS_OFF_FRAMETIME = 0x30;
 // Captured by the GetZoomFrac hook while a FireWeaponBolt is on the stack:
 // GetSpread calls GetZoomFrac(owner) synchronously, so this pairs the weapon
 // the bolt came from with its owning player without resolving an EHandle.
-static int      s_nFwbDepth = 0;
-static __int64  s_pShotPlayer = 0;
-static float    s_flShotZoomFrac = 0.f;
+static thread_local int      s_nFwbDepth = 0;
+static thread_local __int64  s_pShotPlayer = 0;
+static thread_local float    s_flShotZoomFrac = 0.f;
 
 static long s_nSpringSteps = 0;
 static long s_nShotsZoomed = 0;
@@ -207,7 +210,6 @@ static long s_nSpreadRewrites = 0;
 static long s_nSpreadLogWindow = 0;
 static long s_nSpreadLoggedThisWindow = 0;
 static bool s_bSpreadAirRewriteAnnounced = false;
-static std::unordered_set<std::string> s_spreadMinKickWarned;
 
 //-----------------------------------------------------------------------------
 // Purpose: the server clock the zoom ramp and the fire window are compared
@@ -235,6 +237,14 @@ static int ZoomGate_CommandNumber(const __int64 player)
 		return -1;
 
 	return *reinterpret_cast<int*>(pCmd + CMD_OFF_COMMANDNUMBER);
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: the command being simulated for a given player, or -1.
+//-----------------------------------------------------------------------------
+int ZoomGate_CommandNumberForPlayer(const void* pPlayer)
+{
+	return ZoomGate_CommandNumber(static_cast<__int64>(reinterpret_cast<uintptr_t>(pPlayer)));
 }
 
 //-----------------------------------------------------------------------------
@@ -301,10 +311,43 @@ static bool __fastcall Hook_CPlayer_IsDualWieldingNative(__int64 player)
 	return v_CPlayer_IsDualWieldingNative(player);
 }
 
+// The native refuses ADS for any weapon in reload; reload_allow_ads exempts it, as on the client.
+static char ZoomGate_CanZoomDuringReload(__int64 player)
+{
+	const uint32_t eh = *reinterpret_cast<const uint32_t*>(player + PLAYER_OFF_ACTIVEWEAPON);
+	uint8_t* const w = reinterpret_cast<uint8_t*>(SDKEntityState_Resolve(SDKEntityHandle(eh), ESide::Server));
+	if (!w || !w[WEAPON_OFF_BINRELOAD] || !WeaponKVS21Ext_GetBool(w, WeaponS21Bool_e::RELOAD_ALLOW_ADS))
+		return 0;
+	w[WEAPON_OFF_BINRELOAD] = 0;
+	const char result = v_CPlayer_CanZoom(player);
+	w[WEAPON_OFF_BINRELOAD] = 1;
+	return result;
+}
+
+// The client also refuses ADS while the other hand of a pair is idle and not ready yet,
+// as after the first shot of a paired burst.
+static bool ZoomGate_PartnerHandBusy(void* pPlayer)
+{
+	static constexpr int WEAPSTATE_IDLE = 1;
+	if (!AkimboBridge_IsDualWielding(pPlayer))
+		return false;
+
+	const uint32_t hActive = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(pPlayer) + PLAYER_OFF_ACTIVEWEAPON);
+	void* const pMain = SDKEntityState_Resolve(SDKEntityHandle(hActive), ESide::Server);
+	const uint8_t* const pOther = pMain ? static_cast<const uint8_t*>(AkimboBridge_GetOtherWeapon(pMain)) : nullptr;
+	return pOther && *reinterpret_cast<const int*>(pOther + WEAPON_OFF_WEAPSTATE) == WEAPSTATE_IDLE
+		&& ZoomGate_LatestPredictedTime() < *reinterpret_cast<const float*>(pOther + WEAPON_OFF_NEXTREADYTIME);
+}
+
 // Names every CanZoom term the moment it refuses while dual wielding. [ZOOM-AKIMBO]
 static char __fastcall Hook_CPlayer_CanZoom(__int64 player)
 {
-	const char result = v_CPlayer_CanZoom(player);
+	if (player && ZoomGate_PartnerHandBusy(reinterpret_cast<void*>(player)))
+		return 0;
+
+	char result = v_CPlayer_CanZoom(player);
+	if (!result && player)
+		result = ZoomGate_CanZoomDuringReload(player);
 	if (result || !player || !AkimboBridge_IsDualWielding(reinterpret_cast<void*>(player)))
 		return result;
 
@@ -443,7 +486,7 @@ static __int64 __fastcall Hook_CGameMovement_DecayPunchAngles(__int64* movement)
 
 	const __int64 result = v_CGameMovement_DecayPunchAngles(movement);
 
-	if (player && bridge_zoom_gate.GetBool() && bridge_zoom_gate_spring.GetBool())
+	if (player && bridge_zoom_gate_spring.GetBool() && !reinterpret_cast<const CPlayer*>(player)->IsBot())
 	{
 		++s_nSpringSteps;
 
@@ -456,7 +499,7 @@ static __int64 __fastcall Hook_CGameMovement_DecayPunchAngles(__int64* movement)
 		const float vscY = ZoomGate_ReadFloat(pMove, MOVEDATA_OFF_VIEWSPRINGCORR_Y);
 
 		if ((fabsf(ax) > 0.02f || fabsf(baseAx) > 0.02f || vscX != 0.f || vscY != 0.f)
-			&& PunchSpring_RateLimitOk())
+			&& PunchSpring_RateLimitOk() && PredWatch_ShouldLog())
 		{
 			float flFrameTime = 0.f;
 			if (s_pZoomGlobalsSlot && *s_pZoomGlobalsSlot)
@@ -534,13 +577,11 @@ static Vector3D BoltVel_GetAbsVelocity(void* entity)
 	if (!vt)
 		return out;
 
-	const auto fn = reinterpret_cast<PFN_CBaseEntity_GetAbsVelocity>(vt[VTBL_GETABSVELOCITY / sizeof(void*)]);
+	const auto fn = reinterpret_cast<PFN_CBaseEntity_GetVelocity>(vt[VTBL_GETVELOCITY / sizeof(void*)]);
 	if (!fn)
 		return out;
 
-	Vector3D* const p = fn(entity, &out, 0);
-	if (p && p != &out)
-		out = *p;
+	fn(entity, &out, nullptr);
 	return out;
 }
 
@@ -633,6 +674,8 @@ static __int64 __fastcall Hook_CWeaponX_FireWeaponBolt(__int64 weapon, float* po
 			*reinterpret_cast<int*>(weapon + WEAPON_OFF_AMMOINSTOCKPILE),
 			*reinterpret_cast<unsigned char*>(weapon + WEAPON_OFF_BINRELOAD));
 
+	RecoilPracticeServer_OnShot(reinterpret_cast<void*>(weapon), pos, dir, projectileIndex);
+
 	if (!bridge_zoom_gate.GetBool() || !weapon)
 		return result;
 
@@ -656,11 +699,17 @@ static __int64 __fastcall Hook_CWeaponX_FireWeaponBolt(__int64 weapon, float* po
 	const unsigned int nButtons = player
 		? *reinterpret_cast<unsigned int*>(player + PLAYER_OFF_BUTTONS) : 0u;
 
+	char szSpreadWeaponName[65] = {};
+	ZoomGate_CopyWeaponName(weapon, szSpreadWeaponName, sizeof(szSpreadWeaponName));
+	WeaponKVS21Ext_t defaultSpreadExt;
+	const WeaponKVS21Ext_t& spreadExt = szSpreadWeaponName[0] ? WeaponKVS21Ext_Get(szSpreadWeaponName) : defaultSpreadExt;
+	const float flStandAds = ZoomGate_ReadFloat(weapon, WEAPON_OFF_SPREAD_STAND_ADS);
+
 	Warning(eDLL_T::SERVER,
 		"[ZOOM-GATE] cmd=%d t=%.4f zoomFrac=%.3f zooming=%d cone=%.4f "
 		"(hip=%.4f ads=%.4f move=%.4f dHipAds=%+.4f) punchScale=%.3f punch=%.3f %.3f "
 		"state=%d dRdy=%+.4f reload=%d zoomFx=%d switchSlot=0x%02X btnHeld=0x%08X "
-		"IN_ZOOM=%d spreadOpt=%d addseed=%d dir=%.4f %.4f %.4f\n",
+		"IN_ZOOM=%d spreadOpt=%d addseed=%d minKick=%.3f hs=%d standAds=%.3f dir=%.4f %.4f %.4f\n",
 		ZoomGate_CommandNumber(player), flNow, flFrac,
 		player ? *reinterpret_cast<unsigned char*>(player + PLAYER_OFF_BZOOMING) : 0,
 		flCone, flHip, flAds, flMove, flAds - flHip,
@@ -676,6 +725,7 @@ static __int64 __fastcall Hook_CWeaponX_FireWeaponBolt(__int64 weapon, float* po
 		player ? *reinterpret_cast<unsigned char*>(player + PLAYER_OFF_SWITCHSLOT) : 0xFF,
 		nButtons, (nButtons & 0x10000u) ? 1 : 0,
 		static_cast<int>(spreadOption), additionalRandomSeed,
+		spreadExt.flSpreadMinKick, spreadExt.bHasSpreadMinKick ? 1 : 0, flStandAds,
 		dir ? dir[0] : 0.f, dir ? dir[1] : 0.f, dir ? dir[2] : 0.f);
 
 	if (bridge_kick_base_tap.GetBool())
@@ -744,28 +794,6 @@ static __int64 __fastcall Hook_CWeaponX_UpdateWeaponSpread(
 		Warning(eDLL_T::SERVER,
 			"[SPREAD-GATE] air-priority rewrite active spd=%.1f zf=%.3f move=%.4f\n",
 			speed, zoomFrac, ZoomGate_ReadFloat(weapon, WEAPON_OFF_MOVESPREAD));
-	}
-
-	if (bridge_spread_gate.GetBool())
-	{
-		char szWeaponName[65];
-		ZoomGate_CopyWeaponName(weapon, szWeaponName, sizeof(szWeaponName));
-		if (szWeaponName[0])
-		{
-			const WeaponKVS21Ext_t& ext = WeaponKVS21Ext_Get(szWeaponName);
-			if ((ext.bHasSpreadMinKick && ext.flSpreadMinKick >= 0.0f)
-				|| ext.bSpreadUpdateHipfireInAds)
-			{
-				if (s_spreadMinKickWarned.insert(szWeaponName).second)
-				{
-					Warning(eDLL_T::SERVER,
-						"[SPREAD-GATE] '%s' spread_min_kick=%.3f hipfireInAds=%d -- "
-						"dedi cannot reproduce this S21 term\n",
-						szWeaponName, ext.flSpreadMinKick,
-						ext.bSpreadUpdateHipfireInAds ? 1 : 0);
-				}
-			}
-		}
 	}
 
 	if (bridge_zoom_gate.GetBool() && bridge_spread_gate.GetBool())

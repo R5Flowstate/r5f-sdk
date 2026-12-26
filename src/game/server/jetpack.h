@@ -17,6 +17,8 @@ void Jetpack_RegisterScriptFunctions(ScriptClassDescriptor_t* playerStruct);
 
 void Jetpack_ClearGround(uint8_t* pPlayer);
 bool Jetpack_IsZiplining(void* pPlayer);
+// Records m_activateJetpack as the command begins, before its offhand frames run.
+void Jetpack_PreRunCommand(void* pPlayer);
 
 // Around CGameMovement::AirMove: while the release post effect runs, the
 // engine's airDrag read is pointed at jetpackPostEffectDrag. True = End owed.

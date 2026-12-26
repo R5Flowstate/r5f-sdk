@@ -20,8 +20,33 @@ struct PlayerExtendSlot
 };
 
 static PlayerExtendSlot s_slots[128];
+// Keys packed apart from the slots so a lookup scans 1 KB instead of every bundle.
+static volatile uint64_t s_slotKeys[128];
+// Last slot seen per handle index (slot + 1); a stale hint just falls back to the scan.
+static volatile uint8_t s_slotHint[0x10000];
 static LONG s_cursor = 0;
 static volatile LONG s_used = 0;
+static SRWLOCK s_extendWriterLock = SRWLOCK_INIT;
+
+struct PlayerExtendWriterLock
+{
+	PlayerExtendWriterLock(void)
+	{
+		AcquireSRWLockExclusive(&s_extendWriterLock);
+	}
+	~PlayerExtendWriterLock(void)
+	{
+		ReleaseSRWLockExclusive(&s_extendWriterLock);
+	}
+	PlayerExtendWriterLock(const PlayerExtendWriterLock&) = delete;
+	PlayerExtendWriterLock& operator=(const PlayerExtendWriterLock&) = delete;
+};
+
+static inline void SetSlotKey(PlayerExtendSlot* slot, const uint64_t key)
+{
+	slot->handleKey = key;
+	s_slotKeys[slot - s_slots] = key;
+}
 
 static inline uint64_t PackHandle(const SDKEntityHandle& h)
 {
@@ -43,10 +68,17 @@ static PlayerExtendSlot* FindSlot(uint64_t key)
 {
 	if (!key || !s_used)
 		return nullptr;
-	for (PlayerExtendSlot& slot : s_slots)
+	const uint32_t nHint = s_slotHint[key & 0xFFFF];
+	if (nHint && s_slotKeys[nHint - 1] == key && s_slots[nHint - 1].handleKey == key)
+		return &s_slots[nHint - 1];
+
+	for (int i = 0; i < 128; ++i)
 	{
-		if (slot.handleKey == key)
-			return &slot;
+		if (s_slotKeys[i] == key && s_slots[i].handleKey == key)
+		{
+			s_slotHint[key & 0xFFFF] = static_cast<uint8_t>(i + 1);
+			return &s_slots[i];
+		}
 	}
 	return nullptr;
 }
@@ -75,12 +107,12 @@ static PlayerExtendSlot* EnsureSlot(uint64_t key)
 		const LONG idx = (InterlockedIncrement(&s_cursor) - 1) & 127;
 		slot = &s_slots[idx];
 	}
-	slot->handleKey = 0;
+	SetSlotKey(slot, 0);
 	InterlockedIncrement(&slot->seq);
 	memset(&slot->bundle, 0, sizeof(slot->bundle));
 	PlayerExtend_ApplyIdleSentinels(&slot->bundle);
 	InterlockedIncrement(&slot->seq);
-	slot->handleKey = key;
+	SetSlotKey(slot, key);
 	return slot;
 }
 
@@ -88,6 +120,7 @@ static PlayerExtendSlot* EnsureSlot(uint64_t key)
 // free it when the entity dies or 128 connects in one level evict live players.
 static void PlayerExtend_OnEntityDestroy(SDKEntityHandle h, void* /*pEnt*/, ESide /*side*/, void* /*userData*/)
 {
+	PlayerExtendWriterLock writer;
 	if (!h.IsValid())
 		return;
 
@@ -96,7 +129,7 @@ static void PlayerExtend_OnEntityDestroy(SDKEntityHandle h, void* /*pEnt*/, ESid
 		return;
 
 	InterlockedIncrement(&slot->seq);
-	slot->handleKey = 0;
+	SetSlotKey(slot, 0);
 	InterlockedIncrement(&slot->seq);
 	InterlockedDecrement(&s_used);
 }
@@ -156,8 +189,10 @@ void PlayerExtend_GetPackReadStats(uint32_t* pReads, uint32_t* pNoSlot, uint32_t
 
 void PlayerExtend_LevelShutdown(void)
 {
+	PlayerExtendWriterLock writer;
 	InterlockedExchange(&s_used, 0);
 	memset(s_slots, 0, sizeof(s_slots));
+	memset(const_cast<uint64_t*>(s_slotKeys), 0, sizeof(s_slotKeys));
 	InterlockedExchange(&s_cursor, 0);
 }
 
@@ -182,11 +217,12 @@ static void CommitWrite(PlayerExtendSlot* slot, uint64_t key, const PlayerExtend
 	InterlockedIncrement(&slot->seq);
 	slot->bundle = bundle;
 	InterlockedIncrement(&slot->seq);
-	slot->handleKey = key;
+	SetSlotKey(slot, key);
 }
 
 void PlayerExtend_SetI32(void* pEntity, size_t fieldOff, int32_t value)
 {
+	PlayerExtendWriterLock writer;
 	PlayerExtendBundle scratch;
 	PlayerExtendSlot* const slot = BeginWrite(pEntity, &scratch);
 	if (!slot)
@@ -197,6 +233,7 @@ void PlayerExtend_SetI32(void* pEntity, size_t fieldOff, int32_t value)
 
 void PlayerExtend_SetF32(void* pEntity, size_t fieldOff, float value)
 {
+	PlayerExtendWriterLock writer;
 	PlayerExtendBundle scratch;
 	PlayerExtendSlot* const slot = BeginWrite(pEntity, &scratch);
 	if (!slot)
@@ -207,6 +244,7 @@ void PlayerExtend_SetF32(void* pEntity, size_t fieldOff, float value)
 
 void PlayerExtend_SetI64(void* pEntity, size_t fieldOff, int64_t value)
 {
+	PlayerExtendWriterLock writer;
 	PlayerExtendBundle scratch;
 	PlayerExtendSlot* const slot = BeginWrite(pEntity, &scratch);
 	if (!slot)
@@ -219,6 +257,7 @@ void PlayerExtend_SetVec(void* pEntity, size_t fieldOff, const float xyz[3])
 {
 	if (!xyz)
 		return;
+	PlayerExtendWriterLock writer;
 	PlayerExtendBundle scratch;
 	PlayerExtendSlot* const slot = BeginWrite(pEntity, &scratch);
 	if (!slot)
@@ -227,6 +266,23 @@ void PlayerExtend_SetVec(void* pEntity, size_t fieldOff, const float xyz[3])
 	dst[0] = xyz[0];
 	dst[1] = xyz[1];
 	dst[2] = xyz[2];
+	CommitWrite(slot, PackHandle(SDKEntityState_GetHandle(pEntity)), scratch);
+}
+
+void PlayerExtend_SetVecAndF32(void* pEntity, size_t vecOff, const float xyz[3], size_t f32Off, float value)
+{
+	if (!xyz)
+		return;
+	PlayerExtendWriterLock writer;
+	PlayerExtendBundle scratch;
+	PlayerExtendSlot* const slot = BeginWrite(pEntity, &scratch);
+	if (!slot)
+		return;
+	float* const dst = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(&scratch.player) + vecOff);
+	dst[0] = xyz[0];
+	dst[1] = xyz[1];
+	dst[2] = xyz[2];
+	*reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(&scratch.player) + f32Off) = value;
 	CommitWrite(slot, PackHandle(SDKEntityState_GetHandle(pEntity)), scratch);
 }
 
@@ -248,8 +304,18 @@ float PlayerExtend_GetF32(const void* pEntity, size_t fieldOff)
 		reinterpret_cast<const uint8_t*>(&bundle.player) + fieldOff);
 }
 
+int64_t PlayerExtend_GetI64(const void* pEntity, size_t fieldOff)
+{
+	PlayerExtendBundle bundle;
+	if (!CopyBundle(pEntity, &bundle))
+		return 0;
+	return *reinterpret_cast<const int64_t*>(
+		reinterpret_cast<const uint8_t*>(&bundle.player) + fieldOff);
+}
+
 void BCCExtend_SetI32(void* pEntity, size_t fieldOff, int32_t value)
 {
+	PlayerExtendWriterLock writer;
 	PlayerExtendBundle scratch;
 	PlayerExtendSlot* const slot = BeginWrite(pEntity, &scratch);
 	if (!slot)
@@ -260,6 +326,7 @@ void BCCExtend_SetI32(void* pEntity, size_t fieldOff, int32_t value)
 
 void BCCExtend_SetF32(void* pEntity, size_t fieldOff, float value)
 {
+	PlayerExtendWriterLock writer;
 	PlayerExtendBundle scratch;
 	PlayerExtendSlot* const slot = BeginWrite(pEntity, &scratch);
 	if (!slot)

@@ -29,6 +29,9 @@ inline void** g_ppRTechGlobalHeap_S21 = nullptr;
 // vtable slot 4 (offset 0x20): const char* f(this=object, unsigned symbol).
 inline void* g_pKVSymbolTable_S21 = nullptr;
 
+// The next parse of each weapon reads its file again. Groups already handed out stay valid.
+void WeaponKVDisk_DropCache(void);
+
 ///////////////////////////////////////////////////////////////////////////////
 class VWeaponKVDiskS21 : public IDetour
 {

@@ -11,6 +11,7 @@ void Script_RegisterServerBrowserUI(CSquirrelVM* s);
 
 // S21 late-reg: per-sender chat mute natives on the CLIENT VM.
 void Script_RegisterChatMuteClient(CSquirrelVM* s);
+void Script_RegisterNetInfoClient(CSquirrelVM* s);
 
 #define DEFINE_CLIENT_SCRIPTFUNC_NAMED(s, functionName, helpString, returnType, parameters, isVariadic, ...) \
 	Script_RegisterFuncNamed(s, MKSTRING(functionName), MKSTRING(Client_Script_##functionName),              \

@@ -29,6 +29,8 @@ namespace
 	bool s_bApplied = false;
 	int s_nPort = kDefaultPort;
 	char s_szPassword[kPasswordMax] = {};
+	char s_szAdminPassthrough[1024] = {};
+	bool s_bAdminPassthroughLatched = false;
 
 	static void WipeEnv(const char* pszName)
 	{
@@ -92,7 +94,17 @@ namespace
 			return true;
 		if (V_strnicmp(psz, "rcon_", 5) == 0)
 			return true;
-		return V_stricmp(psz, "sv_bridge_admin_elevation") == 0;
+		return V_stricmp(psz, "sv_bridge_admin_elevation") == 0
+			|| V_stricmp(psz, "sv_bridge_admin_passthrough") == 0
+			|| V_stricmp(psz, "sdk_block_cmdkeyvalues") == 0
+			|| V_stricmp(psz, "sdk_tokenize_bounds") == 0
+			|| V_stricmp(psz, "sdk_array_count_clamp") == 0
+			|| V_stricmp(psz, "sdk_ent_index_clamp") == 0
+			|| V_stricmp(psz, "sdk_lzss_decompress_bounds") == 0
+			|| V_stricmp(psz, "sdk_datablock_recv_clamp") == 0
+			|| V_stricmp(psz, "sdk_splitpacket_recv_clamp") == 0
+			|| V_stricmp(psz, "sdk_netchan_relrecv_free") == 0
+			|| V_stricmp(psz, "sdk_snap_pool_grow") == 0;
 	}
 
 	static bool AllowHostValue(const char* pszCommand, const char* pszValue)
@@ -136,6 +148,32 @@ namespace
 		return true;
 	}
 
+	static void PinAdminPassthrough(void)
+	{
+		if (!g_pCVar)
+			return;
+
+		ConVar* const pPass = g_pCVar->FindVar("sv_bridge_admin_passthrough");
+		if (!pPass)
+			return;
+
+		const char* pszNow = pPass->GetString();
+		if (!pszNow)
+			pszNow = "";
+
+		if (!s_bAdminPassthroughLatched)
+		{
+			if (V_strlen(pszNow) >= sizeof(s_szAdminPassthrough))
+				return;
+			V_strncpy(s_szAdminPassthrough, pszNow, sizeof(s_szAdminPassthrough));
+			s_bAdminPassthroughLatched = true;
+			return;
+		}
+
+		if (V_strcmp(pszNow, s_szAdminPassthrough) != 0)
+			pPass->SetValue(s_szAdminPassthrough);
+	}
+
 	static void PinSessionConVars(void)
 	{
 		if (!s_bActive || !g_pCVar)
@@ -166,6 +204,7 @@ namespace
 			if (pElev->GetBool())
 				pElev->SetValue(0);
 		}
+		PinAdminPassthrough();
 	}
 
 	static void LatchFromEnv(void)
@@ -314,6 +353,7 @@ namespace
 			pMax->SetValue(kHostMaxConnections);
 		if (ConVar* pElev = g_pCVar->FindVar("sv_bridge_admin_elevation"))
 			pElev->SetValue(0);
+		PinAdminPassthrough();
 
 		if (RCONServer() && RCONServer()->IsInitialized())
 			RCONServer()->Shutdown();

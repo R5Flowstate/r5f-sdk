@@ -4,6 +4,7 @@
 //
 //=============================================================================//
 #include "core/stdafx.h"
+#include "engine/server/server_bench.h"
 #include "engine/shared/s21_bridge_compat.h"
 #include "tier0/dbg.h"
 #include "tier0/module.h"
@@ -26,7 +27,7 @@
 #include <intrin.h>
 #pragma intrinsic(_ReturnAddress)
 
-extern CGlobalVars* gpGlobals;
+#include "game/server/game_globals.h"
 
 
 //-----------------------------------------------------------------------------
@@ -43,8 +44,30 @@ static int      s_animAnchorLastSeq[2048];
 static float    s_animAnchorHeldStart[2048];
 static float    s_animAnchorHeldStartCyc[2048];
 static float    s_animAnchorPrevQCyc[2048];
+static float    s_animAnchorHeldRate[2048];
 static uint32_t s_animAnchorOccupant[2048];
-static bool     s_animAnchorInit = false;
+
+// Animation updates also run on job workers: the tables are reset once under a lock.
+static std::atomic<bool> s_animAnchorInit{ false };
+static std::mutex        s_animAnchorInitLock;
+
+static void AnimAnchor_Arm(void)
+{
+	const std::lock_guard<std::mutex> lock(s_animAnchorInitLock);
+	if (s_animAnchorInit.load(std::memory_order_relaxed))
+		return;
+	for (int i = 0; i < 2048; ++i)
+	{
+		s_animAnchorLastSeq[i]      = -2;
+		s_animAnchorHeldStart[i]    = 0.0f;
+		s_animAnchorHeldStartCyc[i] = 0.0f;
+		s_animAnchorPrevQCyc[i]     = -1.0f;
+		s_animAnchorHeldRate[i]     = -1.0f;
+		s_animAnchorOccupant[i]     = 0;
+	}
+	s_animAnchorInit.store(true, std::memory_order_release);
+	Warning(eDLL_T::SERVER, "[ANIM-ANCHOR-HOLD] armed (players in-place, restart-aware latch; non-players via [ANIM-ANCHOR-PROXY])\n");
+}
 
 static void __fastcall Hook_AnimAnchorUpdate(__int64 ent)
 {
@@ -53,19 +76,8 @@ static void __fastcall Hook_AnimAnchorUpdate(__int64 ent)
 		return;
 
 	// Native just ran on this ent -- no VirtualQuery, no SEH.
-	if (!s_animAnchorInit)
-	{
-		for (int i = 0; i < 2048; ++i)
-		{
-			s_animAnchorLastSeq[i]      = -2;
-			s_animAnchorHeldStart[i]    = 0.0f;
-			s_animAnchorHeldStartCyc[i] = 0.0f;
-			s_animAnchorPrevQCyc[i]     = -1.0f;
-			s_animAnchorOccupant[i]     = 0;
-		}
-		s_animAnchorInit = true;
-		Warning(eDLL_T::SERVER, "[ANIM-ANCHOR-HOLD] armed (players in-place, restart-aware latch; non-players via [ANIM-ANCHOR-PROXY])\n");
-	}
+	if (!s_animAnchorInit.load(std::memory_order_acquire))
+		AnimAnchor_Arm();
 	const uint16_t edict = *reinterpret_cast<uint16_t*>(ent + 0x58);
 	if (edict >= 2048u)
 		return;
@@ -77,6 +89,7 @@ static void __fastcall Hook_AnimAnchorUpdate(__int64 ent)
 		s_animAnchorHeldStart[edict]    = 0.0f;
 		s_animAnchorHeldStartCyc[edict] = 0.0f;
 		s_animAnchorPrevQCyc[edict]     = -1.0f;
+		s_animAnchorHeldRate[edict]     = -1.0f;
 	}
 	// Class-type gate: only write anim anchor fields for CPlayer entities.
 	// On every other class this pair is live integrator state; those are held
@@ -91,18 +104,23 @@ static void __fastcall Hook_AnimAnchorUpdate(__int64 ent)
 	const int   seq  = *reinterpret_cast<int*>(ent + 0xFE0);   // m_animSequence
 	const float nowT = *reinterpret_cast<float*>(ent + 0xFEC); // m_animStartTime
 	const float qCyc = *reinterpret_cast<float*>(ent + 0xFF0); // m_animStartCycle
+	const float rate = *reinterpret_cast<float*>(ent + 0xFF4); // m_animPlaybackRate
 
 	// Re-anchor on sequence change, on a backward jump of the quantized cycle
 	// (loop wrap / same-seq restart; 0.05 sits far above 10-bit quantize noise),
-	// or on the native stamp moving backwards (server clock reset).
+	// on the native stamp moving backwards (server clock reset), or on a playback
+	// rate step: the cycle is startCycle + rate * elapsed, so a new rate on the
+	// held anchor would rescale the whole elapsed time and jump the pose.
 	const bool seqChanged   = (seq != s_animAnchorLastSeq[edict]);
 	const bool cycleRestart = (s_animAnchorPrevQCyc[edict] >= 0.0f && qCyc < s_animAnchorPrevQCyc[edict] - 0.05f)
 	                       || (nowT < s_animAnchorHeldStart[edict]);
-	if (seqChanged || cycleRestart)
+	const bool rateChanged  = (rate != s_animAnchorHeldRate[edict]);
+	if (seqChanged || cycleRestart || rateChanged)
 	{
 		s_animAnchorHeldStart[edict]    = nowT;
 		s_animAnchorHeldStartCyc[edict] = qCyc;
 		s_animAnchorLastSeq[edict]      = seq;
+		s_animAnchorHeldRate[edict]     = rate;
 	}
 	s_animAnchorPrevQCyc[edict] = qCyc;
 
@@ -338,9 +356,162 @@ static void SGE_FormatPtrRva(char* buf, size_t bufLen, const void* p)
 		snprintf(buf, bufLen, "%p rva=?", p);
 }
 
+//-----------------------------------------------------------------------------
+// Elastic snapshot slots
+//
+// A history slot's record and cell blobs are sized once at map load, and the
+// copy into it has no bound. A lobby that outgrows the slot (120 players with
+// their weapons) overruns the heap. Grow the destination slot instead; blobs
+// are swapped on the frame that writes the slot and the old ones are freed a
+// few snapshots later, after any send job that could still read them.
+//-----------------------------------------------------------------------------
+static constexpr ptrdiff_t SNAPSLOT_HOT_OFF_PROPS    = 0x14;    // props written so far
+static constexpr ptrdiff_t SNAPSLOT_WARM_OFF_RECORDS = 0x20000; // uint64_t[maxProps]
+static constexpr ptrdiff_t SNAPSLOT_WARM_OFF_CAP     = 0x20040; // maxProps mirror
+static constexpr ptrdiff_t SNAPSLOT_COLD_OFF_CELLS   = 0x10000; // uint32_t[maxDwords]
+static constexpr uint32_t  SNAPSLOT_MAX_PROPS        = 8u << 20;
+static constexpr uint32_t  SNAPSLOT_MAX_DWORDS       = 32u << 20;
+static constexpr uint32_t  SNAPSLOT_FREE_DELAY       = 8; // SendClientMessages calls
+
+struct SnapSlotFree_t
+{
+	void*    m_pMem;
+	uint32_t m_nDueSerial;
+};
+
+static SRWLOCK s_snapSlotFreeLock = SRWLOCK_INIT;
+static SnapSlotFree_t s_snapSlotFree[1024];
+static int s_nSnapSlotFree = 0;
+static std::atomic<uint32_t> s_nSnapSlotSerial{ 0 };
+static std::atomic<uint32_t> s_nSnapSlotGrows{ 0 };
+static std::atomic<uint32_t> s_nSnapSlotRefused{ 0 };
+
+static void SnapSlot_DeferFree(void* pMem)
+{
+	if (!pMem)
+		return;
+
+	AcquireSRWLockExclusive(&s_snapSlotFreeLock);
+	if (s_nSnapSlotFree < static_cast<int>(SDK_ARRAYSIZE(s_snapSlotFree)))
+	{
+		s_snapSlotFree[s_nSnapSlotFree++] = { pMem,
+			s_nSnapSlotSerial.load(std::memory_order_relaxed) + SNAPSLOT_FREE_DELAY };
+		pMem = nullptr;
+	}
+	ReleaseSRWLockExclusive(&s_snapSlotFreeLock);
+
+	// Queue full: leaking one blob beats freeing under a reader.
+	if (pMem)
+		Warning(eDLL_T::SERVER, "[SNAP-SLOT] deferred-free queue full, leaking %p\n", pMem);
+}
+
+void SnapSlot_FrameReleaseDeferred(void)
+{
+	const uint32_t nSerial = s_nSnapSlotSerial.fetch_add(1, std::memory_order_relaxed) + 1;
+
+	AcquireSRWLockExclusive(&s_snapSlotFreeLock);
+	int nKeep = 0;
+	for (int i = 0; i < s_nSnapSlotFree; ++i)
+	{
+		if (static_cast<int32_t>(nSerial - s_snapSlotFree[i].m_nDueSerial) >= 0)
+			AlignedMemAlloc()->Free(s_snapSlotFree[i].m_pMem);
+		else
+			s_snapSlotFree[nKeep++] = s_snapSlotFree[i];
+	}
+	s_nSnapSlotFree = nKeep;
+	ReleaseSRWLockExclusive(&s_snapSlotFreeLock);
+}
+
+static uint32_t SnapSlot_GrowTo(const uint32_t nCap, const uint64_t nNeed, const uint32_t nMax)
+{
+	uint64_t nNew = Max<uint64_t>(nNeed + nNeed / 4, static_cast<uint64_t>(nCap) + nCap / 2);
+	return static_cast<uint32_t>(Min<uint64_t>(nNew, nMax));
+}
+
+// Makes room in dst for one entity run copied from src; false when it cannot.
+static bool SnapSlot_EnsureRoom(const uint64_t* src, uint64_t* dst, const int srcIndex, const uint32_t* cursor)
+{
+	uint32_t* const pCaps = reinterpret_cast<uint32_t*>(dst);
+	uint8_t* const pHot = reinterpret_cast<uint8_t*>(dst[1]);
+	uint8_t* const pWarm = reinterpret_cast<uint8_t*>(dst[2]);
+	uint8_t* const pCold = reinterpret_cast<uint8_t*>(dst[3]);
+	const uint8_t* const pSrcWarm = reinterpret_cast<const uint8_t*>(src[2]);
+	if (!pHot || !pWarm || !pCold || !pSrcWarm)
+		return false;
+
+	const uint32_t* const pRun = reinterpret_cast<const uint32_t*>(pSrcWarm + 8ull * static_cast<uint32_t>(srcIndex));
+	const uint32_t nFields = pRun[0] & 0x7FF;
+	const uint32_t nDwords = pRun[1];
+
+	const uint32_t nPropsUsed = *reinterpret_cast<const uint32_t*>(pHot + SNAPSLOT_HOT_OFF_PROPS);
+	const uint32_t nDwordsUsed = *cursor;
+	const uint64_t nPropsNeed = static_cast<uint64_t>(nPropsUsed) + nFields;
+	const uint64_t nDwordsNeed = static_cast<uint64_t>(nDwordsUsed) + nDwords;
+
+	const uint32_t nMaxProps = pCaps[0];
+	const uint32_t nMaxDwords = pCaps[1];
+	if (nPropsNeed <= nMaxProps && nDwordsNeed <= nMaxDwords)
+		return true;
+
+	if (nPropsNeed > SNAPSLOT_MAX_PROPS || nDwordsNeed > SNAPSLOT_MAX_DWORDS)
+		return false;
+
+	uint64_t** const ppRecords = reinterpret_cast<uint64_t**>(pWarm + SNAPSLOT_WARM_OFF_RECORDS);
+	uint32_t** const ppCells = reinterpret_cast<uint32_t**>(pCold + SNAPSLOT_COLD_OFF_CELLS);
+
+	uint32_t nNewProps = nMaxProps;
+	uint32_t nNewDwords = nMaxDwords;
+	uint64_t* pNewRecords = nullptr;
+	uint32_t* pNewCells = nullptr;
+
+	if (nPropsNeed > nMaxProps)
+	{
+		nNewProps = SnapSlot_GrowTo(nMaxProps, nPropsNeed, SNAPSLOT_MAX_PROPS);
+		pNewRecords = static_cast<uint64_t*>(AlignedMemAlloc()->Alloc(8ull * nNewProps, 64));
+		if (!pNewRecords)
+			return false;
+	}
+	if (nDwordsNeed > nMaxDwords)
+	{
+		nNewDwords = SnapSlot_GrowTo(nMaxDwords, nDwordsNeed, SNAPSLOT_MAX_DWORDS);
+		pNewCells = static_cast<uint32_t*>(AlignedMemAlloc()->Alloc(4ull * nNewDwords, 64));
+		if (!pNewCells)
+		{
+			if (pNewRecords)
+				AlignedMemAlloc()->Free(pNewRecords);
+			return false;
+		}
+	}
+
+	if (pNewRecords)
+	{
+		if (*ppRecords && nPropsUsed)
+			memcpy(pNewRecords, *ppRecords, 8ull * nPropsUsed);
+		SnapSlot_DeferFree(*ppRecords);
+		*ppRecords = pNewRecords;
+		pCaps[0] = nNewProps;
+		*reinterpret_cast<uint32_t*>(pWarm + SNAPSLOT_WARM_OFF_CAP) = nNewProps;
+	}
+	if (pNewCells)
+	{
+		if (*ppCells && nDwordsUsed)
+			memcpy(pNewCells, *ppCells, 4ull * nDwordsUsed);
+		SnapSlot_DeferFree(*ppCells);
+		*ppCells = pNewCells;
+		pCaps[1] = nNewDwords;
+	}
+
+	const uint32_t n = s_nSnapSlotGrows.fetch_add(1, std::memory_order_relaxed);
+	if (n < 16 || (n % 256) == 0)
+		Warning(eDLL_T::SERVER, "[SNAP-SLOT] grow #%u slot %p props %u->%u dwords %u->%u\n",
+			n + 1, static_cast<void*>(dst), nMaxProps, nNewProps, nMaxDwords, nNewDwords);
+	return true;
+}
+
 static int64_t Hook_SGE_MergeSnapshotBucket(int64_t a1, uint64_t* src,
 	uint64_t* dst, int srcIndex, int dstIndex, uint32_t* cursor)
 {
+	const CBenchScope bench(BENCH_MERGE);
 	uint64_t srcHead = 0;
 	uint64_t srcRuns = 0;
 	uint64_t srcProps = 0;
@@ -575,6 +746,15 @@ static int64_t Hook_SGE_MergeSnapshotBucket(int64_t a1, uint64_t* src,
 		return 0;
 	}
 
+	if (!SnapSlot_EnsureRoom(src, dst, srcIndex, cursor))
+	{
+		const uint32_t n = s_nSnapSlotRefused.fetch_add(1, std::memory_order_relaxed);
+		if (n < 16 || (n % 1024) == 0)
+			Warning(eDLL_T::SERVER, "[SNAP-SLOT] no room for entity %d in slot %p (refused #%u) -- copy skipped\n",
+				dstIndex, static_cast<void*>(dst), n + 1);
+		return 0;
+	}
+
 	return v_SGE_MergeSnapshotBucket(a1, src, dst, srcIndex, dstIndex, cursor);
 }
 
@@ -679,6 +859,11 @@ static bool S21Bridge_InstallCollectBucketNullPatch(uint8_t* site)
 	};
 	if (memcmp(site, expected, sizeof(expected)) != 0)
 	{
+		if (site[0] == 0xE9)
+		{
+			Msg(eDLL_T::SERVER, "[s21-bridge] SGE dirty-bucket site %p already redirected -- left as is\n", site);
+			return true;
+		}
 		Warning(eDLL_T::SERVER,
 			"[s21-bridge] SGE dirty-bucket fix byte mismatch at %p\n",
 			site);
@@ -1171,7 +1356,7 @@ static void SGE_ClampFixedWidthPackRecords(uint64_t* snap, int16_t entIdx,
 // Pool ctor args size the record/cell blobs; packers do not bounds-check.
 // Grow the args; the 16384-entry run/inline regions are indexed separately.
 static ConVar sdk_snap_pool_grow("sdk_snap_pool_grow", "1",
-	FCVAR_RELEASE | FCVAR_GAMEDLL,
+	FCVAR_DEVELOPMENTONLY | FCVAR_GAMEDLL,
 	"Grow the under-sized snapshot pool backings at construct (baseline pool, "
 	"staging buckets, worker blocks). 0 = stock sizes (packers overrun them "
 	"on maps with extended tables).");
@@ -2996,7 +3181,7 @@ void VSnapshotWriterTrace::Detour(const bool bAttach) const
 
 void SnapshotWriter_LevelShutdown(void)
 {
-	s_animAnchorInit = false;
+	s_animAnchorInit.store(false, std::memory_order_release);
 
 	for (int i = 0; i < 1024; ++i)
 		s_clsSlotCache[i].kind.store(0, std::memory_order_relaxed);

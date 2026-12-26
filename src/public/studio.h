@@ -358,7 +358,7 @@ struct studiohdr_t
 #define BONE_SCREEN_ALIGN_SPHERE	0x08	// bone aligns to the screen, not constrained in motion.
 #define BONE_SCREEN_ALIGN_CYLINDER	0x10	// bone aligns to the screen, constrained by it's own axis.
 
-#define BONE_USED_BY_IKCHAIN 0x20 // bone is influenced by IK chains, added in V52 (Titanfall 1)
+#define BONE_USED_BY_IKCHAIN 0x20 // bone is influenced by IK chains, added in V52
 
 #define BONE_USED_MASK				0x0007FF00
 #define BONE_USED_BY_ANYTHING		0x0007FF00

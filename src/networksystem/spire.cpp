@@ -12,6 +12,7 @@
 #include <tier2/jsonutils.h>
 #include <networksystem/spire.h>
 #include <engine/server/server.h>
+#include "pluginsystem/pluginhost.h"
 
 //-----------------------------------------------------------------------------
 // Console variables
@@ -65,6 +66,9 @@ static void Spire_ReadModIdList(const rapidjson::Value& value, const char* const
 
 static bool GetServerListingFromJSON(const rapidjson::Value& value, NetGameServer_t& outGameServer)
 {
+    if (!value.IsObject())
+        return false;
+
     if (JSON_GetValue(value, "name",        outGameServer.name)        &&
         JSON_GetValue(value, "description", outGameServer.description) &&
         JSON_GetValue(value, "hidden",      outGameServer.hidden)      &&
@@ -82,6 +86,7 @@ static bool GetServerListingFromJSON(const rapidjson::Value& value, NetGameServe
         JSON_GetValue(value, "password",    outGameServer.netPassword);
         JSON_GetValue(value, "modsProfile", outGameServer.modsProfile);
         JSON_GetValue(value, "region",      outGameServer.region);
+        JSON_GetValue(value, "tickRate",    outGameServer.tickRate);
 
         Spire_ReadModIdList(value, "requiredMods", outGameServer.requiredMods);
         Spire_ReadModIdList(value, "allowedMods", outGameServer.allowedMods);
@@ -129,10 +134,17 @@ bool CSpire::GetServerList(vector<NetGameServer_t>& outServerList, string& outMe
         return false;
     }
 
+    constexpr size_t kMaxServerListings = 512;
     const rapidjson::Value::ConstArray serverArray = serversIt->value.GetArray();
+    const size_t nListed = static_cast<size_t>(serverArray.Size());
+    const size_t nTake = nListed < kMaxServerListings ? nListed : kMaxServerListings;
 
-    for (const rapidjson::Value& obj : serverArray)
+    for (size_t i = 0; i < nTake; ++i)
     {
+        const rapidjson::Value& obj = serverArray[static_cast<rapidjson::SizeType>(i)];
+        if (!obj.IsObject())
+            continue;
+
         NetGameServer_t gameServer;
 
         if (!GetServerListingFromJSON(obj, gameServer))
@@ -255,6 +267,21 @@ bool CSpire::PostServerHost(string& outMessage, string& outToken, string& outHos
         requestJson.AddMember("allowedMods", mods, allocator);
     }
 
+#if !defined(CLIENT_DLL)
+    {
+        char pins[CAFE_PLUGIN_MAX][64];
+        const int nPins = PluginHost_CopyRequiredPlugins(pins, CAFE_PLUGIN_MAX);
+        rapidjson::Value plugins(rapidjson::kArrayType);
+        for (int i = 0; i < nPins; ++i)
+        {
+            const size_t nLen = strlen(pins[i]);
+            plugins.PushBack(rapidjson::Value(pins[i], (rapidjson::SizeType)nLen, allocator), allocator);
+        }
+        requestJson.AddMember("requiredPlugins", plugins, allocator);
+        requestJson.AddMember("unverifiedPlugins", PluginHost_HasUnverifiedPlugins(), allocator);
+    }
+#endif
+
     // mods profile
     if (!netGameServer.modsProfile.empty())
     {
@@ -264,6 +291,11 @@ bool CSpire::PostServerHost(string& outMessage, string& outToken, string& outHos
     if (!netGameServer.region.empty())
     {
         requestJson.AddMember("region", rapidjson::Value(netGameServer.region.c_str(), netGameServer.region.length(), allocator), allocator);
+    }
+
+    if (netGameServer.tickRate > 0)
+    {
+        requestJson.AddMember("tickRate", netGameServer.tickRate, allocator);
     }
 
     rapidjson::Document responseJson;
@@ -349,6 +381,7 @@ bool CSpire::GetBannedList(const CBanSystem::BannedList_t& inBannedVec, CBanSyst
         return false;
     }
 
+    constexpr size_t kMaxBanEntries = 1024;
     const rapidjson::Value::ConstArray bannedPlayers = bannedPlayersIt->value.GetArray();
 
     if (bannedPlayers.Empty())
@@ -357,8 +390,15 @@ bool CSpire::GetBannedList(const CBanSystem::BannedList_t& inBannedVec, CBanSyst
     *outBannedVec = new CBanSystem::BannedList_t();
     Assert(*outBannedVec);
 
-    for (const rapidjson::Value& obj : bannedPlayers)
+    const size_t nListed = static_cast<size_t>(bannedPlayers.Size());
+    const size_t nTake = nListed < kMaxBanEntries ? nListed : kMaxBanEntries;
+
+    for (size_t i = 0; i < nTake; ++i)
     {
+        const rapidjson::Value& obj = bannedPlayers[static_cast<rapidjson::SizeType>(i)];
+        if (!obj.IsObject())
+            continue;
+
         const char* reason = nullptr;
         JSON_GetValue(obj, "reason", reason);
 

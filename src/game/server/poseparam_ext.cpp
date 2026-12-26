@@ -9,9 +9,14 @@
 
 #include "const.h"
 #include "poseparam_ext.h"
+#include "game/shared/dt_extend.h"
 #include "game/shared/edict_dirty.h"
 #include "game/shared/sdk_entity_state.h"
+#include "slop/vehicle_pack/vehicle_pack.h"
+#include "game/server/parallel_postthink.h"
 #include "mathlib/mathlib.h"
+
+#include <intrin.h>
 
 //-----------------------------------------------------------------------------
 // Raw layout -- CBaseAnimating on the dedicated server.
@@ -30,8 +35,12 @@ static constexpr ptrdiff_t ENT_OFF_ABSVELOCITY = 0x3DC;
 // CMultiPlayerAnimState::m_player (server half).
 static constexpr ptrdiff_t ANIMSTATE_OFF_PLAYER = 0x1C0;
 // Class-core rrig slots -- identical on S21 and converted dedi light/medium/heavy.
+static constexpr int kPoseIdxAimYaw          = 0;
+static constexpr int kPoseIdxAimPitch        = 1;
 static constexpr int kPoseIdxMoveYaw         = 2;
 static constexpr int kPoseIdxMoveYawBackward = 3;
+// Hover-vehicle pose blend rate (1/s) for a seated driver's lean.
+static constexpr float kRiderLeanRate = 10.0f;
 
 // Model wrapper: studioHdr at +0x08, virtualModel at +0x10.
 static constexpr ptrdiff_t WRAP_OFF_STUDIOHDR    = 0x08;
@@ -86,6 +95,12 @@ static int(*v_StudioHdr_FindPoseParameter)(void* self, void* wrapper, const char
 static float(*v_Studio_SetPoseParameter)(void* wrapper, int idx, float value, float* pCtlOut) = nullptr;
 static float(*v_Studio_GetPoseParameter)(void* wrapper, int idx, float ctl) = nullptr;
 static float(__fastcall* v_NativeSetPoseParameter)(void* self, void* studio, int idx, float value) = nullptr;
+
+// The dedi drops a pose change of 0.001 or less; the client stores every change, and a
+// climb moves the player by the posed clip. Drop the deadband, skip only equal values.
+static CMemory s_nativePoseDeadband;
+static constexpr ptrdiff_t POSE_DEADBAND_OFF_JBE = 7;
+static constexpr ptrdiff_t POSE_DEADBAND_OFF_JZ_DISP = 21;
 static __int64(__fastcall* v_ServerAnimStateUpdate)(void* animstate, float flDt, float a3, float a4) = nullptr;
 static QAngle*(__fastcall* v_CPlayer_EyeAngles)(void* player, QAngle* out) = nullptr;
 
@@ -130,6 +145,8 @@ static volatile LONG s_bWireHitLogged = 0;
 static volatile LONG s_bLookupMissLogged = 0;
 static volatile LONG s_bMoveYawAnnounced = 0;
 static volatile LONG s_bMoveYawEyeWarned = 0;
+static volatile LONG s_bRiderMoveYawAnnounced = 0;
+static volatile LONG s_bRiderAimAnnounced = 0;
 static volatile LONG s_bNativeSetPoseAnnounced = 0;
 
 // SP_OFFSET on grown elements 12..23: stashed element index, not a struct offset.
@@ -143,9 +160,14 @@ int PoseParamExt_GetWireSlotCount(void)
 //-----------------------------------------------------------------------------
 // Purpose: the entity's model wrapper, or null before the model is locked.
 //-----------------------------------------------------------------------------
+static bool PoseExt_HasPoseBlock(const void* self)
+{
+	return self && DTExtend_EntityHasSendTable(self, "DT_BaseAnimating");
+}
+
 static void* PoseExt_ModelWrapper(const void* self)
 {
-	if (!self)
+	if (!PoseExt_HasPoseBlock(self))
 		return nullptr;
 	return *reinterpret_cast<void* const*>(
 		reinterpret_cast<const uint8_t*>(self) + ENT_OFF_MODELWRAP);
@@ -189,7 +211,7 @@ static float PoseExt_FromControlValue(const void* self, const int idx, const flo
 //-----------------------------------------------------------------------------
 static int PoseExt_ResolveNumPoseParams(const void* self)
 {
-	if (!self)
+	if (!PoseExt_HasPoseBlock(self))
 		return 0;
 
 	const uint8_t* const pEnt = reinterpret_cast<const uint8_t*>(self);
@@ -516,12 +538,26 @@ static int Hook_ScriptLookupPoseParameterIndex(void* self, const char* name)
 	return idx;
 }
 
+int PoseParamExt_Lookup(void* pEntity, const char* pszName)
+{
+	if (!v_ScriptLookupPoseParameterIndex)
+		return -1;
+	return Hook_ScriptLookupPoseParameterIndex(pEntity, pszName);
+}
+
+void PoseParamExt_Set(void* pEntity, int idx, float value)
+{
+	if (!v_ScriptSetPoseParameter || !pEntity || !std::isfinite(value))
+		return;
+	Hook_ScriptSetPoseParameter(pEntity, idx, value);
+}
+
 //-----------------------------------------------------------------------------
 // Purpose: write a normalized 0..1 control into native [0..11] or the sidecar.
 //-----------------------------------------------------------------------------
 static void PoseExt_WriteControl(void* self, const int idx, const float ctl)
 {
-	if (!self || idx < 0 || idx >= kWirePoseSlots)
+	if (!PoseExt_HasPoseBlock(self) || idx < 0 || idx >= kWirePoseSlots)
 		return;
 
 	float clamped = ctl;
@@ -534,7 +570,7 @@ static void PoseExt_WriteControl(void* self, const int idx, const float ctl)
 	{
 		float* const slot = reinterpret_cast<float*>(
 			reinterpret_cast<uint8_t*>(self) + ENT_OFF_POSEPARAM + idx * 4);
-		if (fabsf(*slot - clamped) <= 0.001f)
+		if (*slot == clamped)
 			return;
 		*slot = clamped;
 		MarkEntityEdictDirty(self);
@@ -545,7 +581,7 @@ static void PoseExt_WriteControl(void* self, const int idx, const float ctl)
 	if (edictIdx < 0)
 		return;
 	float* const ext = PoseExt_Slot(self, edictIdx, idx);
-	if (fabsf(*ext - clamped) <= 0.001f)
+	if (*ext == clamped)
 		return;
 	*ext = clamped;
 	MarkEntityEdictDirty(self);
@@ -560,6 +596,18 @@ static float PoseExt_PlusMinus90ToControl(const float degrees)
 // Purpose: native CBaseAnimating::SetPoseParameter -- sidecar for idx 12..23
 // so animstate writes past the 12-wide array do not land in overtime state.
 //-----------------------------------------------------------------------------
+bool PoseParamExt_ReadExtended(const void* pEntity, float* pOut)
+{
+	for (int i = 0; i < kExtPoseSlots; i++)
+		pOut[i] = 0.0f;
+	const int edictIdx = pEntity ? PoseExt_ReadEdictIdx(pEntity) : -1;
+	if (edictIdx < 0 || s_poseExtOwner[edictIdx] != pEntity)
+		return false;
+	for (int i = 0; i < kExtPoseSlots; i++)
+		pOut[i] = s_poseExt[edictIdx][i];
+	return true;
+}
+
 static float __fastcall Hook_NativeSetPoseParameter(void* self, void* studio, int idx, float value)
 {
 	if (idx >= kWirePoseSlots)
@@ -594,6 +642,66 @@ static float __fastcall Hook_NativeSetPoseParameter(void* self, void* studio, in
 			"[POSE-EXT] native SetPoseParameter idx=%d value=%.4f ctl=%.4f -- sidecar\n",
 			idx, value, ctl);
 	return value;
+}
+
+// Vehicle seats exist only in builds that carry the vehicle pack.
+static bool PoseExt_RiderLean(const void* player, float* pLean)
+{
+#if defined(SDK_WIP)
+	return VehiclePack_GetRiderLean(player, pLean);
+#else
+	return false;
+#endif // SDK_WIP
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: a seated rider's move_yaw (the driver leans with the steering,
+// -90 * lean). Driven from the vehicle frame: the animstate Update does not
+// run for a parented player, so its author would leave the lean frozen.
+//-----------------------------------------------------------------------------
+bool PoseParamExt_AuthorRiderMoveYaw(void* player, const float flDt)
+{
+	if (!bridge_pose_moveyaw.GetBool() || !player)
+		return false;
+
+	float lean;
+	if (!PoseExt_RiderLean(player, &lean))
+		return false;
+	const int edictIdx = PoseExt_ReadEdictIdx(player);
+	if (edictIdx < 0)
+		return false;
+
+	MoveYawState_s& st = s_moveYaw[edictIdx];
+	const float target = -90.0f * lean;
+	const float dt = Max(flDt, 0.0f);
+	const bool bFresh = st.m_pOwner != player;
+	st.m_pOwner = player;
+	st.m_flYaw = (bFresh || dt <= 0.0f) ? target
+		: target + (st.m_flYaw - target) * expf(-kRiderLeanRate * dt);
+	st.m_flYawBack = 0.0f;
+	PoseExt_WriteControl(player, kPoseIdxMoveYaw, PoseExt_PlusMinus90ToControl(st.m_flYaw));
+	PoseExt_WriteControl(player, kPoseIdxMoveYawBackward, PoseExt_PlusMinus90ToControl(0.0f));
+
+	if (InterlockedCompareExchange(&s_bRiderMoveYawAnnounced, 1, 0) == 0)
+		Msg(eDLL_T::SERVER, "[POSE-MOVEYAW] first rider author lean=%.2f deg=%.1f edict=%d\n",
+			lean, st.m_flYaw, edictIdx);
+	return true;
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: a seated rider's aim pose, in degrees (pitch positive = down).
+//-----------------------------------------------------------------------------
+void PoseParamExt_AuthorRiderAim(void* player, const float yawDeg, const float pitchDeg)
+{
+	if (!bridge_pose_moveyaw.GetBool() || !player)
+		return;
+	const float yaw = Min(Max(yawDeg, -90.0f), 90.0f);
+	const float pitch = Min(Max(pitchDeg, -90.0f), 90.0f);
+	PoseExt_WriteControl(player, kPoseIdxAimYaw, PoseExt_PlusMinus90ToControl(yaw));
+	PoseExt_WriteControl(player, kPoseIdxAimPitch, PoseExt_PlusMinus90ToControl(pitch));
+
+	if (InterlockedCompareExchange(&s_bRiderAimAnnounced, 1, 0) == 0)
+		Msg(eDLL_T::SERVER, "[POSE-MOVEYAW] first rider aim yaw=%.1f pitch=%.1f\n", yaw, pitch);
 }
 
 //-----------------------------------------------------------------------------
@@ -632,6 +740,14 @@ static void PoseExt_AuthorMoveYaw(void* animstate, const float flDt)
 	const float dt = Max(flDt, 0.0f);
 	const float rate = bridge_pose_moveyaw_rate.GetFloat();
 	const bool bFresh = st.m_pOwner != player || rate <= 0.0f;
+
+	// Seated riders are authored by PoseParamExt_AuthorRiderMoveYaw.
+	float lean;
+	if (PoseExt_RiderLean(player, &lean))
+	{
+		st.m_flVelYaw = eye.y;
+		return;
+	}
 	if (bFresh)
 	{
 		st.m_pOwner = player;
@@ -684,6 +800,9 @@ static void PoseExt_AuthorMoveYaw(void* animstate, const float flDt)
 
 static __int64 __fastcall Hook_ServerAnimStateUpdate(void* animstate, float flDt, float a3, float a4)
 {
+	if (ParallelPostThink_SkipAnimState(animstate, _ReturnAddress()))
+		return 0;
+
 	const __int64 result = v_ServerAnimStateUpdate
 		? v_ServerAnimStateUpdate(animstate, flDt, a3, a4)
 		: 0;
@@ -788,6 +907,12 @@ void VPoseParamExt::GetFun(void) const
 			"[POSE-EXT] native SetPoseParameter pattern unresolved -- "
 			"idx 12..23 still write through the 12-wide array into overtime\n");
 
+	s_nativePoseDeadband = Module_FindPattern(g_GameDll,
+		"0F 2F 05 ?? ?? ?? ?? 76 4F 8B 84 BB 08 0D 00 00 3B 44 24 48 74 35");
+	if (!s_nativePoseDeadband)
+		Warning(eDLL_T::SERVER,
+			"[POSE-EXT] native SetPoseParameter deadband unresolved -- climbs pose up to 0.18 degrees off the client\n");
+
 	// Server CMultiPlayerAnimState::Update. [rcx+1C0]=player keeps the client twin out.
 	Module_FindPattern(g_GameDll,
 		"48 8B C4 55 53 57 41 55 48 8D 68 ?? 48 81 EC ?? ?? ?? ?? 48 8B 99 C0 01 00 00 48 8B F9")
@@ -819,6 +944,11 @@ void VPoseParamExt::Detour(const bool bAttach) const
 		DetourSetup(&v_ScriptGetPoseParameter, &Hook_ScriptGetPoseParameter, bAttach);
 	if (v_NativeSetPoseParameter)
 		DetourSetup(&v_NativeSetPoseParameter, &Hook_NativeSetPoseParameter, bAttach);
+	if (s_nativePoseDeadband)
+	{
+		s_nativePoseDeadband.Offset(POSE_DEADBAND_OFF_JBE).Patch(bAttach ? vector<uint8_t>{ 0x66, 0x90 } : vector<uint8_t>{ 0x76, 0x4F });
+		s_nativePoseDeadband.Offset(POSE_DEADBAND_OFF_JZ_DISP).Patch({ static_cast<uint8_t>(bAttach ? 0x42 : 0x35) });
+	}
 	if (v_ServerAnimStateUpdate)
 		DetourSetup(&v_ServerAnimStateUpdate, &Hook_ServerAnimStateUpdate, bAttach);
 }

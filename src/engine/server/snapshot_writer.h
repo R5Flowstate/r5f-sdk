@@ -34,6 +34,10 @@ inline void (__fastcall *v_AnimAnchorUpdate)(__int64 ent) = nullptr;
 
 void SnapshotWriter_LevelShutdown(void);
 
+// Frees snapshot-slot blobs replaced by a grow once no send job can read them.
+// Once per SendClientMessages, on the frame thread.
+void SnapSlot_FrameReleaseDeferred(void);
+
 ///////////////////////////////////////////////////////////////////////////////
 class VSnapshotWriterTrace : public IDetour
 {

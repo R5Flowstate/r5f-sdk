@@ -8,6 +8,8 @@
 
 #include "trigger_gravity.h"
 #include "trigger_cannon.h"
+#include "player_launch.h"
+#include "mantle_boost.h"
 #include "player.h"
 #include "baseentity.h"
 #include "entitylist.h"
@@ -49,6 +51,7 @@ static constexpr ptrdiff_t TG_PLAYER_OFF_UPDIR            = 26156; // float[3]
 static constexpr ptrdiff_t TG_PLAYER_OFF_WALLHANGING      = 26265; // bool
 static constexpr ptrdiff_t TG_PLAYER_OFF_GRAPPLEPULLING   = 26497; // bool
 static constexpr ptrdiff_t TG_PLAYER_OFF_GRAPPLEACTIVE    = 26552; // bool
+static constexpr ptrdiff_t TG_PLAYER_OFF_SLIDING          = 26565; // bool m_sliding
 static constexpr ptrdiff_t TG_PLAYER_OFF_TOUCHED_TRIG     = 27096; // EHANDLE[16]
 static constexpr ptrdiff_t TG_PLAYER_OFF_TOUCHED_COUNT    = 27160; // int64
 
@@ -62,11 +65,11 @@ static constexpr int TG_TRIGGER_TYPE_GRAVITY_LIFT = 4;
 static constexpr int TG_TRIGGER_TYPE_BLACKHOLE    = 8;
 static constexpr int TG_MOVETYPE_TRAVERSE         = 12;
 
-// S21 gravity-lift / blackhole folded constants.
-static constexpr float TG_EJECT_DEBOUNCE         = 2.0f;    // lift entry gate only
+// Gravity-lift / blackhole folded constants.
+static constexpr float TG_EJECT_DEBOUNCE         = 0.5f;    // lift entry gate only
+static constexpr float TG_LAUNCH_SPEED_GATE      = 300.0f;  // an active player launch faster than this skips the lift
 static constexpr float TG_MOVE_UP_THRESHOLD      = 5.0f;
 static constexpr float TG_GRAPPLE_PULL_MOVE_MULT = 2.5f;
-static constexpr float TG_EJECT_TRAVEL_THRESH_SQ = 1600.0f; // 40 units squared
 static constexpr float TG_TOCENTER_INNER         = 20.0f;
 static constexpr float TG_WALLRUN_UP_DOT         = 0.999f;
 static constexpr float TG_SQRT_FLT_MIN           = 1.0e-19f;
@@ -236,6 +239,23 @@ static TriggerGravityWireSlot* TriggerGravityWire_FindSlot(uint64_t key)
 	return nullptr;
 }
 
+static void TriggerGravityWire_OnEntityDestroy(SDKEntityHandle h, void* /*pEnt*/, ESide /*side*/, void* /*userData*/)
+{
+	if (!h.IsValid())
+		return;
+
+	TriggerGravityWireSlot* const slot = TriggerGravityWire_FindSlot(TriggerGravityWire_PackHandle(h));
+	if (!slot)
+		return;
+
+	slot->handleKey = 0;
+	InterlockedExchange(&slot->bits, 0);
+	InterlockedDecrement(&s_trigGravWireUsed);
+}
+
+static EntityDestroySubscription* const s_trigGravWireDestroySub =
+	SDKEntityState_SubscribeDestroy(&TriggerGravityWire_OnEntityDestroy, nullptr, ESide::Server);
+
 static void TriggerGravityWire_Publish(void* pPlayer, int nLiftActive, int nBlackholeActive)
 {
 	const uint64_t key = TriggerGravityWire_PackHandle(SDKEntityState_GetHandle(pPlayer));
@@ -256,13 +276,10 @@ static void TriggerGravityWire_Publish(void* pPlayer, int nLiftActive, int nBlac
 				break;
 			}
 		}
-		if (slot)
-			InterlockedIncrement(&s_trigGravWireUsed);
-		else
-		{
-			const LONG idx = (InterlockedIncrement(&s_trigGravWireCursor) - 1) & 63;
-			slot = &s_trigGravWireSlots[idx];
-		}
+		if (!slot)
+			return;
+
+		InterlockedIncrement(&s_trigGravWireUsed);
 		slot->handleKey = 0;
 	}
 
@@ -334,6 +351,7 @@ bool TriggerGravity_GetWire(const void* pPlayer, TriggerGravityWire* pOut)
 
 void TriggerGravity_Wire_LevelShutdown(void)
 {
+	(void)s_trigGravWireDestroySub;
 	InterlockedExchange(&s_trigGravWireUsed, 0);
 	memset(s_trigGravWireSlots, 0, sizeof(s_trigGravWireSlots));
 	InterlockedExchange(&s_trigGravWireCursor, 0);
@@ -421,7 +439,7 @@ static float TriggerGravity_GraphCapped(float flX, float flInLo, float flInHi,
 	float flOutLo, float flOutHi)
 {
 	if (flInHi == flInLo)
-		return flOutLo;
+		return flX - flInHi >= 0.0f ? flOutHi : flOutLo;
 
 	float flT = (flX - flInLo) / (flInHi - flInLo);
 	if (flT < 0.0f)
@@ -473,6 +491,23 @@ static void TriggerGravity_LogPhaseSkip(TriggerGravitySite_t site,
 static int TriggerGravity_ArmoredLeapPhase(const uint8_t* pPlayerBytes)
 {
 	return PlayerExtend_GetI32(pPlayerBytes, offsetof(PlayerExtendWire, m_armoredLeapPhase));
+}
+
+// A pending player launch faster than the gate owns the velocity; the lift and its eject stand aside.
+static bool TriggerGravity_LaunchOverrides(const void* pPlayer)
+{
+	PlayerLaunchWire wire;
+	if (!PlayerLaunch_GetWire(pPlayer, &wire) || !wire.m_activate)
+		return false;
+	const float flSq = wire.m_velocity[0] * wire.m_velocity[0] + wire.m_velocity[1] * wire.m_velocity[1]
+		+ wire.m_velocity[2] * wire.m_velocity[2];
+	return flSq > TG_LAUNCH_SPEED_GATE * TG_LAUNCH_SPEED_GATE;
+}
+
+// Lift enter, dwell and eject times run on curtime; only the phase-shift test uses the movement clock.
+static float TriggerGravity_LiftTime(void)
+{
+	return gpGlobals ? gpGlobals->curTime : 0.0f;
 }
 
 // S21 form of IsWallRunning with identity gravity transform.
@@ -654,20 +689,19 @@ bool TriggerGravity_SetBlackholeIsStrongPulling(void* pTrigger, bool bStrong)
 
 //-----------------------------------------------------------------------------
 // Lift force -- returns true if a lift ran; may set *pForceEject.
-// ShouldIgnoreGravityAbilities is unreachable on this dedi (no player-launch
-// system, no m_playerLaunch* props) and is intentionally not gated.
 //-----------------------------------------------------------------------------
 static bool TriggerGravity_ApplyLiftForce(void* pPlayer, void* pMoveData, void* pTrigger,
 	GravityLiftState& s, bool* pForceEject)
 {
 	uint8_t* const pPlayerBytes = static_cast<uint8_t*>(pPlayer);
 	uint8_t* const pTrigBytes = static_cast<uint8_t*>(pTrigger);
-	const float flNow = TriggerPass_MovementTime();
+	const float flMoveTime = TriggerPass_MovementTime();
+	const float flNow = TriggerGravity_LiftTime();
 	const float flFrame = TriggerPass_FrameTime();
 
-	if (TriggerGravity_IsPhaseShiftImmune(pPlayerBytes, flNow))
+	if (TriggerGravity_IsPhaseShiftImmune(pPlayerBytes, flMoveTime))
 	{
-		TriggerGravity_LogPhaseSkip(TG_SITE_LIFT, pPlayerBytes, flNow);
+		TriggerGravity_LogPhaseSkip(TG_SITE_LIFT, pPlayerBytes, flMoveTime);
 		return false;
 	}
 
@@ -679,6 +713,9 @@ static bool TriggerGravity_ApplyLiftForce(void* pPlayer, void* pMoveData, void* 
 		return false;
 	}
 
+	if (TriggerGravity_LaunchOverrides(pPlayer))
+		return false;
+
 	if (!TriggerGravity_ResolveLiftParams())
 	{
 		if (TriggerGravity_ShouldLogSkip(TG_SITE_LIFT, TG_SKIP_PARAMS))
@@ -687,7 +724,7 @@ static bool TriggerGravity_ApplyLiftForce(void* pPlayer, void* pMoveData, void* 
 		return false;
 	}
 
-	// lastOrigin tracks the trigger for the whole dwell (full Vector on S21).
+	// lastOrigin tracks the trigger for the whole dwell; the eject's travel fallback reads x and y.
 	TriggerPass_EnsureAbsOrigin(pTrigger);
 	const float* const pTrigOrigin = reinterpret_cast<const float*>(
 		pTrigBytes + TG_ENT_OFF_ABS_ORIGIN);
@@ -706,6 +743,15 @@ static bool TriggerGravity_ApplyLiftForce(void* pPlayer, void* pMoveData, void* 
 
 	if (!s.m_gravityLiftActive)
 	{
+		// Entering a lift ends a decided mantle and a running slide.
+		MantleBoost_OnAirAbilityStart(static_cast<const CPlayer*>(pPlayer));
+		uint8_t* const pSliding = pPlayerBytes + TG_PLAYER_OFF_SLIDING;
+		if (*pSliding)
+		{
+			*pSliding = 0;
+			MarkEntityEdictDirty(pPlayer);
+		}
+
 		if (bridge_trigger_gravity_enter_cb.GetBool())
 			TriggerPass_EnterScriptCallback(pTrigger, pPlayer);
 		s.m_gravityLiftActive = true;
@@ -737,14 +783,11 @@ static bool TriggerGravity_ApplyLiftForce(void* pPlayer, void* pMoveData, void* 
 			flRadius, flAboveHeight);
 	}
 
+	// Eject strength ramps from half to full over m_gravityLiftMaxEjectTime.
 	const float flDwell = flNow - s.m_gravityLiftEnterTime;
 	float flS = 1.0f;
 	if (flMaxEject > 0.0f)
-	{
-		flS = flDwell / flMaxEject;
-		if (flS > 1.0f)
-			flS = 1.0f;
-	}
+		flS = fminf(fmaxf((flDwell / flMaxEject) * 0.5f + 0.5f, 0.0f), 1.0f);
 	s.m_gravityLiftEjectVelocity[0] = flEjectFwd * flS;
 	s.m_gravityLiftEjectVelocity[1] = 0.0f;
 	s.m_gravityLiftEjectVelocity[2] = flEjectUp * flS;
@@ -777,11 +820,11 @@ static bool TriggerGravity_ApplyLiftForce(void* pPlayer, void* pMoveData, void* 
 			flHeightFrac = 0.0f;
 	}
 
-	// No UpAccel > 0 branch on S21 -- always integrate and clamp.
+	// Without an up acceleration the lift snaps straight to its up speed.
 	float flTargetUp;
 	if (flHeightFrac < 0.9f)
 	{
-		flTargetUp = flUpAccel * flFrame + flVelZ;
+		flTargetUp = flUpAccel > 0.0f ? flUpAccel * flFrame + flVelZ : flUpSpeed;
 		if (flTargetUp < TG_MOVE_UP_THRESHOLD)
 			flTargetUp = TG_MOVE_UP_THRESHOLD;
 		if (flTargetUp > flUpSpeed)
@@ -822,16 +865,17 @@ static bool TriggerGravity_ApplyLiftForce(void* pPlayer, void* pMoveData, void* 
 	}
 	else
 	{
+		// Inside the inner ring there is no pull and the air acceleration holds the drift.
 		const float flDist = std::sqrt(d[0] * d[0] + d[1] * d[1]);
-		const float flSpeed = TriggerGravity_GraphCapped(flDist, TG_TOCENTER_INNER, flRadius,
-			flToCenterSpeed * 0.5f, flToCenterSpeed);
-		if (flDist > 0.0f)
+		if (flDist >= TG_TOCENTER_INNER)
 		{
+			const float flSpeed = TriggerGravity_GraphCapped(flDist, TG_TOCENTER_INNER, flRadius,
+				flToCenterSpeed * 0.5f, flToCenterSpeed);
 			steered[0] = (d[0] / flDist) * flSpeed;
 			steered[1] = (d[1] / flDist) * flSpeed;
 			steered[2] = 0.0f;
+			flAccel = flToCenterAccel;
 		}
-		flAccel = flToCenterAccel;
 	}
 
 	if (flAccel > 0.0f)
@@ -906,8 +950,8 @@ static bool TriggerGravity_ApplyLiftForce(void* pPlayer, void* pMoveData, void* 
 }
 
 //-----------------------------------------------------------------------------
-// Eject -- S21 direction priority: flat view, then travel delta > 40u, then move.
-// No eject debounce on S21 (the 2.0s debounce is the lift entry gate only).
+// Eject: drops the lift, records the exit floor, and launches along the exit direction.
+// The re-entry debounce is the lift entry gate only.
 //-----------------------------------------------------------------------------
 static void TriggerGravity_ApplyLiftEject(void* pPlayer, void* pMoveData, GravityLiftState& s)
 {
@@ -915,7 +959,7 @@ static void TriggerGravity_ApplyLiftEject(void* pPlayer, void* pMoveData, Gravit
 		return;
 
 	uint8_t* const pPlayerBytes = static_cast<uint8_t*>(pPlayer);
-	const float flNow = TriggerPass_MovementTime();
+	const float flNow = TriggerGravity_LiftTime();
 
 	s.m_gravityLiftActive = false;
 	s.m_gravityLiftEjectTime = flNow;
@@ -927,9 +971,12 @@ static void TriggerGravity_ApplyLiftEject(void* pPlayer, void* pMoveData, Gravit
 
 	TriggerGravity_Mirror(pPlayer, s);
 
-	if (TriggerGravity_IsPhaseShiftImmune(pPlayerBytes, flNow))
+	if (TriggerGravity_IsPhaseShiftImmune(pPlayerBytes, TriggerPass_MovementTime())
+		|| TriggerGravity_LaunchOverrides(pPlayer))
 		return;
 
+	// Direction: flat view, replaced by any move input, then the travel since the
+	// last lift tick when both are zero.
 	float dir[3] = {};
 
 	if (CPlayer__EyeAngles)
@@ -948,25 +995,26 @@ static void TriggerGravity_ApplyLiftEject(void* pPlayer, void* pMoveData, Gravit
 		}
 	}
 
-	TriggerPass_EnsureAbsOrigin(pPlayer);
-	const float flTravelX = pOrigin[0] - s.m_gravityLiftLastOrigin[0];
-	const float flTravelY = pOrigin[1] - s.m_gravityLiftLastOrigin[1];
-	const float flTravelSq = flTravelX * flTravelX + flTravelY * flTravelY;
-	if (flTravelSq > TG_EJECT_TRAVEL_THRESH_SQ)
+	const float* const pMoveDir = reinterpret_cast<const float*>(
+		static_cast<uint8_t*>(pMoveData) + TG_MV_OFF_MOVEDIR2D);
+	if (pMoveDir[0] != 0.0f || pMoveDir[1] != 0.0f || pMoveDir[2] != 0.0f)
 	{
-		const float flInv = 1.0f / std::sqrt(flTravelSq);
-		dir[0] = flTravelX * flInv;
-		dir[1] = flTravelY * flInv;
-		dir[2] = 0.0f;
+		dir[0] = pMoveDir[0];
+		dir[1] = pMoveDir[1];
+		dir[2] = pMoveDir[2];
 	}
 
 	if (dir[0] == 0.0f && dir[1] == 0.0f && dir[2] == 0.0f)
 	{
-		const float* const pMoveDir = reinterpret_cast<const float*>(
-			static_cast<uint8_t*>(pMoveData) + TG_MV_OFF_MOVEDIR2D);
-		dir[0] = pMoveDir[0];
-		dir[1] = pMoveDir[1];
-		dir[2] = pMoveDir[2];
+		const float flTravelX = pOrigin[0] - s.m_gravityLiftLastOrigin[0];
+		const float flTravelY = pOrigin[1] - s.m_gravityLiftLastOrigin[1];
+		const float flTravelSq = flTravelX * flTravelX + flTravelY * flTravelY;
+		if (flTravelSq > 0.0f)
+		{
+			const float flInv = 1.0f / std::sqrt(flTravelSq);
+			dir[0] = flTravelX * flInv;
+			dir[1] = flTravelY * flInv;
+		}
 	}
 
 	const float flEjF = s.m_gravityLiftEjectVelocity[0];

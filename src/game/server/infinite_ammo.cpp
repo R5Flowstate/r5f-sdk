@@ -8,6 +8,7 @@
 
 #include "infinite_ammo.h"
 #include "game/shared/weapon_script_vars.h"
+#include "weapon_clip_probe.h"
 
 // The reserve S21 C_WeaponX::GetAmmo returns for AMMOSOURCE_INFINITE.
 static constexpr int64_t INFINITE_AMMO_COUNT = 999;
@@ -75,6 +76,7 @@ static char __fastcall Hook_CanReload(int64_t weapon)
 	if (result || !InfiniteAmmo_Enforce(weapon) || !InfiniteAmmo_WeaponUsesAmmo(weapon))
 		return result;
 
+	WeaponClipProbe_OnReloadPromoted(reinterpret_cast<const void*>(weapon));
 	return 1;
 }
 

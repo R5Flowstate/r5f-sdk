@@ -138,7 +138,7 @@ static void PredDiag_SpewFieldDiffs(void* pEntity, unsigned int nCmd, int nEntIn
 	if (!EntField<unsigned char>(pEntity, ENT_PREDICTED_FLAG))
 		return; // no prediction data allocated
 
-	void* pPredState = C_BaseEntity__GetPredictedEntityState(pEntity, nCmd);
+	void* pPredState = PredState_Get(pEntity, nCmd);
 	if (!pPredState)
 		return;
 	const uint8_t* pPredicted = EntField<uint8_t*>(pPredState, STATE_SERIALIZED_DATA);
@@ -342,7 +342,7 @@ static void PredDiag_PairScan(void* pEntity, unsigned int nCmd)
 	int nMatchK = -1;
 	for (unsigned int k = 0; k <= 7 && k < nCmd; ++k)
 	{
-		void* const rec = C_BaseEntity__GetPredictedEntityState(pEntity, nCmd - k);
+		void* const rec = PredState_Get(pEntity, nCmd - k);
 		if (!rec)
 			continue;
 		const uint8_t* pRec = EntField<uint8_t*>(rec, STATE_SERIALIZED_DATA);
@@ -497,7 +497,7 @@ static void PredDiag_KCensus(void* pEntity, unsigned int nCmd)
 		int  nMatchK = -1;
 		for (unsigned int k = 0; k <= 15 && k < nCmd; ++k)
 		{
-			void* const rec = C_BaseEntity__GetPredictedEntityState(pEntity, nCmd - k);
+			void* const rec = PredState_Get(pEntity, nCmd - k);
 			if (!rec)
 				continue;
 			const uint8_t* pRec = EntField<uint8_t*>(rec, STATE_SERIALIZED_DATA);
@@ -626,7 +626,7 @@ static int PredDiag_CollectDiffNames(void* pEntity, unsigned int nCmd, char* out
 	memset(&s_predClass, 0, sizeof(s_predClass));
 	if (!EntField<unsigned char>(pEntity, ENT_PREDICTED_FLAG))
 		return -1;
-	void* pPredState = C_BaseEntity__GetPredictedEntityState(pEntity, nCmd);
+	void* pPredState = PredState_Get(pEntity, nCmd);
 	if (!pPredState)
 		return -1;
 	const uint8_t* pPredicted = EntField<uint8_t*>(pPredState, STATE_SERIALIZED_DATA);
@@ -810,7 +810,7 @@ static int PredDiag_CollectDiffNames(void* pEntity, unsigned int nCmd, char* out
 			dk[0] = sqrtf(dx*dx + dy*dy + dz*dz);
 			for (int k = 1; k <= 3; ++k)
 			{
-				void* st = C_BaseEntity__GetPredictedEntityState(pEntity, nCmd - (unsigned int)k);
+				void* st = PredState_Get(pEntity, nCmd - (unsigned int)k);
 				if (!st) break;
 				const uint8_t* pk = EntField<uint8_t*>(st, STATE_SERIALIZED_DATA);
 				if (!pk) break;
@@ -821,7 +821,7 @@ static int PredDiag_CollectDiffNames(void* pEntity, unsigned int nCmd, char* out
 			float fk[4] = { -1.0f, -1.0f, -1.0f, -1.0f };
 			for (int k = 1; k <= 3; ++k)
 			{
-				void* st = C_BaseEntity__GetPredictedEntityState(pEntity, nCmd + (unsigned int)k);
+				void* st = PredState_Get(pEntity, nCmd + (unsigned int)k);
 				if (!st) break;
 				const uint8_t* pk = EntField<uint8_t*>(st, STATE_SERIALIZED_DATA);
 				if (!pk) break;
@@ -853,7 +853,7 @@ static int PredDiag_CollectDiffNames(void* pEntity, unsigned int nCmd, char* out
 					nStamp = snap ? *reinterpret_cast<const int*>(snap + 64) : 0;
 					if (nStamp > 0)
 					{
-						void* st = C_BaseEntity__GetPredictedEntityState(pEntity, (unsigned int)nStamp);
+						void* st = PredState_Get(pEntity, (unsigned int)nStamp);
 						const uint8_t* pk = st ? EntField<uint8_t*>(st, STATE_SERIALIZED_DATA) : nullptr;
 						if (pk)
 						{
@@ -1229,10 +1229,12 @@ static bool h_C_BaseEntity__PostNetworkDataReceived(void* pEntity, __int64 nLate
 			// FRESH = collected after our own SaveData(-1) refresh -> byte-identical to
 			// what the native compare read. (A post-orig collect is useless: the orig's
 			// closing SaveData(slot 0) rebases record[cmd] to the members -> always 0.)
+			// m_nearbyPusherCount: pushers the server recorded for this command (vehicles, movers).
+			const int nPushers = *reinterpret_cast<const int*>(static_cast<const uint8_t*>(pEntity) + 18076);
 			if (++s_nErrLines <= 400)
 				Warning(eDLL_T::CLIENT,
-					"[PRED-VERDICT] ERR ack#%u cmd=%u nDiff=%d class=%s sTd=%d tBd=%+.4f dOrgZ=%+.3f clkAge=%d%s%s mt=%d/%d fallVel=%.2f/%.2f FRESH fields{%s}\n",
-					s_nAcks, (unsigned int)nLatestCmd, nDiffs, szClass,
+					"[PRED-VERDICT] ERR ack#%u cmd=%u nDiff=%d class=%s push=%d sTd=%d tBd=%+.4f dOrgZ=%+.3f clkAge=%d%s%s mt=%d/%d fallVel=%.2f/%.2f FRESH fields{%s}\n",
+					s_nAcks, (unsigned int)nLatestCmd, nDiffs, szClass, nPushers,
 					s_predClass.sTd, s_predClass.tBd, s_predClass.dOrgZ,
 					s_clockAge > 900 ? -1 : s_clockAge,
 					s_predClass.otherName ? " other=" : "",
@@ -1426,7 +1428,7 @@ static __int64 __fastcall h_PredErrorCheck(__int64 a1, unsigned int a2, __int64 
 			const int      g6 = *reinterpret_cast<uint8_t*> (a1 + 1144);   // list-built latch
 			int g4 = 0;                                                    // record exists?
 			if (C_BaseEntity__GetPredictedEntityState)
-				g4 = C_BaseEntity__GetPredictedEntityState(reinterpret_cast<void*>(a4), a2) ? 1 : 0;
+				g4 = PredState_Get(reinterpret_cast<void*>(a4), a2) ? 1 : 0;
 
 			// EXACT per-command error (only computable once the list is built): delta =
 			// |predicted(a4+312) - record's m_vecNetworkOrigin|. MUST use the record (per-command),
@@ -1434,7 +1436,7 @@ static __int64 __fastcall h_PredErrorCheck(__int64 a1, unsigned int a2, __int64 
 			float delta = -1.0f;
 			if (g5 && g4 && C_BaseEntity__GetPredictedEntityState)
 			{
-				void* const rec = C_BaseEntity__GetPredictedEntityState(reinterpret_cast<void*>(a4), a2);
+				void* const rec = PredState_Get(reinterpret_cast<void*>(a4), a2);
 				if (rec)
 				{
 					const uintptr_t recData = *reinterpret_cast<uintptr_t*>(reinterpret_cast<uintptr_t>(rec) + 8);

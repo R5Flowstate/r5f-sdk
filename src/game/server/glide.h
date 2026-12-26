@@ -16,6 +16,8 @@ struct ScriptClassDescriptor_t;
 void Glide_PreRunCommand(CPlayer* pPlayer, CUserCmd* pUserCmd);
 // A jump pad launch ends a glide, as the client's launch does.
 void Glide_StopOnLaunch(void* pPlayer);
+// After PlayerMove: the per-tick glide/jetpack sound controller value.
+void Glide_PostMove(void* pPlayer);
 void Glide_LevelShutdown(void);
 void Glide_RegisterScriptFunctions(ScriptClassDescriptor_t* playerStruct);
 

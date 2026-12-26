@@ -14,11 +14,14 @@
 #include "engine/client/client.h"
 #include "engine/server/server.h"
 #include "vscript/languages/squirrel_re/vsquirrel.h"
+#include "game/server/script_error_guard.h"
 #include "game/server/baseentity.h"
 #include "game/server/util_server.h"
 #include "engine/server/snapshot_diag.h"
 #include "engine/host_state.h"
 #include "game/shared/scriptremotefunctions_server.h"
+#include "game/shared/vscript_gamedll_defs.h"
+#include "vscript/languages/squirrel_re/include/squirrel.h"
 
 // C2S receive-side bound: per-client rate + optional name deny-list.
 static ConVar sv_scriptremote_c2s_rate("sv_scriptremote_c2s_rate", "64", FCVAR_RELEASE,
@@ -199,7 +202,7 @@ struct ScriptRemoteC2SFnCacheEntry_t
 {
 	uint64_t uEpoch;
 	HSCRIPT hFunc;
-	char szName[128];
+	char szName[BRIDGE_S2C_SCRIPTREMOTE_MAX_NAME_LEN + 1];
 };
 
 static HSQUIRRELVM s_hC2SFnCacheVM = nullptr;
@@ -398,13 +401,17 @@ bool ScriptRemoteServer_ProcessMessage(CClient* pClient, NET_ScriptMessage* pMsg
 	const HostStates_t iNextBefore = g_pHostState
 		? g_pHostState->m_iNextState : HostStates_t::HS_RUN;
 
+	// The status alone misses errors that only stamp the pending fatal-error time.
+	ScriptErrorGuard_s guard;
+	ScriptErrorGuard_Begin(guard);
 	const ScriptStatus_t status = g_pServerScript->ExecuteFunction(
 		hFunc, scriptArgs, nScriptArgCount, nullptr, nullptr);
+	const bool bPendingCleared = ScriptErrorGuard_End(guard);
 
 	if (bClientSwitchFollow)
 		WeapSelMirror_SetSuppress(false);
 
-	if (status != SCRIPT_DONE)
+	if (status != SCRIPT_DONE || bPendingCleared)
 	{
 		Warning(eDLL_T::SERVER, "[C2S-SR] '%s' SCRIPT_ERROR (client #%d) -- dropped\n",
 			pFunc->szName, pClient->GetUserID());
@@ -414,6 +421,184 @@ bool ScriptRemoteServer_ProcessMessage(CClient* pClient, NET_ScriptMessage* pMsg
 	}
 
 	return true;
+}
+
+//=============================================================================//
+// Name-carried C2S calls (S30 client bridge): the client's own registration order
+// differs from this dedi's, so the call arrives by name with plain values. They are
+// encoded with this dedi's registration and run through the typed path above, which
+// keeps its rate limit, deny list, range and entity-class checks and SCRIPT_ERROR
+// containment. The sequence is deduped here; the re-encoded payload carries 0.
+//=============================================================================//
+static ConVar sv_scriptremote_c2s_named("sv_scriptremote_c2s_named", "1", FCVAR_RELEASE,
+	"Accept name-carried client->server remote calls (S30 client bridge). 0 = drop them.");
+
+bool ScriptRemoteServer_ProcessNamedMessage(CClient* pClient, NET_ScriptMessage* pMsg, const uint8_t* pFrame, int nBytes)
+{
+	if (!pClient || !pMsg || !pFrame || nBytes <= 0 || nBytes > NET_ScriptMessage::SCRIPT_MESSAGE_BUFFER_SIZE)
+		return false;
+	if (!sv_scriptremote_c2s_named.GetBool())
+		return false;
+	if (!pClient->IsActive())
+	{
+		Warning(eDLL_T::SERVER, "[C2S-SR] named call from inactive client #%d -- dropped\n", pClient->GetUserID());
+		return false;
+	}
+
+	int off = 0;
+	auto take = [&](void* pDst, int n) -> bool
+	{
+		if (n < 0 || off + n > nBytes)
+			return false;
+		memcpy(pDst, pFrame + off, n);
+		off += n;
+		return true;
+	};
+
+	uint32_t nMagic = 0, nRelSeq = 0;
+	uint8_t nNameLen = 0, nArgs = 0;
+	char szName[BRIDGE_S2C_SCRIPTREMOTE_MAX_NAME_LEN + 1] = {};
+	if (!take(&nMagic, 4) || nMagic != BRIDGE_C2S_SCRIPTREMOTE_MAGIC || !take(&nRelSeq, 4) || !take(&nNameLen, 1)
+		|| nNameLen == 0 || nNameLen > BRIDGE_S2C_SCRIPTREMOTE_MAX_NAME_LEN || !take(szName, nNameLen) || !take(&nArgs, 1))
+	{
+		Warning(eDLL_T::SERVER, "[C2S-SR] named call header invalid (client #%d) -- rejected\n", pClient->GetUserID());
+		return false;
+	}
+	for (int i = 0; i < nNameLen; ++i)
+	{
+		if (szName[i] < 32 || szName[i] > 126)
+		{
+			Warning(eDLL_T::SERVER, "[C2S-SR] named call name not printable (client #%d) -- rejected\n", pClient->GetUserID());
+			return false;
+		}
+	}
+
+	if (nRelSeq != 0)
+	{
+		CClientExtended* const pExt = pClient->GetClientExtended();
+		if (pExt && !pExt->AcceptBridgeRelSeq(nRelSeq))
+			return true; // a redundant copy
+	}
+
+	const ScriptRemoteFuncDesc_t* const pFunc = ScriptRemoteServer_FindFunction(szName);
+	if (!pFunc)
+	{
+		Warning(eDLL_T::SERVER, "[C2S-SR] named call '%s' is not a registered server function (client #%d) -- rejected\n",
+			szName, pClient->GetUserID());
+		return false;
+	}
+	if (nArgs != pFunc->nParamCount)
+	{
+		Warning(eDLL_T::SERVER, "[C2S-SR] named call '%s': %u args, this server registers %d (client #%d) -- rejected\n",
+			szName, nArgs, pFunc->nParamCount, pClient->GetUserID());
+		return false;
+	}
+
+	uint8_t payload[NET_ScriptMessage::SCRIPT_MESSAGE_BUFFER_SIZE];
+	bf_write out("named_c2s", payload, sizeof(payload));
+	out.WriteUBitLong(pFunc->nIndex, SCRIPT_REMOTE_FUNC_INDEX_BITS);
+	out.WriteUBitLong(0, 31);
+	out.WriteOneBit(0);
+
+	for (int i = 0; i < pFunc->nParamCount; ++i)
+	{
+		const ScriptRemoteParamDesc_t& desc = pFunc->params[i];
+		uint8_t nTag = 0;
+		if (!take(&nTag, 1))
+			break;
+		bool bOk = false;
+		switch (desc.type)
+		{
+		case ScriptRemoteParamType_e::SRP_INT:
+		case ScriptRemoteParamType_e::SRP_ITEMFLAVOR:
+		{
+			int32_t v = 0;
+			bOk = (nTag == 5 || nTag == 42) && take(&v, 4);
+			if (!bOk)
+				break;
+			if (desc.type == ScriptRemoteParamType_e::SRP_ITEMFLAVOR)
+			{
+				out.WriteLong(v);
+				break;
+			}
+			if (v < desc.intMin || v > desc.intMax)
+			{
+				Warning(eDLL_T::SERVER, "[C2S-SR] named call '%s' arg %d = %d outside [%d, %d] -- rejected\n",
+					szName, i, v, desc.intMin, desc.intMax);
+				return false;
+			}
+			out.WriteUBitLong(static_cast<uint32_t>(v - desc.intMin), ScriptRemote_IntBitsForRange(desc.intMin, desc.intMax));
+			break;
+		}
+		case ScriptRemoteParamType_e::SRP_BOOL:
+		{
+			uint8_t b = 0;
+			bOk = nTag == 6 && take(&b, 1);
+			if (bOk)
+				out.WriteOneBit(b ? 1 : 0);
+			break;
+		}
+		case ScriptRemoteParamType_e::SRP_FLOAT:
+		case ScriptRemoteParamType_e::SRP_VECTOR:
+		{
+			const bool bVector = desc.type == ScriptRemoteParamType_e::SRP_VECTOR;
+			float v[3] = {};
+			bOk = nTag == (bVector ? 3 : 1) && take(v, bVector ? 12 : 4);
+			for (int k = 0; k < (bVector ? 3 : 1) && bOk; ++k)
+			{
+				if (!std::isfinite(v[k]))
+				{
+					bOk = false;
+					break;
+				}
+				if (desc.floatBits >= 32)
+				{
+					out.WriteFloat(v[k]);
+					continue;
+				}
+				if (v[k] < desc.floatMin || v[k] > desc.floatMax)
+				{
+					Warning(eDLL_T::SERVER, "[C2S-SR] named call '%s' arg %d = %f outside [%f, %f] -- rejected\n",
+						szName, i, v[k], desc.floatMin, desc.floatMax);
+					return false;
+				}
+				const uint32_t nMaxQ = (1u << desc.floatBits) - 1;
+				out.WriteUBitLong(static_cast<uint32_t>((v[k] - desc.floatMin) / (desc.floatMax - desc.floatMin) * nMaxQ + 0.5f),
+					desc.floatBits);
+			}
+			break;
+		}
+		case ScriptRemoteParamType_e::SRP_ENTITY:
+		case ScriptRemoteParamType_e::SRP_TYPED_ENTITY:
+		{
+			uint32_t eh = 0;
+			bOk = (nTag == 40 || nTag == 41) && take(&eh, 4);
+			if (bOk)
+				out.WriteLong(static_cast<int32_t>(eh));
+			break;
+		}
+		default:
+			break;
+		}
+		if (!bOk)
+		{
+			Warning(eDLL_T::SERVER, "[C2S-SR] named call '%s' arg %d: tag %u does not match type %d -- rejected\n",
+				szName, i, nTag, static_cast<int>(desc.type));
+			return false;
+		}
+	}
+	if (off != nBytes || out.IsOverflowed())
+	{
+		Warning(eDLL_T::SERVER, "[C2S-SR] named call '%s': %d of %d frame bytes used -- rejected\n", szName, off, nBytes);
+		return false;
+	}
+
+	if (sv_scriptremote_c2s_log.GetBool())
+		Msg(eDLL_T::SERVER, "[C2S-SR] named '%s' -> index %u, %d args (client #%d)\n",
+			szName, pFunc->nIndex, pFunc->nParamCount, pClient->GetUserID());
+
+	pMsg->m_DataIn.StartReading(payload, (out.GetNumBitsWritten() + 7) >> 3, 0, out.GetNumBitsWritten());
+	return ScriptRemoteServer_ProcessMessage(pClient, pMsg);
 }
 
 //=============================================================================//
@@ -689,6 +874,82 @@ static __int64 __fastcall Hook_Bridge_RemoteFuncSend(__int64 a1, __int64 a2, uns
 			extracted.name, extracted.argCount, a4 != 0, snapshotTick);
 
 	return result;
+}
+
+//-----------------------------------------------------------------------------
+// player.SendScriptText( int header, string text ): one printable line to the
+// client's CodeCallback_ServerScriptText on the bridge lane. Returns false when
+// the line was not sent; never raises, so a bad line cannot stop the caller.
+//-----------------------------------------------------------------------------
+static SQRESULT Script_SendScriptText(HSQUIRRELVM v)
+{
+	CPlayer* pPlayer = nullptr;
+	SQInteger nHeader = 0;
+	const SQChar* pszText = nullptr;
+	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)) || !pPlayer
+		|| SQ_FAILED(sq_getinteger(v, 2, &nHeader)) || SQ_FAILED(sq_getstring(v, 3, &pszText)) || !pszText)
+	{
+		sq_pushbool(v, false);
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	}
+
+	CClient* const pClient = g_pServer->GetClient(pPlayer->GetEdict() - 1);
+	if (!bridge_s2c_scriptremote.GetBool() || !pClient || !pClient->IsActive() || nHeader < 0)
+	{
+		sq_pushbool(v, false);
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	}
+
+	char szText[BRIDGE_S2C_SCRIPTREMOTE_MAX_STRING_LEN + 1];
+	const size_t nLen = strnlen(pszText, BRIDGE_S2C_SCRIPTREMOTE_MAX_STRING_LEN);
+	for (size_t i = 0; i < nLen; i++)
+	{
+		const unsigned char c = static_cast<unsigned char>(pszText[i]);
+		szText[i] = (c < 32 || c > 126) ? '?' : static_cast<char>(c);
+	}
+	szText[nLen] = '\0';
+
+	BridgeS2CScriptRemoteArg_t args[2] = {};
+	args[0].type = BridgeS2CScriptRemoteType_e::INT;
+	args[0].i = static_cast<int32_t>(nHeader);
+	args[1].type = BridgeS2CScriptRemoteType_e::STRING;
+	args[1].str = szText;
+	args[1].strLen = static_cast<int>(nLen);
+
+	NET_ScriptMessage msg;
+	msg.InitWrite();
+	msg.m_bIsTyped = false;
+
+	static constexpr char s_szFn[] = BRIDGE_S2C_SCRIPTTEXT_FN;
+	if (!Bridge_S2C_ScriptRemote_EncodeFrame(s_szFn, static_cast<int>(sizeof(s_szFn) - 1), false, 0,
+		static_cast<uint32_t>(Bridge_GetWireSnapshotTick()), 2, args, msg.m_DataOut))
+	{
+		sq_pushbool(v, false);
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	}
+
+	pClient->SendNetMsgEx(&msg, false, true, false);
+
+	static bool s_bAnnounced = false;
+	if (!s_bAnnounced)
+	{
+		s_bAnnounced = true;
+		Msg(eDLL_T::SERVER, "[BRIDGE-S2C-TEXT] first SendScriptText (header=%lld len=%zu)\n",
+			static_cast<long long>(nHeader), nLen);
+	}
+
+	sq_pushbool(v, true);
+	SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+}
+
+void ScriptRemoteS2C_RegisterPlayerFuncs(ScriptClassDescriptor_t* playerStruct)
+{
+	if (!playerStruct)
+		return;
+
+	playerStruct->AddFunction("SendScriptText", "Script_SendScriptText",
+		"Sends one printable line (<= 255 chars) to the client's CodeCallback_ServerScriptText",
+		"bool", "int header, string text", false, Script_SendScriptText);
 }
 
 void VScriptRemoteS2CBridge::GetAdr(void) const

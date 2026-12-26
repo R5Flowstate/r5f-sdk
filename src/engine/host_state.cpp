@@ -45,6 +45,15 @@
 #include "game/shared/activitymodifier.h"
 #include <tier2/fileutils.h>
 
+extern void MeleeActivityTrace_Clear(void);
+extern void LocalizeDisk_OnLevelShutdown(void);
+
+static void HostState_ClientLevelTeardown(void)
+{
+	MeleeActivityTrace_Clear();
+	LocalizeDisk_OnLevelShutdown();
+}
+
 static void SV_ServerPasswordChanged_f(IConVar* pConVar, const char* pOldString, float flOldValue, ChangeUserData_t pUserData);
 static string SV_HashPasswordTag(const char* const pszPassword);
 
@@ -180,6 +189,7 @@ void CHostState::FrameUpdate(CHostState* pHostState, double flCurrentTime, float
 			case HostStates_t::HS_GAME_SHUTDOWN:
 			{
 				Msg(eDLL_T::ENGINE, "%s: Shutdown host game\n", __FUNCTION__);
+				HostState_ClientLevelTeardown();
 				CHostState__State_GameShutDown(g_pHostState);
 				break;
 			}
@@ -226,6 +236,7 @@ void CHostState::Init(void)
 	{
 		if (m_iNextState == HostStates_t::HS_GAME_SHUTDOWN)
 		{
+			HostState_ClientLevelTeardown();
 			CHostState__State_GameShutDown(this);
 		}
 		else
@@ -460,6 +471,7 @@ void CHostState::SetState(const HostStates_t newState)
 //-----------------------------------------------------------------------------
 void CHostState::GameShutDown(void)
 {
+	HostState_ClientLevelTeardown();
 	if (m_bActiveGame)
 	{
 		m_bActiveGame = false;
@@ -474,7 +486,7 @@ void CHostState::State_NewGame(void)
 {
 	Msg(eDLL_T::ENGINE, "%s: Loading level: '%s'\n", __FUNCTION__, g_pHostState->m_levelName);
 
-
+	HostState_ClientLevelTeardown();
 
 	Host_UpdateSessionID();
 
@@ -526,6 +538,7 @@ void CHostState::State_ChangeLevelMP(void)
 {
 	Msg(eDLL_T::ENGINE, "%s: Changing multiplayer level to: '%s'\n", __FUNCTION__, m_levelName);
 	m_flShortFrameTime = 0.5f; // Set frame time.
+	HostState_ClientLevelTeardown();
 
 	if (CModelLoader__Map_IsValid(g_pModelLoader, m_levelName)) // Check if map is valid and if we can start a new game.
 	{
@@ -574,6 +587,7 @@ CHostState* g_pHostState = nullptr;
 #include "datacache/mdlcache.h"
 #include "engine/server/sv_rcon.h"
 #include "engine/server/server.h"
+#include "engine/server/netmode.h"
 #include "engine/cmd.h"
 #include "engine/cmd_frame_queue.h"
 #include "engine/agent_link.h"
@@ -581,6 +595,7 @@ CHostState* g_pHostState = nullptr;
 #include "engine/gl_screen.h"
 #include "engine/host.h"
 #include "engine/host_cmd.h"
+#include "engine/common.h"
 #include "engine/host_state.h"
 #include "engine/sys_engine.h"
 #include "engine/modelloader.h"
@@ -592,6 +607,7 @@ CHostState* g_pHostState = nullptr;
 #include "engine/net_chan.h"
 #include "engine/server/mod_policy_gate.h"
 #include "pluginsystem/modsystem.h"
+#include "pluginsystem/pluginhost.h"
 #include "rtech/stryder/stryder.h"
 #include "rtech/playlists/playlists.h"
 #include "networksystem/spire.h"
@@ -600,6 +616,7 @@ CHostState* g_pHostState = nullptr;
 #include "networksystem/listmanager.h"
 #include "public/edict.h"
 #include "game/server/gameinterface.h"
+#include "game/server/vscript_server_placement.h"
 #include "game/shared/vscript_shared.h"
 #include "game/shared/activity.h"
 #include "game/shared/activity_s3_to_s21.h"  // dedi->S21 activity ID map
@@ -620,6 +637,7 @@ ConVar sv_modsProfile("sv_modsProfile", "", FCVAR_RELEASE, "Thunderstore mods pr
 ConVar sv_requiredMods("sv_requiredMods", "", FCVAR_RELEASE, "Comma separated mod ids that a client MUST have enabled.");
 ConVar sv_allowedMods("sv_allowedMods", "", FCVAR_RELEASE, "Comma separated mod ids that a client MAY additionally have.");
 ConVar sv_modPolicy("sv_modPolicy", "1", FCVAR_RELEASE, "0 = off, 1 = enforce required, 2 = enforce required + allowlist.", true, 0.f, true, 2.f);
+ConVar sv_engine_mods("sv_engine_mods", "1", FCVAR_RELEASE, "0 = refuse clients reporting engine mods, 1 = allow only engine mods the server also runs, 2 = allow all. Self-reported, not anti-cheat.", true, 0.f, true, 2.f);
 static ConVar sv_password("sv_password", "", FCVAR_RELEASE, "Server password for entry.", false, 0.f, false, 0.f, &SV_ServerPasswordChanged_f, nullptr);
 
 static ConVar sv_signonLadderPump("sv_signonLadderPump", "1", FCVAR_RELEASE,
@@ -879,7 +897,7 @@ static void HostState_KeepAlive()
 		g_pNetKey->GetBase64NetKey(),
 		SV_HashPasswordTag(password.c_str()), // tag, not plaintext; the master server only checks non-emptiness
 		*g_nServerRemoteChecksum,
-		SDK_VERSION,
+		Bridge_ClientIsS30() ? SDK_VERSION_S30 : SDK_VERSION,
 		g_pServer->GetNumClients(),
 		gpGlobals->maxClients,
 		std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -899,6 +917,7 @@ static void HostState_KeepAlive()
 			const_cast<NetGameServer_t&>(gameServer).requiredMods.emplace_back(req[i].String());
 		for (int i = 0; i < allow.Count(); ++i)
 			const_cast<NetGameServer_t&>(gameServer).allowedMods.emplace_back(allow[i].String());
+		const_cast<NetGameServer_t&>(gameServer).tickRate = NetMode_TickRate();
 	}
 
 	if (s_bKeepAliveInFlight.exchange(true))
@@ -1173,6 +1192,26 @@ static void Host_PumpSignonLadder(void)
 	}
 }
 
+void Script_RefreshQuietMode(void);
+
+//-----------------------------------------------------------------------------
+// Purpose: hands the players the host's own reason before a shutdown drops them
+//-----------------------------------------------------------------------------
+static void HostState_TellPlayersWhy(void)
+{
+	char szReason[256];
+	if (!g_pServer || !COM_TakeHostShutdownReason(szReason, sizeof(szReason)))
+		return;
+
+	for (int i = 0; i < MAX_PLAYERS; ++i)
+	{
+		CClient* const pClient = g_pServer->GetClient(i);
+		if (pClient && pClient->IsHumanPlayer())
+			pClient->Disconnect(Reputation_t::REP_NONE, "%s", szReason);
+	}
+	Msg(eDLL_T::SERVER, "[HOST-WHY] players told: %s\n", szReason);
+}
+
 //-----------------------------------------------------------------------------
 // Purpose: state machine's main processing loop
 //-----------------------------------------------------------------------------
@@ -1268,6 +1307,7 @@ void CHostState::FrameUpdate(CHostState* pHostState, double flCurrentTime, float
 			case HostStates_t::HS_GAME_SHUTDOWN:
 			{
 				Msg(eDLL_T::ENGINE, "%s: Shutdown host game\n", __FUNCTION__);
+				HostState_TellPlayersWhy();
 				CHostState__State_GameShutDown(g_pHostState);
 				break;
 			}
@@ -1290,6 +1330,9 @@ void CHostState::FrameUpdate(CHostState* pHostState, double flCurrentTime, float
 				break;
 			}
 			}
+
+			if (oldState != HostStates_t::HS_RUN && g_pHostState->m_iCurrentState == HostStates_t::HS_RUN)
+				Script_RefreshQuietMode();
 
 			// only do a single pass at HS_RUN per frame. All other states loop until they reach HS_RUN 
 			if (oldState == HostStates_t::HS_RUN && (g_pHostState->m_iNextState != HostStates_t::HS_LOAD_GAME || !single_frame_shutdown_for_reload->GetBool()))
@@ -1376,6 +1419,54 @@ void CHostState::Setup(void)
 }
 
 //-----------------------------------------------------------------------------
+// Console title updates run on their own thread: SetConsoleTitleA waits on the
+// console host, which can stall for seconds (observed 2.3 s), and the frame
+// thread must never wait on it. Only the newest title is kept.
+//-----------------------------------------------------------------------------
+static SRWLOCK s_titleLock = SRWLOCK_INIT;
+static char    s_szPendingTitle[512];
+static HANDLE  s_hTitleEvent = nullptr;
+
+static DWORD WINAPI HostState_TitleThread(LPVOID)
+{
+	char szTitle[sizeof(s_szPendingTitle)];
+	for (;;)
+	{
+		WaitForSingleObject(s_hTitleEvent, INFINITE);
+		AcquireSRWLockShared(&s_titleLock);
+		memcpy(szTitle, s_szPendingTitle, sizeof(szTitle));
+		ReleaseSRWLockShared(&s_titleLock);
+		SetConsoleTitleA(szTitle);
+	}
+}
+
+static void HostState_PostConsoleTitle(const char* pszTitle)
+{
+	if (!s_hTitleEvent)
+	{
+		s_hTitleEvent = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+		HANDLE hThread = s_hTitleEvent ? CreateThread(nullptr, 64 * 1024, HostState_TitleThread, nullptr,
+			STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr) : nullptr;
+		if (!hThread)
+		{
+			Warning(eDLL_T::SERVER, "[HOST] console title thread not started (err %lu) -- titles are not updated\n", GetLastError());
+			if (s_hTitleEvent)
+				CloseHandle(s_hTitleEvent);
+			s_hTitleEvent = INVALID_HANDLE_VALUE;
+			return;
+		}
+		CloseHandle(hThread);
+	}
+	if (s_hTitleEvent == INVALID_HANDLE_VALUE)
+		return;
+
+	AcquireSRWLockExclusive(&s_titleLock);
+	V_strncpy(s_szPendingTitle, pszTitle, sizeof(s_szPendingTitle));
+	ReleaseSRWLockExclusive(&s_titleLock);
+	SetEvent(s_hTitleEvent);
+}
+
+//-----------------------------------------------------------------------------
 // Purpose: think
 //-----------------------------------------------------------------------------
 void CHostState::Think(void) const
@@ -1397,7 +1488,7 @@ void CHostState::Think(void) const
 
 	if (statsTimer.GetDurationInProgress().GetSeconds() > host_statusRefreshRate.GetFloat())
 	{
-		SetConsoleTitleA(Format("%s - %d/%d Players (%s on %s) - %d%% Server CPU (%.3f msec on frame %d)",
+		HostState_PostConsoleTitle(Format("%s - %d/%d Players (%s on %s) - %d%% Server CPU (%.3f msec on frame %d)",
 			hostname->GetString(), g_pServer->GetNumClients(),
 			gpGlobals->maxClients, v_Playlists_GetCurrent(), m_levelName,
 			static_cast<int>(g_pServer->GetCPUUsage() * 100.0f), (g_pEngine->GetFrameTime() * 1000.0f),
@@ -1575,6 +1666,7 @@ void CHostState::GameShutDown(void)
 {
 	if (m_bActiveGame)
 	{
+		PluginHost_OnLevelShutdown();
 		g_pServerGameDLL->GameShutdown();
 		ModPolicyGate_ResetAll();
 		m_bActiveGame = false;
@@ -1588,6 +1680,7 @@ void CHostState::GameShutDown(void)
 void CHostState::State_NewGame(void)
 {
 	Msg(eDLL_T::ENGINE, "%s: Loading level: '%s'\n", __FUNCTION__, g_pHostState->m_levelName);
+	NetMode_ApplyLevelConvars();
 
 	const bool bSplitScreenConnect = m_bSplitScreenConnect;
 	m_bSplitScreenConnect = false;
@@ -1611,6 +1704,7 @@ void CHostState::State_NewGame(void)
 	{
 		// Replay PODLM PrecacheModel now that the modelloader is alive for this map.
 		PrecacheNatives_ReplayOdlOnMapSpawn();
+		ServerScript_PlacementPrecacheOnMapSpawn();
 
 		// Class-settings init; SpawnServer does not run on this path.
 		Bridge_RunCanonicalClassSettingsInit("State_NewGame");
@@ -1619,6 +1713,11 @@ void CHostState::State_NewGame(void)
 		SnapshotDiag_SetPackFrozen(false);
 
 		HostProof_Publish(hostport ? hostport->GetInt() : 0);
+#ifndef CLIENT_DLL
+		ModSystem_PrewarmWeaponFiles();
+#endif // !CLIENT_DLL
+		PluginHost_OnLevelShutdown();
+		PluginHost_OnLevelInit();
 	}
 
 	Host_UpdateSessionID();
@@ -1704,6 +1803,7 @@ static void Host_NotifyClientsChangeLevel(void)
 void CHostState::State_ChangeLevelMP(void)
 {
 	Msg(eDLL_T::ENGINE, "%s: Changing multiplayer level to: '%s'\n", __FUNCTION__, m_levelName);
+	NetMode_ApplyLevelConvars();
 	m_flShortFrameTime = 0.5f; // Set frame time.
 
 	// Validate before teardown. Error(NO_ERROR) returns; fall back to HS_RUN.
@@ -1736,6 +1836,7 @@ void CHostState::State_ChangeLevelMP(void)
 			nHuman, nFull, m_levelName);
 	}
 	Host_NotifyClientsChangeLevel();
+	PluginHost_OnLevelShutdown();
 	g_pServerGameDLL->LevelShutdown();
 	if (g_pServer)
 	{
@@ -1758,6 +1859,7 @@ void CHostState::State_ChangeLevelMP(void)
 
 		// Re-apply ODL precache after LevelShutdown tore down modelprecache.
 		PrecacheNatives_ReplayOdlOnMapSpawn();
+		ServerScript_PlacementPrecacheOnMapSpawn();
 
 		// Canonical class-settings init (gated) -- see State_NewGame.
 		Bridge_RunCanonicalClassSettingsInit("State_ChangeLevelMP");
@@ -1767,6 +1869,8 @@ void CHostState::State_ChangeLevelMP(void)
 		SnapshotDiag_SetPackFrozen(false);
 
 		// Flush NET_SignonState(2,-1); SV_ActivateServer queues it but does not send.
+		// Do not queue another CONNECTED here: it would carry the new spawn count,
+		// which the client rejects as a future count until ServerInfo arrives.
 		if (g_pServer)
 		{
 			const int nMax = g_pServer->GetMaxClients();
@@ -1779,10 +1883,8 @@ void CHostState::State_ChangeLevelMP(void)
 				Warning(eDLL_T::ENGINE,
 					"[CHANGELEVEL] after Host_ChangeLevel client[%d] signon=%d netchan=%p\n",
 					i, (int)pClient->GetSignonState(), (void*)pChan);
-				if (v_CClient_SendSignonState && pChan
-					&& pClient->GetSignonState() >= SIGNONSTATE::SIGNONSTATE_CONNECTED)
+				if (pChan && pClient->GetSignonState() >= SIGNONSTATE::SIGNONSTATE_CONNECTED)
 				{
-					v_CClient_SendSignonState(pClient);
 					// Transmit returns 0 without sending anything when the
 					// reliable stream has overflowed, so the byte count is the
 					// only proof the signon actually left the box.
@@ -1806,6 +1908,10 @@ void CHostState::State_ChangeLevelMP(void)
 		return;
 	}
 
+#ifndef CLIENT_DLL
+	ModSystem_PrewarmWeaponFiles();
+#endif // !CLIENT_DLL
+	PluginHost_OnLevelInit();
 	Host_UpdateSessionID();
 	SetState(HostStates_t::HS_RUN);
 }

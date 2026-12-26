@@ -6,6 +6,7 @@
 #ifndef ENGINE_CONNECT_PASSWORD_GATE_H
 #define ENGINE_CONNECT_PASSWORD_GATE_H
 #include "thirdparty/detours/include/idetour.h"
+#include "tier1/NetAdr.h"
 
 inline int64_t(*v_CServer_ConnectClient)(int64_t a1, int64_t a2) = nullptr;
 
@@ -13,6 +14,8 @@ inline int64_t(*v_CServer_ConnectClient)(int64_t a1, int64_t a2) = nullptr;
 // Called from CServer::ConnectClient. VServer owns the only ConnectClient
 // attach; this class resolves the same target for verification only.
 void ConnectPasswordGate_FilterTag(void* pChallenge);
+bool ConnectLoopbackOnly_Allow(const netadr_t& adr);
+bool ConnectLoopbackOnly_Enabled(void);
 
 ///////////////////////////////////////////////////////////////////////////////
 class VConnectPasswordGate : public IDetour

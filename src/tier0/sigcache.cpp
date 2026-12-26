@@ -55,7 +55,16 @@ void CSigCache::AddEntry(const void* pPattern, const size_t nPatternLen, const u
 	}
 
 	const u64 hash = MurmurHash64A(pPattern, nPatternLen, SIGDB_MURMUR_SEED);
-	(*m_Cache.mutable_smap())[hash] = nRVA;
+	google::protobuf::Map< u64, u64 >* const sMap = m_Cache.mutable_smap();
+	const auto p = sMap->find(hash);
+
+	if (p != sMap->end() && p->second == nRVA)
+	{
+		return;
+	}
+
+	(*sMap)[hash] = nRVA;
+	m_bDirty = true;
 }
 
 //-----------------------------------------------------------------------------
@@ -138,9 +147,9 @@ bool CSigCache::ReadCache(const char* const szCacheFile)
 //-----------------------------------------------------------------------------
 bool CSigCache::WriteCache(const char* const szCacheFile) const
 {
-	if (m_bDisabled || m_bInitialized)
+	if (m_bDisabled || (m_bInitialized && !m_bDirty))
 	{
-		// Only write when we don't have anything valid on the disk.
+		// A pattern the file lacks costs a full image scan on every boot until it is written.
 		return false;
 	}
 

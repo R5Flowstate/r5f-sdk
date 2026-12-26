@@ -30,7 +30,7 @@ bool Translocation_SetMoveTypeResolved(void);
 void Translocation_SetAbsOrigin3(void* pEnt, const float flOrigin[3]);
 void Translocation_SetAbsVelocity3(void* pEnt, const float flVel[3]);
 void Translocation_SetAbsAngles3(void* pEnt, const float flAngles[3]);
-// Any entity: EF_NOINTERP for this frame (no player-only parity touch).
+// Any entity: EF_NOINTERP for this frame.
 void Translocation_SetNoInterpEffect(void* pEnt);
 void Translocation_AddNoInterpFlip(void* pEnt);
 void Translocation_DuckImmediateNow(void* pPlayer);

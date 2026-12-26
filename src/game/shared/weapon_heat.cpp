@@ -16,6 +16,7 @@
 #include "public/globalvars_base.h"
 #include "weapon_heat.h"
 #include "weapon_script_vars.h"
+#include "game/server/weapon_clip_probe.h"
 #include "sdk_entity_state.h"
 #include "dt_extend.h"
 
@@ -25,14 +26,17 @@
 
 #include <unordered_map>
 #include <string>
-#include <fstream>
+#include <cstring>
+#include <sstream>
 #include "public/tier1/sdk_parse.h"
+#include "../../pluginsystem/modsystem.h" // game/shared/pluginsystem/modsystem.h shadows the bare path here
 #include "game/server/player_overheat.h"
 #include "game/server/energize.h"
 #include "game/server/offhand_jump_toggle.h"
+#include "game/shared/activity_s3_to_s21.h"
 #include "game/shared/edict_dirty.h"
 
-extern CGlobalVars* gpGlobals;
+#include "game/server/game_globals.h"
 
 // Kill switch for the modVar0 interpolation write in UpdateHeatForWeapon.
 static ConVar sdk_weapon_heat_modvar_write("sdk_weapon_heat_modvar_write", "1",
@@ -99,6 +103,7 @@ static constexpr int WEAPON_IS_CHARGING_BYTE_OFFSET      = 0x1551;
 // "in a charge state", which is the `(state - 5) <= 1` test the engine repeats
 // at every charge site.
 static constexpr int WEAP_STATE_CHARGE                   = 5;
+static constexpr int WEAP_STATE_CHARGE_END               = 6;
 // Modvar KV offsets straight off the weapon-KV table: shared_energy_charge_cost
 // 0x36C, charge_weapon_fires_while_charging 0x4F0.
 static constexpr int WEAPON_SHARED_ENERGY_COST_OFFSET    = WEAPON_MODVARS_OFFSET + 0x36C;
@@ -264,7 +269,9 @@ static inline float Clamp01(float val)
 
 static inline const char* GetWeaponClassName(void* pWeapon)
 {
-	return (const char*)((uintptr_t)pWeapon + WEAPON_CLASSNAME_OFFSET);
+	if (!pWeapon)
+		return "";
+	return reinterpret_cast<const char*>(reinterpret_cast<uintptr_t>(pWeapon) + WEAPON_CLASSNAME_OFFSET);
 }
 
 bool WeaponHeat_IsChargeOverheated(void* pWeapon)
@@ -312,38 +319,20 @@ static WeaponHeatConfig LoadHeatConfigFromFile(const std::string& weaponClassNam
 		return config;
 	}
 
-	const char* searchPaths[] = {
-		"platform/scripts/weapons/"
-	};
-
-	std::ifstream file;
-	std::string lastPath;
-	for (const char* basePath : searchPaths)
+	std::string fileText;
+	if (!ModSystem_ReadWeaponFile(weaponClassName.c_str(), fileText))
 	{
-		lastPath = std::string(basePath) + weaponClassName + ".txt";
-		// A failed open leaves failbit set and ifstream::open refuses to reopen a
-		// failed stream, so without this clear() the second search path could
-		// never be reached -- only the first one was ever really tried.
-		file.clear();
-		file.open(lastPath);
-		if (file.is_open())
-			break;
-	}
-
-	if (!file.is_open())
-	{
-		// These paths are relative, so they resolve against the process working
-		// directory. Until now a miss returned an all-false config in silence,
-		// which is indistinguishable from a weapon that simply has no heat.
+		// A miss must not read as a weapon that simply has no heat.
 		static int s_openFailures = 0;
 		if (s_openFailures++ < 8)
 			Warning(eDLL_T::SERVER,
-				"[WeaponHeat] could not open weapon KV for '%s' (last tried '%s') -- "
+				"[WeaponHeat] could not open weapon KV for '%s' (base or owning mod) -- "
 				"heat and burst seed disabled for it\n",
-				weaponClassName.c_str(), lastPath.c_str());
+				weaponClassName.c_str());
 		return config;
 	}
 
+	std::istringstream file(fileText);
 	std::string line;
 	std::string heatModVar0Name;
 
@@ -427,7 +416,6 @@ static WeaponHeatConfig LoadHeatConfigFromFile(const std::string& weaponClassNam
 		}
 	}
 
-	file.close();
 
 	if (config.hasHeatDecay && !heatModVar0Name.empty())
 	{
@@ -480,7 +468,7 @@ static HeatConfigCacheEntry s_heatConfigCache[64] = {};
 static inline uint64_t HeatConfigHash(const char* s)
 {
 	uint64_t h = 14695981039346656037ull; // FNV-1a
-	for (; *s; ++s)
+	for (int n = 0; *s && n < 64; ++s, ++n)
 		h = (h ^ static_cast<unsigned char>(*s)) * 1099511628211ull;
 	return h ? h : 1; // 0 doubles as the empty-slot marker
 }
@@ -498,7 +486,7 @@ static const WeaponHeatConfig& GetHeatConfig(const char* weaponClassName)
 	if (slot.hash == hash && slot.cfg)
 		return *slot.cfg;
 
-	std::string name(weaponClassName);
+	std::string name(weaponClassName, strnlen(weaponClassName, 64));
 	auto it = s_weaponHeatConfigs.find(name);
 	if (it != s_weaponHeatConfigs.end())
 	{
@@ -681,10 +669,30 @@ void WeaponHeat_OnFired(void* pWeapon)
 //-----------------------------------------------------------------------------
 // Script natives
 //-----------------------------------------------------------------------------
+static bool WeaponHeat_ResolveWeapon(HSQUIRRELVM v, void** ppWeapon)
+{
+	void* pWeapon = nullptr;
+	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pWeapon)) || !pWeapon)
+	{
+		*ppWeapon = nullptr;
+		return false;
+	}
+	if (!DTExtend_EntityHasSendTable(pWeapon, "DT_WeaponX"))
+	{
+		static int s_nWarns = 0;
+		if (s_nWarns++ < 8)
+			Warning(eDLL_T::SERVER, "[WeaponHeat] entity is not a weapon\n");
+		*ppWeapon = nullptr;
+		return false;
+	}
+	*ppWeapon = pWeapon;
+	return true;
+}
+
 static SQRESULT Script_HasHeatDecay(HSQUIRRELVM v)
 {
 	void* pWeapon = nullptr;
-	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pWeapon)))
+	if (!WeaponHeat_ResolveWeapon(v, &pWeapon))
 		return SQ_ERROR;
 
 	const char* className = GetWeaponClassName(pWeapon);
@@ -697,7 +705,7 @@ static SQRESULT Script_HasHeatDecay(HSQUIRRELVM v)
 static SQRESULT Script_GetHeatValue(HSQUIRRELVM v)
 {
 	void* pWeapon = nullptr;
-	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pWeapon)))
+	if (!WeaponHeat_ResolveWeapon(v, &pWeapon))
 		return SQ_ERROR;
 
 	if (!HeatFieldsResolved())
@@ -713,7 +721,7 @@ static SQRESULT Script_GetHeatValue(HSQUIRRELVM v)
 static SQRESULT Script_GetHeatValueOnLastFire(HSQUIRRELVM v)
 {
 	void* pWeapon = nullptr;
-	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pWeapon)))
+	if (!WeaponHeat_ResolveWeapon(v, &pWeapon))
 		return SQ_ERROR;
 
 	if (!HeatFieldsResolved())
@@ -726,7 +734,7 @@ static SQRESULT Script_GetHeatValueOnLastFire(HSQUIRRELVM v)
 static SQRESULT Script_SetHeatValue(HSQUIRRELVM v)
 {
 	void* pWeapon = nullptr;
-	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pWeapon)))
+	if (!WeaponHeat_ResolveWeapon(v, &pWeapon))
 		return SQ_ERROR;
 
 	SQFloat value;
@@ -751,7 +759,7 @@ static SQRESULT Script_SetHeatValue(HSQUIRRELVM v)
 static SQRESULT Script_WeaponGetBaseClassName(HSQUIRRELVM v)
 {
 	void* pWeapon = nullptr;
-	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pWeapon)))
+	if (!WeaponHeat_ResolveWeapon(v, &pWeapon))
 		return SQ_ERROR;
 
 	const char* className = GetWeaponClassName(pWeapon);
@@ -769,7 +777,7 @@ static SQRESULT Script_WeaponGetBaseClassName(HSQUIRRELVM v)
 static SQRESULT Script_WeaponGetBaseClassNameOrEmpty(HSQUIRRELVM v)
 {
 	void* pWeapon = nullptr;
-	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pWeapon)))
+	if (!WeaponHeat_ResolveWeapon(v, &pWeapon))
 		return SQ_ERROR;
 
 	const char* className = GetWeaponClassName(pWeapon);
@@ -787,7 +795,7 @@ static SQRESULT Script_WeaponGetBaseClassNameOrEmpty(HSQUIRRELVM v)
 static SQRESULT Script_WeaponHasBaseClass(HSQUIRRELVM v)
 {
 	void* pWeapon = nullptr;
-	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pWeapon)))
+	if (!WeaponHeat_ResolveWeapon(v, &pWeapon))
 		return SQ_ERROR;
 
 	const char* className = GetWeaponClassName(pWeapon);
@@ -965,7 +973,7 @@ static float ComputeWeaponLinearChargeFraction(void* pWeapon)
 static SQRESULT Script_GetWeaponChargeFractionCurved(HSQUIRRELVM v)
 {
 	void* pWeapon = nullptr;
-	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pWeapon)))
+	if (!WeaponHeat_ResolveWeapon(v, &pWeapon))
 		return SQ_ERROR;
 
 	const char* className = GetWeaponClassName(pWeapon);
@@ -1014,6 +1022,7 @@ static char(__fastcall* v_CWeaponX_PrimaryAttack)(__int64 weapon) = nullptr;
 static char(__fastcall* v_CWeaponX_HandleChargeAttack)(__int64 weapon, char isHoldingAttack,
 	char isPrimaryAttack) = nullptr;
 static char(__fastcall* v_CWeaponX_ChargeEndNoAttack)(__int64 weapon) = nullptr;
+static void(__fastcall* v_CWeaponX_SetWeaponState)(__int64 weapon, int state) = nullptr;
 static char(__fastcall* v_CWeaponX_ChargeEnd_Internal)(__int64 weapon, char a2, char a3) = nullptr;
 static char(__fastcall* v_CWeaponX_BeginChargeCooldown)(__int64 weapon) = nullptr;
 
@@ -1041,6 +1050,24 @@ static void __fastcall Hook_CWeaponX_PlayerWeapon_PostFrame(__int64 weapon)
 	v_CWeaponX_PlayerWeapon_PostFrame(weapon);
 }
 
+static constexpr ptrdiff_t WH_WEAPON_OFF_WEAPSTATE     = 0x1234; // m_weapState
+static constexpr ptrdiff_t WH_WEAPON_OFF_PENDINGRELOAD = 0x1297; // m_playerData.m_pendingReloadAttempt
+static constexpr int WH_WEAPSTATE_RELOAD = 10;
+
+static bool WeaponHeat_IsReloadingWithoutPending(const uint8_t* const pWeapon)
+{
+	return Bridge_ClientIsS30()
+		&& *reinterpret_cast<const int*>(pWeapon + WH_WEAPON_OFF_WEAPSTATE) == WH_WEAPSTATE_RELOAD
+		&& !pWeapon[WH_WEAPON_OFF_PENDINGRELOAD];
+}
+
+// The S30 client does not queue another reload while one is running; the dedi does.
+static void WeaponHeat_DropPendingReload(uint8_t* const pWeapon)
+{
+	if (*reinterpret_cast<const int*>(pWeapon + WH_WEAPON_OFF_WEAPSTATE) == WH_WEAPSTATE_RELOAD)
+		pWeapon[WH_WEAPON_OFF_PENDINGRELOAD] = 0;
+}
+
 static void __fastcall Hook_CWeaponX_PlayerWeapon_BusyFrame(__int64 weapon)
 {
 	static bool s_seen = false;
@@ -1050,12 +1077,21 @@ static void __fastcall Hook_CWeaponX_PlayerWeapon_BusyFrame(__int64 weapon)
 	{
 		WeaponHeat_SeedOverheatLateCooldowns(reinterpret_cast<void*>(weapon));
 		WeaponHeat_Derive(reinterpret_cast<void*>(weapon));
+		WeaponClipProbe_OnBusyPhase(reinterpret_cast<void*>(weapon), false);
 	}
+
+	const bool bReloadingBefore = weapon && WeaponHeat_IsReloadingWithoutPending(reinterpret_cast<const uint8_t*>(weapon));
 
 	v_CWeaponX_PlayerWeapon_BusyFrame(weapon);
 
+	if (bReloadingBefore)
+		WeaponHeat_DropPendingReload(reinterpret_cast<uint8_t*>(weapon));
+
 	if (weapon)
+	{
+		WeaponClipProbe_OnBusyPhase(reinterpret_cast<void*>(weapon), true);
 		OffhandJumpToggle_OnBusyFrame(reinterpret_cast<void*>(weapon));
+	}
 }
 
 static char __fastcall Hook_CWeaponX_PrimaryAttack(__int64 weapon)
@@ -1067,7 +1103,9 @@ static char __fastcall Hook_CWeaponX_PrimaryAttack(__int64 weapon)
 	if (weapon)
 		WeaponHeat_SeedBurstFireCount(reinterpret_cast<void*>(weapon));
 
+	const int clipBefore = WeaponClipProbe_GetClip(reinterpret_cast<void*>(weapon));
 	const char result = v_CWeaponX_PrimaryAttack(weapon);
+	WeaponClipProbe_OnPrimaryAttack(reinterpret_cast<void*>(weapon), clipBefore, result);
 
 	// Only a shot that actually went out adds heat -- the engine returns 0 for
 	// every early-out (no ammo, blocked, script veto).
@@ -1160,6 +1198,25 @@ static bool WeaponHeat_ShouldChargeEndNoAttack(void* pWeapon, char isHoldingAtta
 	return Clamp01(ComputeWeaponLinearChargeFraction(pWeapon)) < config.chargeAttackMinChargeRequired;
 }
 
+// S30 ends a charge_weapon_fires_while_charging weapon's charge without firing,
+// on release as well as when full and leaves it in state 6;
+// this engine's release branch fires one more shot (state 10) first.
+static bool WeaponHeat_ShouldFiresWhileChargingEndNoAttack(void* pWeapon, char isHoldingAttack,
+	char isPrimaryAttack)
+{
+	if (!pWeapon || !isPrimaryAttack || !v_CWeaponX_ChargeEndNoAttack || !v_CWeaponX_SetWeaponState)
+		return false;
+
+	if (!*reinterpret_cast<const unsigned char*>(
+		reinterpret_cast<uintptr_t>(pWeapon) + WEAPON_FIRES_WHILE_CHARGING_OFFSET))
+		return false;
+
+	if (GetWeaponStateDword(pWeapon) != WEAP_STATE_CHARGE || !GetWeaponIsChargingFlag(pWeapon))
+		return false;
+
+	return WeaponHeat_ChargeFsmWouldComplete(pWeapon, isHoldingAttack, isPrimaryAttack);
+}
+
 static char __fastcall Hook_CWeaponX_HandleChargeAttack(__int64 weapon, char isHoldingAttack,
 	char isPrimaryAttack)
 {
@@ -1197,6 +1254,22 @@ static char __fastcall Hook_CWeaponX_HandleChargeAttack(__int64 weapon, char isH
 			// return, leaving the weapon charged.
 			return 1;
 		}
+	}
+
+	if (WeaponHeat_ShouldFiresWhileChargingEndNoAttack(reinterpret_cast<void*>(weapon), isHoldingAttack,
+		isPrimaryAttack))
+	{
+		static bool s_seenChargeEnd = false;
+		if (!s_seenChargeEnd)
+		{
+			s_seenChargeEnd = true;
+			Msg(eDLL_T::SERVER, "[WeaponHeat] '%s' charge ends without firing\n",
+				GetWeaponClassName(reinterpret_cast<void*>(weapon)));
+		}
+
+		v_CWeaponX_ChargeEndNoAttack(weapon);
+		v_CWeaponX_SetWeaponState(weapon, WEAP_STATE_CHARGE_END);
+		return 1;
 	}
 
 	if (WeaponHeat_ShouldChargeEndNoAttack(reinterpret_cast<void*>(weapon), isHoldingAttack,
@@ -1252,6 +1325,31 @@ static void WeaponHeat_PatchFireLead(const bool bS21)
 	s_fireLeadGate.Offset(FIRE_LEAD_GATE_JE).Patch({ static_cast<uint8_t>(bS21 ? 0xEB : 0x74) });
 }
 
+// The charge-level-increase anim times its end on m_flTimeWeaponIdle (+0x1230),
+// as the client does; the engine also pushed it into m_nextReadyTime, which routes
+// the weapon to BusyFrame and skips the ADS-release charge end and the fire path.
+static CMemory s_levelAnimReadyCall;
+static constexpr ptrdiff_t LEVEL_ANIM_READY_CALL = 0xE;
+static uint8_t s_levelAnimReadyCallBytes[5];
+
+static void WeaponHeat_PatchLevelAnimReady(const bool bAttach)
+{
+	if (!s_levelAnimReadyCall)
+		return;
+
+	const CMemory call = s_levelAnimReadyCall.Offset(LEVEL_ANIM_READY_CALL);
+	if (bAttach)
+	{
+		memcpy(s_levelAnimReadyCallBytes, call.RCast<const void*>(), sizeof(s_levelAnimReadyCallBytes));
+		call.Patch({ 0x0F, 0x1F, 0x44, 0x00, 0x00 });
+	}
+	else if (s_levelAnimReadyCallBytes[0] == 0xE8)
+	{
+		call.Patch({ s_levelAnimReadyCallBytes[0], s_levelAnimReadyCallBytes[1], s_levelAnimReadyCallBytes[2],
+			s_levelAnimReadyCallBytes[3], s_levelAnimReadyCallBytes[4] });
+	}
+}
+
 static void WeaponHeat_FireLeadChanged_f(IConVar* pConVar, const char* pOldString, float flOldValue, ChangeUserData_t pUserData)
 {
 	(void)pConVar; (void)pOldString; (void)flOldValue; (void)pUserData;
@@ -1269,6 +1367,15 @@ static char __fastcall Hook_CWeaponX_ChargeEnd_Internal(__int64 weapon, char a2,
 	static bool s_seen = false;
 	WeaponHeat_AnnounceHookOnce(s_seen, "ChargeEnd_Internal");
 
+	const uintptr_t base = static_cast<uintptr_t>(weapon);
+	float* const pNext = reinterpret_cast<float*>(base + WEAPON_NEXT_PRIMARY_ATTACK_OFFSET);
+	float* const pNextMax = reinterpret_cast<float*>(base + WEAPON_NEXT_PRIMARY_ATTACK_MAX_OFFSET);
+	const bool bFiringDuringCharge = weapon && !a2 && !a3
+		&& *reinterpret_cast<const unsigned char*>(base + WEAPON_FIRES_WHILE_CHARGING_OFFSET)
+		&& GetWeaponStateDword(reinterpret_cast<void*>(weapon)) == WEAP_STATE_CHARGE;
+	const float flPrevious = bFiringDuringCharge ? *pNext : 0.0f;
+	const float flPreviousMax = bFiringDuringCharge ? *pNextMax : 0.0f;
+
 	const char result = v_CWeaponX_ChargeEnd_Internal(weapon, a2, a3);
 
 	void* const pWeapon = reinterpret_cast<void*>(weapon);
@@ -1278,16 +1385,24 @@ static char __fastcall Hook_CWeaponX_ChargeEnd_Internal(__int64 weapon, char a2,
 		|| !WeaponHeat_OverheatCooldownTimes(pWeapon, &ohTime, &ohDelay))
 		return result;
 
-	const uintptr_t base = static_cast<uintptr_t>(weapon);
 	const float chargeEnd = *reinterpret_cast<const float*>(base + WEAPON_CHARGE_END_TIME_OFFSET);
 	const float stock = (*reinterpret_cast<const float*>(base + WEAPON_CHARGE_COOLDOWN_DELAY_OFFSET) + chargeEnd)
 		+ *reinterpret_cast<const float*>(base + WEAPON_CHARGE_COOLDOWN_TIME_OFFSET);
-	float* const pNext = reinterpret_cast<float*>(base + WEAPON_NEXT_PRIMARY_ATTACK_OFFSET);
 	if (fabsf(*pNext - stock) > 1e-4f)
 		return result;
 
+	// S30 leaves the attack times alone here. With the last shot's
+	// times kept, the next ready frame starts the vent instead of one vent later.
+	if (bFiringDuringCharge)
+	{
+		*pNext = flPrevious;
+		if (*pNextMax == stock)
+			*pNextMax = flPreviousMax;
+		MarkEntityEdictDirty(pWeapon);
+		return result;
+	}
+
 	const float lockout = chargeEnd + ohDelay + ohTime;
-	float* const pNextMax = reinterpret_cast<float*>(base + WEAPON_NEXT_PRIMARY_ATTACK_MAX_OFFSET);
 	*pNext = lockout;
 	if (*pNextMax < lockout)
 		*pNextMax = lockout;
@@ -1359,6 +1474,7 @@ void VWeaponHeat::GetAdr(void) const
 	LogFunAdr("WeaponHeat_PrimaryAttack", v_CWeaponX_PrimaryAttack);
 	LogFunAdr("WeaponHeat_HandleChargeAttack", v_CWeaponX_HandleChargeAttack);
 	LogFunAdr("WeaponHeat_ChargeEndNoAttack", v_CWeaponX_ChargeEndNoAttack);
+	LogFunAdr("WeaponHeat_SetWeaponState", v_CWeaponX_SetWeaponState);
 	LogFunAdr("WeaponHeat_ChargeEnd", v_CWeaponX_ChargeEnd_Internal);
 	LogFunAdr("WeaponHeat_BeginChargeCooldown", v_CWeaponX_BeginChargeCooldown);
 }
@@ -1391,6 +1507,11 @@ void VWeaponHeat::GetFun(void) const
 		"84 C0 75 0D 38 81 51 15 00 00 75 05 48 83 C4 28 C3 45 33 C0 33 D2")
 		.GetPtr(v_CWeaponX_ChargeEndNoAttack);
 
+	// CWeaponX::SetWeaponState, called by both the charge and release paths.
+	Module_FindPattern(g_GameDll,
+		"48 89 5C 24 20 55 48 83 EC 20 8B 81 34 12 00 00 8B EA 48 8B D9 3B C2 0F 84 ?? ?? ?? ?? 83 F8 15")
+		.GetPtr(v_CWeaponX_SetWeaponState);
+
 	// CWeaponX::ChargeEnd_Internal. Prologue through the isCharging (+0x1551)
 	// test and the two bool args being widened into esi/ebx.
 	Module_FindPattern(g_GameDll,
@@ -1413,6 +1534,15 @@ void VWeaponHeat::GetFun(void) const
 		Warning(eDLL_T::SERVER,
 			"[CHARGE-LEAD] ChargeEnd_Internal fire-lead gate unresolved -- "
 			"fired charges keep the stock one-shot lead\n");
+
+	// Charge-level update: store of the anim end into +0x1230, then the
+	// SetNextReadyTime(animEnd) call this patch removes.
+	s_levelAnimReadyCall = Module_FindPattern(g_GameDll,
+		"F3 0F 11 93 30 12 00 00 0F 28 CA 48 8B CB E8 ?? ?? ?? ?? 0F 28 74 24 50");
+	if (!s_levelAnimReadyCall)
+		Warning(eDLL_T::SERVER,
+			"[CHARGE-LEVEL-ANIM] charge-level anim ready-time call unresolved -- "
+			"ADS charges stay busy through the level-up anim\n");
 
 	// CWeaponX::PlayerWeapon_PostFrame (engine helper). Prologue through the
 	// m_weaponOwner load at weapon+0x11F0 and its -1 test; the wildcard is the
@@ -1460,6 +1590,10 @@ void VWeaponHeat::GetFun(void) const
 			"overheat lockout falls back to charge_cooldown_time\n",
 			reinterpret_cast<void*>(v_CWeaponX_ChargeEnd_Internal),
 			reinterpret_cast<void*>(v_CWeaponX_BeginChargeCooldown));
+	if (!v_CWeaponX_SetWeaponState)
+		Warning(eDLL_T::SERVER,
+			"[WeaponHeat] CWeaponX::SetWeaponState pattern unresolved -- "
+			"weapons firing during the charge fire one extra shot at its end\n");
 	if (!v_CWeaponX_ChargeEndNoAttack)
 		Warning(eDLL_T::SERVER,
 			"[ChargeMin] CWeaponX::ChargeEndNoAttack pattern unresolved -- "
@@ -1490,6 +1624,7 @@ void VWeaponHeat::Detour(const bool bAttach) const
 	if (v_CWeaponX_BeginChargeCooldown)
 		DetourSetup(&v_CWeaponX_BeginChargeCooldown, &Hook_CWeaponX_BeginChargeCooldown, bAttach);
 	WeaponHeat_PatchFireLead(bAttach && !bridge_charge_fire_lead.GetBool());
+	WeaponHeat_PatchLevelAnimReady(bAttach);
 
 	if (bAttach)
 		Msg(eDLL_T::SERVER,

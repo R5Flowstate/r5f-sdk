@@ -11,6 +11,10 @@ inline __int64(__fastcall* v_COM_NotifySink)(unsigned int a2, __int64 a3, const 
 
 const char* COM_FormatSeconds(int seconds);
 void COM_ExplainDisconnection(bool bPrint, const char* fmt, ...);
+#ifdef DEDICATED
+// The host's own explanation for a shutdown raised in the last few seconds; false when none.
+bool COM_TakeHostShutdownReason(char* pszOut, size_t nOut);
+#endif // DEDICATED
 __int64 __fastcall H_COM_Notify(void* a1, unsigned int a2, __int64 a3, const char* fmt, ...);
 ///////////////////////////////////////////////////////////////////////////////
 class VCommon : public IDetour

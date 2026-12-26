@@ -10,6 +10,7 @@
 #include "game/shared/dodge_rules.h"
 #include "game/shared/titan_gate.h"
 #include "game/client/dodge_rules.h"
+#include "game/client/double_jump_power.h"
 
 static ConVar bridge_dodge_rules("bridge_dodge_rules", "1", FCVAR_RELEASE,
 	"Airborne dodge rules: once per airtime, velocity direction without input, "
@@ -104,7 +105,7 @@ static char __fastcall Hook_C_GameMovement_Jump(void* ctx)
 		return DodgeRules_TitanJump(ctx, player);
 	DodgeRulesFields_t fields;
 	if (!player || !mv || !bridge_dodge_rules.GetBool() || !DodgeRules_LoadFields(s_fieldPtrs, fields))
-		return v_C_GameMovement__Jump(ctx);
+		return DoubleJumpPowerClient_CallJump(ctx, v_C_GameMovement__Jump);
 
 	if (!s_bFieldsLive)
 	{
@@ -118,7 +119,7 @@ static char __fastcall Hook_C_GameMovement_Jump(void* ctx)
 	DodgeRulesCall_t st;
 	DodgeRules_Pre(c, bAirborne, true, s_layout, fields, st);
 
-	const char result = v_C_GameMovement__Jump(ctx);
+	const char result = DoubleJumpPowerClient_CallJump(ctx, v_C_GameMovement__Jump);
 
 	const bool bFired = DodgeRules_Post(c, s_layout, fields, st);
 	if (bridge_dodge_diag.GetBool() && bAirborne && (nPressed & (IN_JUMP | IN_DODGE)))

@@ -85,6 +85,7 @@ EngineParms_t* g_pEngineParms = nullptr;
 #include "tier0/commandline.h"
 #include "rtech/pak/pakstate.h"
 #include "host_cmd.h"
+#include "host_state.h"
 #include "common.h"
 #include "client/client.h"
 
@@ -203,11 +204,40 @@ static bool DFS_InitializeFeatureFlagDefinitions(const char* pszFeatureFlags)
 	return v_DFS_InitializeFeatureFlagDefinitions(pszFeatureFlags);
 }
 
+//-----------------------------------------------------------------------------
+// Purpose: every host game shutdown that is not a script error or map change
+//          goes through here; log who asked so a silent shutdown names itself
+//-----------------------------------------------------------------------------
+static void Host_Disconnect(bool bShowMainMenu)
+{
+	void* frames[16] = {};
+	const USHORT nFrames = RtlCaptureStackBackTrace(1, ARRAYSIZE(frames), frames, nullptr);
+	const uintptr_t nGameBase = g_GameDll.GetModuleBase();
+	const uintptr_t nGameEnd = nGameBase + g_GameDll.GetModuleSize();
+	char szFrames[512] = "";
+	int nLen = 0;
+	for (USHORT f = 0; f < nFrames && nLen < 460; ++f)
+	{
+		const uintptr_t pc = reinterpret_cast<uintptr_t>(frames[f]);
+		void* pBase = nullptr;
+		RtlPcToFileHeader(frames[f], &pBase);
+		if (pc >= nGameBase && pc < nGameEnd)
+			nLen += snprintf(szFrames + nLen, sizeof(szFrames) - nLen, " ds+0x%llX", static_cast<unsigned long long>(pc - nGameBase));
+		else if (pBase)
+			nLen += snprintf(szFrames + nLen, sizeof(szFrames) - nLen, " %p+0x%llX", pBase, static_cast<unsigned long long>(pc - reinterpret_cast<uintptr_t>(pBase)));
+	}
+	Warning(eDLL_T::ENGINE, "[HOST-DISCONNECT] menu=%d state %d->%d stack:%s\n", bShowMainMenu ? 1 : 0,
+		g_pHostState ? static_cast<int>(g_pHostState->m_iCurrentState) : -1,
+		g_pHostState ? static_cast<int>(g_pHostState->m_iNextState) : -1, szFrames);
+	v_Host_Disconnect(bShowMainMenu);
+}
+
 ///////////////////////////////////////////////////////////////////////////////
 void VHostCmd::Detour(const bool bAttach) const
 {
 	DetourSetup(&v_Host_SetupUIMaterials, &Host_SetupUIMaterials, bAttach);
 	DetourSetup(&v_Host_Shutdown, &Host_Shutdown, bAttach);
+	DetourSetup(&v_Host_Disconnect, &Host_Disconnect, bAttach);
 	DetourSetup(&v_Host_Status_PrintClient, &Host_Status_PrintClient, bAttach);
 	DetourSetup(&v_DFS_InitializeFeatureFlagDefinitions, &DFS_InitializeFeatureFlagDefinitions, bAttach);
 }

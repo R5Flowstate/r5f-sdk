@@ -14,12 +14,15 @@
 #include "vscript/languages/squirrel_re/include/sqvm.h"
 #include "game/shared/vscript_gamedll_defs.h"
 #include "script_mover_traversal.h"
+#include "engine/world_extent.h"
 #include "entity_script_ext.h"
 #include "baseentity.h"
 #include "trigger_cannon.h"
 #include "vscript_server.h"
 #include "game/shared/collisionproperty.h"
 #include "game/shared/sdk_entity_state.h"
+#include "game/shared/dt_extend.h"
+#include "script_error_guard.h"
 #include "game/shared/util_shared.h"
 #include "vscript/languages/squirrel_re/vsquirrel.h"
 #include "vscript/languages/squirrel_re/include/squirrel.h"
@@ -34,7 +37,7 @@
 #include <cstring>
 #include <initializer_list>
 
-extern CGlobalVars* gpGlobals;
+#include "game/server/game_globals.h"
 
 static constexpr ptrdiff_t SMT_OFF_PHYSICS_MOVER = 0x15CC; // set for SpawnAsPhysicsMover movers
 
@@ -44,7 +47,6 @@ static constexpr int VTBL_ISPLAYER_SLOT = 93; // +744
 static constexpr int   SMT_MAX_MOVERS = 64;
 static constexpr int   SMT_MAX_EDGE_ATTEMPTS = 16;
 static constexpr int   SMT_MOVE_PARENT_DEPTH = 32;
-static constexpr float SMT_WORLD_LIMIT = 131072.0f;
 static constexpr float SMT_CLEAR_FRACTION = 0.9f;
 static constexpr float SMT_BLOCKED_STOP_TIME = 0.5f;    // no step, slide or progress for this long
 static constexpr float SMT_HORIZONTAL_ACCEL_SCALE = 4.0f; // reach cruise speed in a quarter second
@@ -193,8 +195,9 @@ static inline float SMT_Dist2D(const Vector3D& a, const Vector3D& b)
 
 static inline bool SMT_IsFiniteVec(const Vector3D& v)
 {
+	const float flLimit = 2.0f * WorldExtent_MaxCoord();
 	return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z)
-		&& fabsf(v.x) <= SMT_WORLD_LIMIT && fabsf(v.y) <= SMT_WORLD_LIMIT && fabsf(v.z) <= SMT_WORLD_LIMIT;
+		&& fabsf(v.x) <= flLimit && fabsf(v.y) <= flLimit && fabsf(v.z) <= flLimit;
 }
 
 static inline Vector3D SMT_Rotate2D(const Vector3D& dir, const float flDegrees)
@@ -308,7 +311,11 @@ static void SMT_Stop(void* pMover, TraversalState& s, const bool bBlocked, const
 	ScriptVariant_t args[2];
 	args[0] = hMover;
 	args[1] = bBlocked;
-	if (g_pServerScript->ExecuteFunction(hFunc, args, 2, nullptr, nullptr) == SCRIPT_ERROR)
+	ScriptErrorGuard_s guard;
+	ScriptErrorGuard_Begin(guard);
+	const bool bStatusError = g_pServerScript->ExecuteFunction(hFunc, args, 2, nullptr, nullptr) == SCRIPT_ERROR;
+	const bool bPendingCleared = ScriptErrorGuard_End(guard);
+	if (bStatusError || bPendingCleared)
 		Warning(eDLL_T::SERVER, "[TRAV] CodeCallback_ScriptMoverTraversalStopped SCRIPT_ERROR mover=%p\n", pMover);
 }
 
@@ -318,11 +325,10 @@ static Vector3D SMT_GoalWorld(const TraversalState& s)
 		return s.m_vecGoal;
 
 	void* const pGround = SDKEntityState_Resolve(SDKEntityHandle(s.m_hGround), ESide::Server);
-	if (!pGround || !v_CBaseEntity_EntityToWorldTransform)
+	if (!pGround)
 		return s.m_vecGoal;
 
-	TriggerPass_EnsureAbsOrigin(pGround);
-	const matrix3x4_t* const mat = v_CBaseEntity_EntityToWorldTransform(reinterpret_cast<CBaseEntity*>(pGround));
+	const matrix3x4_t* const mat = CBaseEntity_EntityToWorld(reinterpret_cast<CBaseEntity*>(pGround));
 	if (!mat)
 		return s.m_vecGoal;
 	Vector3D world;
@@ -541,9 +547,9 @@ static void SMT_Tick(void* pMover, TraversalState& s, const float dt)
 
 		// Ease in and out: the rate ramps at the yaw accel and brakes to land on the heading.
 		const float flMaxRate = fmaxf(s.m_flYawAccelScale, 1.0f);
-		const float flAccel = flMaxRate * SMT_YAW_ACCEL_SCALE;
-		const float flWantRate = copysignf(fminf(flMaxRate, sqrtf(2.0f * flAccel * fabsf(flDiff))), flDiff);
-		const float flRateStep = flAccel * dt;
+		const float flYawAccel = flMaxRate * SMT_YAW_ACCEL_SCALE;
+		const float flWantRate = copysignf(fminf(flMaxRate, sqrtf(2.0f * flYawAccel * fabsf(flDiff))), flDiff);
+		const float flRateStep = flYawAccel * dt;
 		s.m_flYawRate += fmaxf(-flRateStep, fminf(flRateStep, flWantRate - s.m_flYawRate));
 		float flStep = s.m_flYawRate * dt;
 		if (flStep * flDiff > 0.0f && fabsf(flStep) >= fabsf(flDiff))
@@ -644,6 +650,11 @@ static SQRESULT Script_EnableNonPhysicsTraversal(HSQUIRRELVM v)
 	void* const pMover = SMT_ScriptThis(v);
 	if (!pMover)
 		return SQ_ERROR;
+	if (!DTExtend_EntityHasSendTable(pMover, "DT_ScriptMover"))
+	{
+		Warning(eDLL_T::SERVER, "[TRAV] EnableNonPhysicsTraversal rejected non-script-mover\n");
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	}
 	if (*reinterpret_cast<const uint8_t*>(static_cast<uint8_t*>(pMover) + SMT_OFF_PHYSICS_MOVER))
 	{
 		Warning(eDLL_T::SERVER, "[TRAV] EnableNonPhysicsTraversal is not valid with physics-movement scriptmovers\n");
@@ -713,11 +724,10 @@ static SQRESULT Script_SetMoveToPositionGroundNonPhysics(HSQUIRRELVM v)
 
 	s->m_vecGoal = goal;
 	s->m_hGround = INVALID_EHANDLE_INDEX;
-	if (pGround && pGround != pMover && SMT_MoverSupport() && v_CBaseEntity_EntityToWorldTransform)
+	if (pGround && pGround != pMover && SMT_MoverSupport())
 	{
-		TriggerPass_EnsureAbsOrigin(pGround);
 		const SDKEntityHandle hGround = SDKEntityState_GetHandle(pGround);
-		const matrix3x4_t* const mat = v_CBaseEntity_EntityToWorldTransform(reinterpret_cast<CBaseEntity*>(pGround));
+		const matrix3x4_t* const mat = CBaseEntity_EntityToWorld(reinterpret_cast<CBaseEntity*>(pGround));
 		// The world is not a carrier, and its transform does not round-trip.
 		if (mat && hGround.IsValid() && hGround.ToBaseHandle().GetEntryIndex() != 0)
 		{

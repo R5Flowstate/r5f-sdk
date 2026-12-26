@@ -1035,6 +1035,7 @@ public:
 
 	// Button mask from the last usercmd the server ran for this player.
 	inline int Diag_Buttons() const { return m_nButtons; }
+	inline int Diag_BleedoutState() const { return m_bleedoutState; }
 
 	// Collision-watch accessors ([COLL-WATCH]). The per-pose hull cache the engine
 	// fills in UpdatePlayerClassDependentVars from the player's
@@ -1080,7 +1081,6 @@ public:
 	inline float Diag_TraversalAnimProgress(void) const { return m_currentFramePlayer.m_traversalAnimProgress; }
 	inline float Diag_TraversalStartTime(void) const { return m_traversalStartTime; }
 	inline const Vector3D& Diag_TraversalForwardDir(void) const { return m_traversalForwardDir; }
-	inline const Vector3D& Diag_TraversalRefPos(void)     const { return m_traversalRefPos; }
 
 	// [MANTLE-BOOST] state-4 slide-chain grant, split in engine order: the
 	// m_lastSlideTime stamp lands on the velocity arm BEFORE the forced Jump,
@@ -1695,6 +1695,7 @@ inline Vector3D*(*CPlayer__EyePosition)(CPlayer* pPlayer, Vector3D* pPosition);
 inline void(*CPlayer__PlayerRunCommand)(CPlayer* pPlayer, CUserCmd* pUserCmd, IMoveHelper* pMover);
 inline bool(*CPlayer__PhysicsSimulate)(CPlayer* pPlayer, int numPerIteration, bool adjustTimeBase);
 inline void(*CPlayer__ApplyViewPunch)(CPlayer* pPlayer, const CTakeDamageInfo* inputInfo);
+inline bool(*CPlayer__BecomeRagdoll)(CPlayer* pPlayer, const float* pVelocity);
 // Sets fixangle; the engine sends svc_FixAngle so the owning client snaps its view.
 inline void(*CPlayer__SnapEyeAngles)(CPlayer* pPlayer, const QAngle* pAngles);
 
@@ -1708,6 +1709,7 @@ class VPlayer : public IDetour
 		LogFunAdr("CPlayer::PlayerRunCommand", CPlayer__PlayerRunCommand);
 		LogFunAdr("CPlayer::PhysicsSimulate", CPlayer__PhysicsSimulate);
 		LogFunAdr("CPlayer::ApplyViewPunch", CPlayer__ApplyViewPunch);
+		LogFunAdr("CPlayer::BecomeRagdoll", CPlayer__BecomeRagdoll);
 		LogFunAdr("CPlayer::SnapEyeAngles", CPlayer__SnapEyeAngles);
 	}
 	virtual void GetFun(void) const
@@ -1717,6 +1719,10 @@ class VPlayer : public IDetour
 		Module_FindPattern(g_GameDll, "E8 ?? ?? ?? ?? 8B 03 49 81 C6 ?? ?? ?? ??").FollowNearCallSelf().GetPtr(CPlayer__PlayerRunCommand);
 		Module_FindPattern(g_GameDll, "E8 ?? ?? ?? ?? 48 8B 15 ?? ?? ?? ?? 84 C0 74 06").FollowNearCallSelf().GetPtr(CPlayer__PhysicsSimulate);
 		Module_FindPattern(g_GameDll, "4C 8B DC 49 89 5B ?? 49 89 6B ?? 49 89 7B ?? 41 54 41 56 41 57 48 81 EC").GetPtr(CPlayer__ApplyViewPunch);
+		// The +0xC8 flags bit-5 test and the +0x498 client-ragdoll write pick the core out of the CPlayer vtable.
+		Module_FindPattern(g_GameDll, "48 89 5C 24 18 56 48 83 EC 20 8B 81 C8 00 00 00 48 8B F2 C1 E8 05 48 8B D9 A8 01 74 0D 32 C0").GetPtr(CPlayer__BecomeRagdoll);
+		if (!CPlayer__BecomeRagdoll)
+			Warning(eDLL_T::SERVER, "[PLAYER] CPlayer::BecomeRagdoll pattern unresolved -- ragdolls keep the stale creation point\n");
 		// fixangle = 1 at +0x5E18, then the snap angles.
 		Module_FindPattern(g_GameDll, "40 53 48 83 EC 30 C7 81 18 5E 00 00 01 00 00 00 48 8B D9 8B 02 4C 8B C2").GetPtr(CPlayer__SnapEyeAngles);
 		if (!CPlayer__SnapEyeAngles)

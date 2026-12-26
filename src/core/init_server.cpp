@@ -34,6 +34,7 @@
 #include "filesystem/filesystem.h"
 #include "datacache/mdlcache.h"
 #include "datacache/rig_extend.h"
+#include "datacache/anim_s30_store.h"
 #include "ebisusdk/EbisuSDK.h"
 #include "vphysics/physics_collide.h"
 #include "vphysics/QHull.h"
@@ -49,10 +50,12 @@
 #include "engine/server/datablock_recv_clamp.h"
 #include "engine/server/datablock_oversized.h"
 #include "engine/server/netchan_relrecv_free.h"
+#include "engine/server/lzss_input_bound.h"
+#include "engine/server/ent_index_clamp.h"
 #include "engine/server/connect_password_gate.h"
 #include "engine/server/mod_policy_gate.h"
 #include "engine/server/snapshot_diag.h"
-#include "game/server/mapedit_paks.h"
+#include "slop/mapedit/server/mapedit_paks.h"
 #include "engine/server/snapshot_dump.h"
 #include "engine/server/snapshot_send.h"
 #include "engine/server/snapshot_ring.h"
@@ -65,6 +68,19 @@
 #include "engine/server/stringtable_baseline_grow.h"
 #include "engine/server/audio_digest_expand.h"
 #include "engine/server/zipline_validation.h"
+#include "engine/server/netmode.h"
+#include "engine/server/jobpool.h"
+#include "game/server/game_globals.h"
+#include "game/server/script_error_guard.h"
+#include "game/server/plugin_entities.h"
+#include "game/server/parallel_movement.h"
+#include "game/server/command_redirect.h"
+#include "game/server/parallel_postthink.h"
+#include "game/server/threat_detection.h"
+#include "engine/server/server_bench.h"
+#include "engine/server/transmit_parallel.h"
+#include "game/server/entity_census.h"
+#include "engine/server/snapshot_delta_share.h"
 #include "game/server/vscript_remotefunctions_buffer_expand.h"
 #include "rtech/rstdlib.h"
 #include "rtech/rson.h"
@@ -77,6 +93,7 @@
 #include "rtech/pak/camo_skins_cap.h"
 #include "rtech/pak/layout_cache_grow.h"
 #include "rtech/pak/string_table_grow.h"
+#include "game/server/weapon_type_grow.h"
 #include "rtech/pak/engine_soft_warnings.h"
 #include "rtech/pak/signon_buffer_grow.h"
 #include "rtech/pak/settings_disk.h"
@@ -86,6 +103,7 @@
 #include "engine/client/client.h"
 #include "localize/localize.h"
 #include "engine/enginetrace.h"
+#include "engine/world_extent.h"
 #include "engine/traceinit.h"
 #include "engine/common.h"
 #include "engine/cmodel_bsp.h"
@@ -97,6 +115,7 @@
 #include "engine/cmd.h"
 #include "engine/net.h"
 #include "engine/net_chan.h"
+#include "engine/net_cmd_tokenize.h"
 #include "engine/splitpacket_recv_clamp.h"
 #include "engine/networkstringtable.h"
 #include "engine/debugoverlay.h"
@@ -116,16 +135,21 @@
 #include "vscript/vscript.h"
 #include "vscript/script_convar_guard.h"
 #include "vscript/script_wraps.h"
+#include "vscript/script_compiler_limits.h"
 #include "game/shared/r1/weapon_parse.h"
 #include "game/server/r1/blast_pattern.h"
 #include "game/server/persistence_ext.h"
 #include "game/server/persistence_basevar_overflow.h"
+#include "game/server/persistence_mod_flavors.h"
 #include "game/shared/weapon_legendary_ext.h"
 #include "game/shared/weapon_mod_names_ext.h"
 #include "game/shared/weapon_customact_c2s_xlat.h"
 #include "game/shared/scriptremotefunctions_server.h"
 #include "game/server/extended_range_use.h"
 #include "game/server/jetdrive.h"
+#include "game/server/hover_vehicle.h"
+#include "game/server/grapple_pull.h"
+#include "game/server/weapon_bodygroup_events.h"
 #include "game/server/track_entity.h"
 #include "game/server/classvar_natives.h"
 #include "game/server/player_fov.h"
@@ -137,11 +161,17 @@
 #include "game/server/jetpack.h"
 #include "game/server/glide.h"
 #include "game/server/armored_leap.h"
+#include "game/server/entity_census.h"
+#include "game/server/toss_post_loop.h"
+#include "game/server/pred_server_events.h"
 #include "game/server/player_stance.h"
 #include "game/server/entity_script_ext.h"
 #include "game/server/base_push.h"
+#include "game/server/partition_element_guard.h"
 #include "game/server/script_mover_traversal.h"
 #include "game/server/offhand_jump_toggle.h"
+#include "game/server/weapon_mods_wire.h"
+#include "game/server/weapon_mods_ext.h"
 #include "game/server/offhand_melee_cancel.h"
 #include "game/server/weapon_last_fire_time.h"
 #include "game/server/weapon_regen.h"
@@ -149,13 +179,20 @@
 #include "game/server/missile_expand_contract.h"
 #include "game/server/infinite_ammo.h"
 #include "game/server/weapon_ammo_pool_mod.h"
+#include "game/server/weapon_kv_s21_ext.h"
 #include "game/server/consumable_inv.h"
 #include "game/server/slide_super_jump.h"
+#include "game/server/slide_physics.h"
 #include "game/server/slide_gate_launch.h"
+#include "game/server/weapon_anim_event_ext.h"
 #include "game/server/grenade_spawn_origin.h"
+#include "game/server/particle_create.h"
+#include "game/server/projectile_create.h"
+#include "game/server/projectile_gravity_flight.h"
 #include "game/server/dodge_rules.h"
 #include "game/server/movement_ability_input.h"
 #include "game/server/titan_gate.h"
+#include "game/server/ai_settings_mods.h"
 #include "game/server/mantle_boost.h"
 #include "game/server/mantle_boost_vm_probe.h"
 #include "game/server/mantle_boost_anim.h"
@@ -169,8 +206,15 @@
 #include "game/server/weapon_holster_reselect.h"
 #include "game/server/zipline_cooldown.h"
 #include "game/server/zipline_exit_parity.h"
+#include "game/server/mantle_ledge_retry.h"
+#include "game/server/movement_gate_parity.h"
+#include "game/server/zipline_rope_cadence.h"
+#include "game/server/weapon_disable_flags.h"
+#include "game/server/titan_offhand_switch.h"
+#include "game/server/passives.h"
 #include "game/server/poseparam_ext.h"
 #include "game/server/melee_lunge_probe.h"
+#include "game/server/grapple_anim_probe.h"
 #include "game/server/melee_activity_trace.h"
 #include "game/server/movescale_weapon_parity.h"
 #include "game/shared/alliance_compat.h"
@@ -181,11 +225,19 @@
 #include "game/server/slope_launch.h"
 #include "game/server/source_push.h"
 #include "game/server/double_jump_power.h"
+#include "game/server/move_accel_order.h"
 #include "game/server/weapon_stockpile_bonus.h"
 #include "game/server/status_effect_capacity.h"
+#include "game/server/touchlink_pool.h"
+#include "game/server/trigger_search.h"
+#include "game/server/touch_prefill.h"
+#include "game/server/touchlink_search.h"
+#include "game/server/scriptnetdata_spawn.h"
+#include "engine/server/queued_packet_wait.h"
 #include "game/server/trigger_slip_diag.h"
 #include "game/server/trigger_starttouch_dedupe.h"
 #include "game/server/trigger_clientpredict.h"
+#include "game/server/bone_follower.h"
 #include "game/server/jumppad_parity.h"
 #include "game/server/trigger_cannon.h"
 #include "game/server/trigger_gravity.h"
@@ -198,10 +250,19 @@
 #include "game/shared/bridge_cmd_seed.h"
 #include "game/server/bridge_fire_clock.h"
 #include "game/server/bridge_zoom_gate.h"
+#include "game/server/bridge_spread_parity.h"
+#include "slop/aimtrainer/server/recoil_practice.h"
+#include "slop/aimtrainer/server/aimtrainer_record.h"
+#if defined(SDK_WIP)
+#include "slop/vehicle_pack/vehicle_pack.h"
+#endif // SDK_WIP
 #include "game/server/bridge_equip_gate.h"
 #include "game/server/bridge_deploy_gate.h"
 #include "game/server/player_damage_obstacle.h"
 #include "game/server/bolt_hitsize_parity.h"
+#include "game/server/noclip_s30_parity.h"
+#include "game/server/prop_trace_cushion.h"
+#include "game/server/sprint_boost.h"
 #include "game/server/bolt_rk4_shrink.h"
 #include "game/shared/util_shared.h"
 #include "game/shared/usercmd.h"
@@ -217,6 +278,7 @@
 #include "game/server/detour_impl.h"
 #include "game/server/gameinterface.h"
 #include "game/shared/dt_extend.h"
+#include "game/shared/dt_extend_worldcoord.h"
 #include "game/shared/dt_extend_diag.h"
 #include "game/shared/dt_extend_system14.h"
 #include "game/server/sndc_alloc.h"
@@ -236,9 +298,11 @@
 #include "game/server/sound.h"
 #include "game/shared/weapon_heat.h"
 #include "game/server/akimbo.h"
+#include "game/server/weapon_clip_probe.h"
 #include "game/server/weapon_activity_modifiers.h"
 #include "public/edict.h"
 #include "game/shared/sdk_entity_state.h"
+#include "game/server/bots/bot_natives.h"
 
 #include "DirtySDK/dirtysock.h"
 #include "DirtySDK/dirtysock/netconn.h"
@@ -273,6 +337,9 @@ void InitCommandLineParameters()
 	CommandLine()->AppendParm("-nomouse", "");
 	CommandLine()->AppendParm("-nojoy", "");
 	CommandLine()->AppendParm("-nosendtable", "");
+	// A fatal error dialog on a headless server blocks the process forever
+	// instead of letting it exit.
+	CommandLine()->AppendParm("-nomessagebox", "");
 }
 
 void ScriptConstantRegistrationCallback(CSquirrelVM* s)
@@ -281,6 +348,7 @@ void ScriptConstantRegistrationCallback(CSquirrelVM* s)
 	TrackEntity_RegisterScriptConstants(s);
 	ArmoredLeap_RegisterScriptConstants(s);
 	EntityScriptExt_RegisterScriptConstants(s);
+	BotNatives_RegisterScriptConstants(s);
 }
 
 // Forwards the detour target-failure reports to the SDK log. Without a sink they
@@ -349,7 +417,11 @@ void Systems_Init()
 		Error(eDLL_T::COMMON, 0xBAD0C0DE, "Failed to detour process: error code = %08x\n", hr);
 	}
 	else
+	{
 		Detour_LinkSharedTargets();
+		GameGlobals_InstallAfterDetours();
+		CommandRedirect_InstallAfterDetours();
+	}
 
 	initTimer.End();
 	Msg(eDLL_T::NONE, "%-16s '%10.6f' seconds ('%12lu' clocks)\n",
@@ -534,6 +606,7 @@ void DetourRegister() // Register detour classes to be searched and hooked.
 
 	// Tier1
 	REGISTER(VCommandLine);
+	REGISTER(VScriptErrorGuard);
 	REGISTER(VCVar);
 
 	// Tier2
@@ -566,6 +639,7 @@ void DetourRegister() // Register detour classes to be searched and hooked.
 	// DataCache
 	REGISTER(VMDLCache);
 	REGISTER(VRigExtend);
+	REGISTER(VAnimS30Decode);
 
 	// Ebisu
 	REGISTER(VEbisuSDK);
@@ -590,6 +664,8 @@ void DetourRegister() // Register detour classes to be searched and hooked.
 REGISTER(VDataBlockRecvClamp);    // REGISTER SERVER ONLY! clamp ProcessDataBlock write to the 768KB scratch
 REGISTER(VDataBlockOversized);    // REGISTER SERVER ONLY! ack + resend for data blocks past the engine scratch
 REGISTER(VNetChanRelRecvFree);    // REGISTER SERVER ONLY! free live recv buf before first-fragment store
+REGISTER(VLZSSInputBound);        // REGISTER SERVER ONLY! publish extracted compressed-block length for the LZSS bound
+REGISTER(VEntIndexClamp);         // REGISTER SERVER ONLY! script GetEntByIndex: negative indices with no live entity return null
 REGISTER(VConnectPasswordGate);   // REGISTER SERVER ONLY! challenge-bind the connect password tag (attaches nothing; run from CServer::ConnectClient, VServer owns the attach)
 	REGISTER(VModPolicyGate);         // REGISTER SERVER ONLY! required/allowed mod policy at first usercmd
 	REGISTER(VSnapshotDiag);          // REGISTER SERVER ONLY! per-tick + snapshot RSS waypoints for state=4 leak hunt
@@ -610,13 +686,33 @@ REGISTER(VConnectPasswordGate);   // REGISTER SERVER ONLY! challenge-bind the co
 	REGISTER(VAudioDigestExpand);       // REGISTER SERVER ONLY! heap-backs audio bank digest table to support >100K-entry mbnk_digest
 	REGISTER(VRemoteFuncBufferExpand);  // REGISTER SERVER ONLY! heap-backs Remote_RegisterClientFunction buffer (16KB/256 -> 256KB/2048) so S21 scripts can register all client functions
 	REGISTER(VZiplineValidationDedi);
+	REGISTER(VNetMode);
+	REGISTER(VBenchProbes);             // REGISTER SERVER ONLY! [BENCH] snapshot sub-phase timers (pack, pack items, send fan-out)
+	REGISTER(VEntityCensus);           // REGISTER SERVER ONLY! sv_entity_census: edict usage by class (keeps the TU linked)
+	REGISTER(VTransmitPass);            // REGISTER SERVER ONLY! sv_parallel_transmit: snapshot transmit pass on the job workers (owns the BENCH_TRANSMIT scope)
+	REGISTER(VSnapshotDeltaShare);      // REGISTER SERVER ONLY! sv_snapshot_delta_share: changed-entity deltas shared across clients with one baseline
+	REGISTER(VJobPool);                 // REGISTER SERVER ONLY! [JOBPOOL] -sv_jobworkers sizes the engine job pool from logical cores
+	REGISTER(VGameGlobals);             // REGISTER SERVER ONLY! 120 Hz netmode / -parallel_movement: engine gpGlobals reads go through a per-thread cell
+	REGISTER(VParallelMovement);        // REGISTER SERVER ONLY! sv_parallel_movement: player simulations on fibers, movement steps batched per round
+	REGISTER(VCommandRedirect);         // REGISTER SERVER ONLY! -parallel_commands: engine command state (CMoveData, CGameMovement, prediction globals) per thread
+	REGISTER(VParallelPostThink);       // REGISTER SERVER ONLY! sv_parallel_postthink: post pass animation blocks on the job workers
+	REGISTER(VThreatDetection);         // REGISTER SERVER ONLY! sv_parallel_threats: threat detection listeners on the job workers
 	REGISTER(VStatusEffectParseFix);    // REGISTER SERVER ONLY! NOPs the dedi status_effect_types.txt parser's fatal 'Code expects disable_wall_run_and_double_jump' so the dedi boots with the S21-aligned enum
 	REGISTER(VStatusEffectCapacity);    // REGISTER SERVER ONLY! [SE-CAPACITY] 256 status-effect types (8-bit type in seComboVars)
+	REGISTER(VTouchLinkPool);           // REGISTER SERVER ONLY! [TOUCHLINK] touch-link pool grows instead of returning null when full
+	REGISTER(VTriggerSearch);           // REGISTER SERVER ONLY! [TRIGGER-SEARCH] SearchForNewTouchingEntity tests its own trigger only
+	REGISTER(VTouchPrefill);            // REGISTER SERVER ONLY! sv_parallel_touch: player trigger touch queries run ahead on the job workers
+	REGISTER(VTouchLinkSearch);         // REGISTER SERVER ONLY! sv_touchlink_cursor: touch-link lookups resume from the last found link
+	REGISTER(VScriptNetDataSpawn);      // REGISTER SERVER ONLY! [NETDATA] owner spawns skip a net data entity that was not created
+	REGISTER(VQueuedPacketWait);        // REGISTER SERVER ONLY! net_queued_wait_precise: queued packet sender sleeps instead of spinning
 	REGISTER(VMapEntitySkipper);        // REGISTER SERVER ONLY! [MAP-SKIP] refuses crasher classes (prop_dynamic/info_target/...) baked into the.bsp LUMP_ENTITIES during MapEntity_ParseEntity -- unreachable by VPK strip / script BlockMapEntityParseCreationOf
 	REGISTER(VGibFinderGuard);          // REGISTER SERVER ONLY! [GIB-FINDERS]/[GIB-GUARD] resolve gibModels finders + fail-closed HasGibModel / gib-spawn
 	REGISTER(VScriptRemoteS2CBridge);   // REGISTER SERVER ONLY! [BRIDGE-S2C-SR] hooks the shared dedi Remote_CallFunction_NonReplay/_Replay/_UI impl and forwards name-carried S->C remote calls to the S21 client on the Bridge S2C ScriptRemote lane (bridge_s2c_scriptremote, default on)
 	REGISTER(VExtendedRangeUse);        // REGISTER SERVER ONLY! [EXT-USE] injects CodeCallback_GetExtendedRangeUseEntitiesForPlayer results into the native use-candidate list (Alter remote deathbox + Void Nexus)
 	REGISTER(VJetDrive);                // REGISTER SERVER ONLY! [JETDRIVE] from-scratch port of Vantage's tactical recall-launch movement subsystem -- dedi has zero trace of it (Season 14+ content, confirmed absent from the whole binary via ), unlike the S21 client which has it natively..
+	REGISTER(VHoverVehicle);            // REGISTER SERVER ONLY! [HOVER] S21 hover vehicle (type 4) command step on the vehicle usercmd dispatch
+	REGISTER(VWeaponBodygroupEvents); // REGISTER SERVER ONLY! [BODYGROUP-SV] weapon bodygroup anim events also reach the weapon's viewmodel.
+	REGISTER(VGrapplePull);            // REGISTER SERVER ONLY! [GRAPPLE] attached-hook pull skips a freed anchor/owner instead of reading null.
 	REGISTER(VPlayerFov);               // REGISTER SERVER ONLY! [PLAYER-FOV] CPlayer.GetDefaultFOV native (settings fov * cl_fovScale userinfo)
 	REGISTER(VTrackEntity);             // REGISTER SERVER ONLY! [TRACK-ENT] ClearTrackEntitySettings detour so S21 camera sidecar resets with the dedi native
 	REGISTER(VPlayerLaunch);            // REGISTER SERVER ONLY! [PLAYER-LAUNCH] CheckJumpButton-gated ApplyPlayerLaunch parity inside FullWalkMove
@@ -626,18 +722,26 @@ REGISTER(VConnectPasswordGate);   // REGISTER SERVER ONLY! challenge-bind the co
 	REGISTER(VPlayerStance);            // REGISTER SERVER ONLY! [STANCE] instant stand/crouch helpers (leap start, drag revive)
 	REGISTER(VEntityScriptExt);         // REGISTER SERVER ONLY! [NEVER-CRUSH]/[DISSOLVE] S21 entity natives: never-crush pushes, velocity at point, Dissolve defaults
 	REGISTER(VBasePush);                // REGISTER SERVER ONLY! [BASE-PUSH] script base velocity that also carries a grounded player
+	REGISTER(VPartitionElementGuard);   // REGISTER SERVER ONLY! [PARTITION-GUARD] skip partition elements whose entity is gone (pusher search, trace lists)
 	REGISTER(VScriptMoverTraversal);     // REGISTER SERVER ONLY! [TRAV] CScriptMover non-physics traversal natives (Newcastle Mobile Shield)
 	REGISTER(VArmoredLeap);             // REGISTER SERVER ONLY! [AL-PHASE] Newcastle armored leap natives, phase machine and per-tick movement
 	REGISTER(VClassVarNatives);          // REGISTER SERVER ONLY! [CLASSVAR] replays Player_SetClassVar writes after each settings rebuild (legend change), matching the client sticky replay
 	REGISTER(VWeaponLastFireTime);      // REGISTER SERVER ONLY! update_player_last_fire_time on the dedi attack paths
 	REGISTER(VOffhandMeleeCancel);      // REGISTER SERVER ONLY! S21 offhand_cancelled_by_melee rule on the dedi melee test
+	REGISTER(VWeaponModsWire);           // REGISTER SERVER ONLY! [MOD-CMD] realtime weapon mod commands from S30 clients
+	REGISTER(VWeaponModsExt);            // REGISTER SERVER ONLY! [WEAPON-MODS] weapon files with more Mods than the engine slots
 	REGISTER(VOffhandJumpToggle);       // REGISTER SERVER ONLY! [OFFHAND-JUMP] S21 offhand_deactivate_on_jump_toggle_or_release select/holster on the server offhand frames
+	REGISTER(VTossPostLoop);           // REGISTER SERVER ONLY! toss_has_post_loop: post-toss loop state for S30 clients
+	REGISTER(VPredServerEvents);       // REGISTER SERVER ONLY! script ViewPunch as predicted server events for S30 clients
+	REGISTER(VEntityCensus);           // REGISTER SERVER ONLY! sv_entity_census: edict usage by class
 	REGISTER(VWeaponRegen);             // REGISTER SERVER ONLY! S21 regen_ammo_forced_delay on the server clip regen
 	REGISTER(VJetpackBridge);           // REGISTER SERVER ONLY! [JETPACK] S21 jetpack flight model on the dedi half (check/apply/meter detours, post-effect drag and gravity)
 	REGISTER(VMissileExpandContract);   // REGISTER SERVER ONLY! [MISSILE-EC] S21 expand-contract missile path, wiggle, grace period and grid target natives
 	REGISTER(VInfiniteAmmoDedi);        // REGISTER SERVER ONLY! [INF-AMMO] InfiniteAmmoState enforcement on the dedi native ammo paths; patterns are r5apex_ds-only (client twin left unhooked)
+	REGISTER(VWeaponKVS21Ext);          // REGISTER SERVER ONLY! [WPNKV-S21] parse weapon ext keys when the engine loads the weapon file
 	REGISTER(VWeaponAmmoPoolMod);       // REGISTER SERVER ONLY! [ALT-AMMO] per-entity WeaponInfo clone so a mod can override ammo_pool_type (field sits outside the dedi 0x1150 moddable block)
 	REGISTER(VConsumableInvBridge);     // REGISTER SERVER ONLY! [CONSUMABLEINV-FULL] u16 type shadow for m_consumableInventory (dedi u8 type truncates loot idx>=256)
+	REGISTER(VBoneFollower);            // REGISTER SERVER ONLY! [BONE-FOLLOWER] follower-prop owner lookup; mantles on a follower anchor to its prop
 	REGISTER(VMantleBoostBridge);       // REGISTER SERVER ONLY! [MANTLE-BOOST] mantle-exit boost: one TraversalMove detour -- pre-orig sweet-spot, post-orig finish boost + forced Jump
 	REGISTER(VMantleBoostVmProbe);      // REGISTER SERVER ONLY! [MB-VM] sprint start/stop trace around a mantle boost (sdk_mantle_boost_vm_probe)
 	REGISTER(VMantleBoostAnimServer);   // REGISTER SERVER ONLY! [MB-ANIM] ACT_MP_MANTLE_BOOST_AIR selection in CMultiPlayerAnimState::CalcMainActivity
@@ -650,22 +754,36 @@ REGISTER(VConnectPasswordGate);   // REGISTER SERVER ONLY! challenge-bind the co
 	REGISTER(VProjectileTrailTE);       // REGISTER SERVER ONLY! [TRAIL-TE] trail temp entity sent when the S21 _3p trail key is set (close-range enemy tracers)
 	REGISTER(VRealmAdopt);              // REGISTER SERVER ONLY! [REALM-ADOPT] all-realms script entities adopt owner/parent realms; realm-filtered world FX
 	REGISTER(VHolsterReselect);         // REGISTER SERVER ONLY! [HOLSTER-RESEL] holstered 0xFD + leftover activeWeapons must still write m_selectedWeapons
+	REGISTER(VMantleLedgeRetry);        // REGISTER SERVER ONLY! [MANTLE-LEDGE] second floor trace of the mantle ledge check on steep lips
+	REGISTER(VMovementGateParity);      // REGISTER SERVER ONLY! [MOVE-GATE] S30 dev-only movement convar defaults (crouched mantles off, OBB standable)
 	REGISTER(VZiplineExitParity);       // REGISTER SERVER ONLY! [ZIP-EXIT] auto-detach exit-velocity rewrite (client rope clamp + vertical magnitude) so both engines leave the rope with the same velocity
+	REGISTER(VZiplineRopeCadence);      // REGISTER SERVER ONLY! [ZIP-ROPE] undriven zipline ropes step at 0.05 s under a faster tick
+	REGISTER(VWeaponDisableFlags);      // REGISTER SERVER ONLY! [WDF] utility hand in the weapon disable mask (S30 client values)
+	REGISTER(VTitanOffhandSwitch);      // REGISTER SERVER ONLY! [TITAN-OFFHAND] titans may switch to fire_mode "offhand" weapons
+	REGISTER(VPassives);                // REGISTER SERVER ONLY! 320 passives (sidecar above 127)
 	REGISTER(VMeleeActivityTraceServer);   // REGISTER SERVER ONLY! [MELEE-ACT] bridge_melee_trace: melee custom-activity lifetime, diffed against the client twin
 	REGISTER(VMeleeLungeProbeServer);   // REGISTER SERVER ONLY! [LUNGE-PROBE] bridge_melee_lunge_probe: melee-lunge overspeed-clamp cap value, diffed against the client twin
+	REGISTER(VGrappleAnimProbe);         // REGISTER SERVER ONLY! [GRAPPLE-ANIM] bridge_grapple_anim_probe: grapple fire/detach viewmodel-anim gate
 	REGISTER(VAllianceCompat);          // REGISTER SERVER! FreeDM/Control alliance matrix + IsEnemyTeam detour (SetTeamIsInAlliance native)
 	REGISTER(VDeathFieldSystem);        // REGISTER SERVER! SetDeathFieldParams hook + g_pWorldEntity resolve for realm rings
-	REGISTER(VSlideSuperJumpBridge);    // REGISTER SERVER ONLY! [SSJ] slide super-jump twin (boosted_slide_jump mod): airborne second press within 0.3s of a slide-jump gets sqrt(2gh) on the dedi Jump detour
+	REGISTER(VSlidePhysics);            // REGISTER SERVER ONLY! [SLIDE-PARITY] slideGravityScale/Uphill/Downhill on the StartGravity slope push and slideAccelForward/SideFrac on the sliding Accelerate (code caves)
+	REGISTER(VSlideSuperJumpBridge);    // REGISTER SERVER ONLY! [SSJ] slide super-jump twin (player_slideSuperJump* settings): airborne second press after a slide-jump sets vz = sqrt(2g*slideSuperJumpHeight) on the dedi Jump detour
 	REGISTER(VGrenadeSpawnOrigin);      // REGISTER SERVER ONLY! [GRENADE-SPAWN] FireWeaponGrenade creates the projectile at the requested position instead of sweeping it from the owner eye
-	REGISTER(VSlideGateLaunch);         // REGISTER SERVER ONLY! [SLIDEGATE] Nitro Gate launch: velocity along travel + native TryBeginSlide on the next FullWalkMove (Player.ApplySlideGateLaunch)
+	REGISTER(VProjectileCreate);       // REGISTER SERVER ONLY! [PROJ-CREATE] script FireWeaponGrenade/FireWeaponMissile return null while the edict reserve is low (the create helpers deref a failed create)
+	REGISTER(VProjectileGravityFlight); // REGISTER SERVER ONLY! [GRAV-FLIGHT] staged projectile gravity + air friction (projectile_gravity_scale_2/_final, projectile_air_friction*) on PhysicsAddGravityMove
+	REGISTER(VParticleCreateGuard);    // REGISTER SERVER ONLY! [FX] StartParticleEffectOnEntityWithPos_ReturnEntity null create -> script error like its sibling, not a null deref
+	REGISTER(VWeaponAnimEventExt);      // REGISTER SERVER ONLY! [ANIMEVENT-EXT] weapon animation events missing from the dedi event list (glide activation)
+	REGISTER(VSlideGateLaunch);         // REGISTER SERVER ONLY! [SLIDEGATE] Nitro Gate launch: TT_SLIDE_GATE trigger pass, velocity along travel + native TryBeginSlide
 	REGISTER(VDodgeRules);              // REGISTER SERVER ONLY! [DODGE] airborne dodge rules + ducked dodge on the dedi Jump detour (client twin in game/client/dodge_rules.cpp)
 	REGISTER(VMovementAbilityInput);    // REGISTER SERVER ONLY! [MOVE-ABILITY] airborne Jump actions answer IN_DODGE, ground jump IN_JUMP (client twin in game/client/movement_ability_input.cpp)
 	REGISTER(VTitanGate);               // REGISTER SERVER ONLY! [TITAN] general-class field behind the titan early-out of the pilot movement overrides (client twin in game/client/titan_gate.cpp)
+	REGISTER(VAISettingsMods);          // REGISTER SERVER ONLY! [AI-SETTINGS] mod "AISettings" rows appended after the stock aisettings rows (client twin in core_s30/aisettings_mods_s30.cpp)
 	REGISTER(VTapStrafeBridge);         // REGISTER SERVER ONLY! [TAPSTRAFE] Gap B: from-scratch port of 's "jump grace"/tap-strafe (lurch) assist -- dedi has zero trace of the mechanic (confirmed via convar-string sweep, only 2 leftover ConVar-registration stubs survive). ONE detour on CGameMovement::FullWalkMove, airborne-gated, mantle_boost_disables_tap_strafes-gated via MantleBoost_ShouldSuppressTapStrafe. See tapstrafe.h.
 	REGISTER(VWallClimb);               // REGISTER SERVER ONLY! [WALLCLIMB] remap S21-layout wallrun/climb finders + bind disable_wall_run. Tap sampled from VJetDrive FullWalkMove.
 	REGISTER(VWallLaunch);              // REGISTER SERVER ONLY! [WALL-LAUNCH] Sparrow climb high jump + edge air; twin: VWallLaunchClient.
 	REGISTER(VSlopeLaunch);             // REGISTER SERVER ONLY! [SLOPE-LAUNCH] Source ramp launch off sloped floors (sv_slope_launch); twin: VSlopeLaunchClient.
 	REGISTER(VSourcePush);             // REGISTER SERVER ONLY! [SOURCE-PUSH] predicted Source trigger_push volumes (script-registered); twin: VSourcePushClient.
+	REGISTER(VMoveAccelOrder);          // REGISTER SERVER ONLY! [MOVE-ACCEL] S30 ground-move order: friction before the acceleration lookup.
 	REGISTER(VDoubleJumpPower);         // REGISTER SERVER ONLY! [DJ-POWER] Sparrow double-jump power drain/refill; twin: VDoubleJumpPowerClient.
 	REGISTER(VWeaponStockpileBonus);    // REGISTER SERVER ONLY! [STOCKPILE-BONUS] per-weapon ammo_stockpile_max raise (Sparrow Bocek arrows).
 	REGISTER(VTriggerSlipDiag);         // REGISTER SERVER ONLY! [SLIP-TOUCH]/[SLIP-END]/[SLIP-FORCE] enter/leave/force diag for CTriggerSlip (promoted CTriggerSlipSphere). sdk_slip_diag 0/1/2. StartTouch EndTouch FullWalkMove.
@@ -695,8 +813,10 @@ REGISTER(VConnectPasswordGate);   // REGISTER SERVER ONLY! challenge-bind the co
 	REGISTER(VCamoSkinsCap);      // raise hardcoded 512-entry cap on camo-skins pad rpaks
 	REGISTER(VLayoutCacheGrow);   // grow s_settingsLayoutRuntimeData hash table 64 -> 128 slots
 	REGISTER(VStringTableGrow);   // raise SettingsAssets network string table max entries
+	REGISTER(VWeaponTypeGrow);    // precached weapon type cap 255 -> 511
 	REGISTER(VEngineSoftWarnings); // NOP Unrecognized-entry logger CALL (both parser clones)
 	REGISTER(VSignonBufferGrow);  // grow SignonInfo bf_write static buffer past stock 0xC0000 cap
+	REGISTER(VPluginEntities);    // plugin ent_set_health
 	REGISTER(VSettingsDiskS21);   // synthesize settings (stgs) assets from platform/settings/**/*.json
 
 	REGISTER(VStryder);
@@ -712,6 +832,7 @@ REGISTER(VConnectPasswordGate);   // REGISTER SERVER ONLY! challenge-bind the co
 	REGISTER(VSys_Utils);
 	REGISTER(VEngine);
 	REGISTER(VEngineTrace);
+	REGISTER(VWorldExtent);
 	REGISTER(VModelInfo);
 
 	REGISTER(VTraceInit);
@@ -722,6 +843,7 @@ REGISTER(VConnectPasswordGate);   // REGISTER SERVER ONLY! challenge-bind the co
 	REGISTER(VModelLoader);
 	REGISTER(VCmd);
 	REGISTER(VNet);
+	REGISTER(VNetCmdTokenize);        // CCommand::Tokenize: refuse tokens with no room left in the argv buffer
 	REGISTER(VSplitPacketRecvClamp);
 	REGISTER(VNetChan);
 	REGISTER(VNetworkStringTableContainer);
@@ -742,6 +864,7 @@ REGISTER(VConnectPasswordGate);   // REGISTER SERVER ONLY! challenge-bind the co
 	REGISTER(VScriptServer);
 	REGISTER(VScriptConVarGuard);
 	REGISTER(VScriptWraps);
+	REGISTER(VScriptCompilerLimits);
 
 	// Squirrel
 	REGISTER(VSquirrelAPI);
@@ -761,6 +884,7 @@ REGISTER(VConnectPasswordGate);   // REGISTER SERVER ONLY! challenge-bind the co
 	REGISTER(VBlastPattern);
 	REGISTER(VPersistenceExt);        // must run before pdef parse
 	REGISTER(VPersistenceBaseVarOverflow); // heap-back baseStruct items past 180
+	REGISTER(VPersistenceModFlavors);
 	REGISTER(VWeaponModNamesExt);
 	REGISTER(VWeaponLegendaryExt);    // raise legendary-skin slot cap 8 -> 32
 	REGISTER(VWeaponCustomActC2SXlat); // translate usercmd weaponCustomActivity S21->dedi before server-side StartCustomActivity
@@ -773,11 +897,20 @@ REGISTER(VConnectPasswordGate);   // REGISTER SERVER ONLY! challenge-bind the co
 	// In shared code, but weapon bolt is SERVER only.
 	REGISTER(V_Weapon_Bolt);
 	REGISTER(VBridgeCmdSeed); // bridge_cmd_seed_parity: usercmd RNG-seed parity with the S21 client (view-kick jitter / pellet scatter) --
+	REGISTER(VRecoilPracticeServer);
+	REGISTER(VAimTRecord); // REGISTER SERVER ONLY! aim trainer run record: ScriptDamageInfo class tag
+#if defined(SDK_WIP)
+	REGISTER(VVehiclePack); // REGISTER SERVER ONLY! vehicles as pushers: SetPusher + SimplePushOtherEntities
+#endif // SDK_WIP
 	REGISTER(VBridgeZoomGate); // ADS-reload + air-spread parity (bridge_ads_reload_parity / bridge_spread_air_priority)
+	REGISTER(VBridgeSpreadParity);
 	REGISTER(VBridgeEquipGate); // bridge_equip_gate: full dedi ACT_MP_EQUIP_* block for IsPlaying3pEquipActivity so pistol/rocket same-class switches match S21
 	REGISTER(VBridgeDeployGate); // first-raise DRAWFIRST before the dedi sprint DRAW_TO_SPRINT skip (ground pickup while running)
 	REGISTER(VPlayerDamageObstacle); // REGISTER SERVER ONLY! [OBSTACLE] cover-edge graze parity: drop bolt touches occluded from the victim's axis
 	REGISTER(VBoltHitsizeParity); // REGISTER SERVER ONLY! [HITSIZE] S21 bolt hit-size grow schedule (any-time gate, stage-1 floor, ordered stages)
+REGISTER(VNoclipS30Parity); // REGISTER SERVER ONLY! [NOCLIP-PARITY] S30 noclip move parity (FullNoClipMove -> shared S30NoClip_Step)
+REGISTER(VPropTraceCushion);
+	REGISTER(VSprintBoost);
 	REGISTER(VBoltRk4Shrink); // REGISTER SERVER ONLY! [RK4-SHRINK] bolt re-sim retries shrink the step by 0.7 like the S21 client
 
 	// Game/server
@@ -786,6 +919,7 @@ REGISTER(VConnectPasswordGate);   // REGISTER SERVER ONLY! challenge-bind the co
 	REGISTER(VRecast);
 	REGISTER(VServerGameDLL);
 	REGISTER(VDTExtend);              // native SendTable expansion -- hooks SendTable_Init (server-side); no-op until props registered
+	REGISTER(VWorldCoordProps);
 	REGISTER(VSNDCAllocHook);         // SNDC registration hooks -- AllocateInternalVar detour + category bound + scriptNetCategories expand
 	REGISTER(VScriptNetDataLimits);   // SNDC native layout patcher (vtable disp32 + SendProp.bss) -- ConVar sndc_native_layout
 	REGISTER(VMoveHelperServer);

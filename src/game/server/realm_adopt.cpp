@@ -22,6 +22,9 @@
 #include "vscript/languages/squirrel_re/include/squirrel.h"
 #include "game/server/util_server.h"
 #include "game/server/vscript_server_natives.h"
+#include "game/shared/sdk_entity_state.h"
+#include "engine/server/server.h"
+#include "engine/client/client.h"
 #include "realm_adopt.h"
 #include "weapon_realm_follow.h"
 
@@ -51,9 +54,18 @@ static bool (*v_TempEnt_SuppressEvents)(void* pSystem, void* pFilter) = nullptr;
 
 static thread_local uint64_t s_armedTempEntMask = 0;
 
+static void* RealmAdopt_LiveEntity(void* const p)
+{
+	if (!p)
+		return nullptr;
+	if (SDKEntityState_Resolve(SDKEntityState_GetHandle(p), ESide::Server) != p)
+		return nullptr;
+	return p;
+}
+
 uint64_t RealmAdopt_GetRealmsBitMask(const void* const pEntity)
 {
-	if (!pEntity)
+	if (!RealmAdopt_LiveEntity(const_cast<void*>(pEntity)))
 		return 0;
 	return *reinterpret_cast<const uint64_t*>(
 		reinterpret_cast<uintptr_t>(pEntity) + RA_ENT_OFF_REALMSBITMASK);
@@ -100,11 +112,12 @@ static SQRESULT Hook_Script_SetOwner(HSQUIRRELVM v)
 	void* pEntity = nullptr;
 	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pEntity)))
 		pEntity = nullptr;
-	void* const pOwner = ServerScript_EntityPtrFromStackIdx(v, 2);
+	void* const pOwner = RealmAdopt_LiveEntity(ServerScript_EntityPtrFromStackIdx(v, 2));
+	pEntity = RealmAdopt_LiveEntity(pEntity);
 
 	const SQRESULT result = v_Script_SetOwner(v);
 	if (result != SQ_ERROR)
-		RealmAdopt_FromSource(pEntity, pOwner, "owner");
+		RealmAdopt_FromSource(RealmAdopt_LiveEntity(pEntity), RealmAdopt_LiveEntity(pOwner), "owner");
 
 	return result;
 }
@@ -114,11 +127,12 @@ static SQRESULT Hook_Script_SetParent(HSQUIRRELVM v)
 	void* pEntity = nullptr;
 	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pEntity)))
 		pEntity = nullptr;
-	void* const pParent = ServerScript_EntityPtrFromStackIdx(v, 2);
+	void* const pParent = RealmAdopt_LiveEntity(ServerScript_EntityPtrFromStackIdx(v, 2));
+	pEntity = RealmAdopt_LiveEntity(pEntity);
 
 	const SQRESULT result = v_Script_SetParent(v);
 	if (result != SQ_ERROR)
-		RealmAdopt_FromSource(pEntity, pParent, "parent");
+		RealmAdopt_FromSource(RealmAdopt_LiveEntity(pEntity), RealmAdopt_LiveEntity(pParent), "parent");
 
 	return result;
 }
@@ -150,7 +164,13 @@ static bool Hook_TempEnt_SuppressEvents(void* const pSystem, void* const pFilter
 			for (int i = 0; i < nCount; ++i)
 			{
 				const int entIndex = *reinterpret_cast<const int*>(&pEntries[i]);
-				void* const pPlayer = UTIL_PlayerByIndex(entIndex);
+				void* pPlayer = nullptr;
+				if (g_pServer && entIndex >= 1 && entIndex <= MAX_PLAYERS)
+				{
+					const CClient* const pClient = g_pServer->GetClient(entIndex - 1);
+					if (pClient && pClient->IsActive())
+						pPlayer = UTIL_PlayerByIndex(pClient->GetHandle());
+				}
 				if (pPlayer && (RealmAdopt_GetRealmsBitMask(pPlayer) & mask) == 0)
 					continue;
 				pEntries[nKept++] = pEntries[i];

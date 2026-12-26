@@ -8,14 +8,16 @@
 
 #include "weapon_ammo_pool_mod.h"
 #include "akimbo.h"
+#include "weapon_mods_ext.h"
 #include "game/shared/weapon_legendary_ext.h"
 #include "public/tier1/sdk_parse.h"
+#include "pluginsystem/modsystem.h"
 
 #include <algorithm>
 #include <string>
 #include <vector>
 #include <unordered_map>
-#include <fstream>
+#include <sstream>
 #include <cstring>
 
 //-----------------------------------------------------------------------------
@@ -24,14 +26,13 @@
 // offsets and WeaponInfo allocation size differ; none of these numbers are valid
 // on that half.
 //-----------------------------------------------------------------------------
-static constexpr ptrdiff_t WEAPONX_OFF_MOD_BITS     = 0x157C; // u32 bit i = mod record i
+static constexpr ptrdiff_t WEAPONX_OFF_MOD_BITS     = 0x157C; // m_modBitfieldCurrent, read through WeaponModsExt_FileModActive
 static constexpr ptrdiff_t WEAPONX_OFF_WEAPON_INFO  = 0x15A8; // WeaponInfo*
 static constexpr ptrdiff_t WEAPONX_OFF_WEAPON_NAME  = 0x15B0; // char[0x41], set by PrecacheWeaponInfo
 
 // WeaponInfo layout (server)
 static constexpr ptrdiff_t WINFO_OFF_AMMO_POOL_TYPE = 0x268;  // i32 pool index
-static constexpr ptrdiff_t WINFO_OFF_MOD_COUNT      = 0x4550; // u32, <= 31
-static constexpr int       WINFO_MAX_MODS          = 31;
+static constexpr int       WEAPON_FILE_MAX_MODS    = WEAPON_MODS_FILE_WORDS * 32;
 
 //-----------------------------------------------------------------------------
 // ConVars
@@ -146,36 +147,20 @@ static AmmoPoolWeaponConfig_t ParseWeaponAmmoPoolMods(const std::string& weaponC
 		return cfg;
 	}
 
-	const char* searchPaths[] = {
-		"platform/scripts/weapons/"
-	};
-
-	std::ifstream file;
-	std::string lastPath;
-	for (const char* basePath : searchPaths)
+	std::string fileText;
+	if (!ModSystem_ReadWeaponFile(weaponClassName.c_str(), fileText))
 	{
-		lastPath = std::string(basePath) + weaponClassName + ".txt";
-		file.clear();
-		file.open(lastPath);
-		if (file.is_open())
-			break;
-	}
-
-	if (!file.is_open())
-	{
-		// Relative paths resolve against the process working directory, so a miss
-		// is a deployment question, not a "this weapon has no mods" answer. Staying
-		// silent here would make it indistinguishable from a clean parse that found
-		// nothing -- which is exactly the question asked when the feature is quiet.
+		// A miss is a deployment question, not a "this weapon has no mods" answer.
 		Warning(eDLL_T::SERVER,
-			"[ALT-AMMO] could not open weapon KV for '%s' (last tried '%s') -- "
+			"[ALT-AMMO] could not open weapon KV for '%s' (base or owning mod) -- "
 			"no ammo-pool overrides for it\n",
-			weaponClassName.c_str(), lastPath.c_str());
+			weaponClassName.c_str());
 		cfg.m_bDisabled = true;
 		cfg.m_bResolved = true;
 		return cfg;
 	}
 
+	std::istringstream file(fileText);
 	int depth = 0;
 	bool inMods = false;
 	int modsBaseDepth = -1;
@@ -217,7 +202,7 @@ static AmmoPoolWeaponConfig_t ParseWeaponAmmoPoolMods(const std::string& weaponC
 					}
 					else if (inMods && depth == modsBaseDepth + 1)
 					{
-						if (modCount < WINFO_MAX_MODS)
+						if (modCount < WEAPON_FILE_MAX_MODS)
 						{
 							currentModBit = modCount;
 							currentModName = pendingKey;
@@ -230,6 +215,20 @@ static AmmoPoolWeaponConfig_t ParseWeaponAmmoPoolMods(const std::string& weaponC
 							currentModBit = -1;
 							currentModDepth = -1;
 						}
+					}
+					else if (inMods && currentModBit >= 0 && depth == currentModDepth + 1)
+					{
+						// A block that holds blocks is not a mod on either engine.
+						for (size_t i = cfg.m_overrides.size(); i-- > 0;)
+						{
+							if (cfg.m_overrides[i].m_nModBit == currentModBit)
+								cfg.m_overrides.erase(cfg.m_overrides.begin() + i);
+						}
+						cfg.m_modNames.pop_back();
+						--modCount;
+						currentModBit = -1;
+						currentModDepth = -1;
+						currentModName.clear();
 					}
 					hasPendingBlockKey = false;
 				}
@@ -275,7 +274,6 @@ static AmmoPoolWeaponConfig_t ParseWeaponAmmoPoolMods(const std::string& weaponC
 		}
 	}
 
-	file.close();
 
 	cfg.m_nParsedModCount = modCount;
 	cfg.m_bResolved = true;
@@ -340,11 +338,10 @@ static AmmoPoolWeaponConfig_t* GetOrBuildConfig(void* pBase, void* pWeaponX)
 	else
 		cfg.m_bResolved = true;
 
-	// Order check: parsed Mods child count vs engine mod count at pInfo+0x4538.
+	// Order check: Mods blocks in the file vs the mods the server holds for the weapon.
 	if (!cfg.m_overrides.empty() && pBase)
 	{
-		const uint32_t engineModCount = *reinterpret_cast<const uint32_t*>(
-			reinterpret_cast<const char*>(pBase) + WINFO_OFF_MOD_COUNT);
+		const uint32_t engineModCount = static_cast<uint32_t>(WeaponModsExt_FileModCount(pBase));
 		if (static_cast<uint32_t>(cfg.m_nParsedModCount) != engineModCount)
 		{
 			Warning(eDLL_T::SERVER,
@@ -365,8 +362,7 @@ static AmmoPoolWeaponConfig_t* GetOrBuildConfig(void* pBase, void* pWeaponX)
 	if (bridge_weapon_alt_ammo_pool_log.GetBool())
 	{
 		const uint32_t engineModCount = pBase
-			? *reinterpret_cast<const uint32_t*>(
-				reinterpret_cast<const char*>(pBase) + WINFO_OFF_MOD_COUNT)
+			? static_cast<uint32_t>(WeaponModsExt_FileModCount(pBase))
 			: 0u;
 		Msg(eDLL_T::SERVER,
 			"[ALT-AMMO] config '%s' base=%p fileMods=%d engineMods=%u overrides=%zu basePool=%d%s\n",
@@ -477,9 +473,9 @@ static void WeaponAmmoPoolMod_Fixup(void* pWeaponX)
 	int nWinningBit = -1;
 	for (const AmmoPoolModOverride_t& ov : pCfg->m_overrides)
 	{
-		if (ov.m_nModBit < 0 || ov.m_nModBit >= 32)
+		if (ov.m_nModBit < 0)
 			continue;
-		if (modBits & (1u << ov.m_nModBit))
+		if (WeaponModsExt_FileModActive(pBase, modBits, ov.m_nModBit))
 		{
 			if (ov.m_nModBit >= nWinningBit)
 			{
@@ -526,9 +522,9 @@ static void WeaponAmmoPoolMod_Fixup(void* pWeaponX)
 			char szMods[512];
 			szMods[0] = '\0';
 			size_t used = 0;
-			for (int i = 0; i < pCfg->m_nParsedModCount && i < 32; ++i)
+			for (int i = 0; i < pCfg->m_nParsedModCount; ++i)
 			{
-				if (!(modBits & (1u << i)))
+				if (!WeaponModsExt_FileModActive(pBase, modBits, i))
 					continue;
 				const char* nm = (i < static_cast<int>(pCfg->m_modNames.size()))
 					? pCfg->m_modNames[i].c_str()
@@ -567,7 +563,9 @@ static int64_t __fastcall Hook_CWeaponX_RecalcModdedSettings(void* pWeaponX)
 	uint32_t* const pCurrent = reinterpret_cast<uint32_t*>(
 		reinterpret_cast<uint8_t*>(pWeaponX) + kWeaponModBitfieldCurrentOffset);
 	const uint32_t current = *pCurrent;
-	const uint32_t masked = current & ~disabled;
+	const uint32_t masked = disabled
+		? WeaponModsExt_MaskMinus(*reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(pWeaponX) + WEAPONX_OFF_WEAPON_INFO), current, disabled)
+		: current;
 	if (masked != current)
 		*pCurrent = masked;
 

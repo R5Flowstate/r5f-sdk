@@ -239,6 +239,12 @@ SQRESULT Script_SetGlobalNonRewindNetBool(HSQUIRRELVM v)
 
 	if (EntitySetBool(name, value != 0))
 	{
+		if (EnsureVarSlot(name))
+		{
+			NonRewindVar_t& var = s_nonRewindVars[name];
+			var.type = NonRewindVar_t::BOOL;
+			var.bVal = (value != 0);
+		}
 		if (newVal != oldVal)
 			SNDC_QueueDeferredCallback(name, oldVal, newVal);
 		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
@@ -274,7 +280,12 @@ SQRESULT Script_SetGlobalNonRewindNetInt(HSQUIRRELVM v)
 
 	if (EntitySetInt(name, static_cast<int>(value)))
 	{
-		// Entity path succeeded. Fire callback if value changed.
+		if (EnsureVarSlot(name))
+		{
+			NonRewindVar_t& var = s_nonRewindVars[name];
+			var.type = NonRewindVar_t::INT;
+			var.iVal = static_cast<int>(value);
+		}
 		if (static_cast<int32_t>(value) != oldVal)
 			SNDC_QueueDeferredCallback(name, oldVal, static_cast<int32_t>(value));
 		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
@@ -315,6 +326,12 @@ SQRESULT Script_SetGlobalNonRewindNetFloat(HSQUIRRELVM v)
 
 	if (EntitySetFloat(name, newF))
 	{
+		if (EnsureVarSlot(name))
+		{
+			NonRewindVar_t& var = s_nonRewindVars[name];
+			var.type = NonRewindVar_t::FLOAT;
+			var.fVal = newF;
+		}
 		if (newF != oldF)
 			SNDC_QueueDeferredCallback(name, FloatBitsToInt(oldF), FloatBitsToInt(newF));
 		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
@@ -350,6 +367,12 @@ SQRESULT Script_SetGlobalNonRewindNetTime(HSQUIRRELVM v)
 
 	if (EntitySetFloat(name, newF))
 	{
+		if (EnsureVarSlot(name))
+		{
+			NonRewindVar_t& var = s_nonRewindVars[name];
+			var.type = NonRewindVar_t::TIME;
+			var.fVal = newF;
+		}
 		if (newF != oldF)
 			SNDC_QueueDeferredCallback(name, FloatBitsToInt(oldF), FloatBitsToInt(newF));
 		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
@@ -371,6 +394,27 @@ SQRESULT Script_SetGlobalNonRewindNetTime(HSQUIRRELVM v)
 //-----------------------------------------------------------------------------
 // Getters
 //-----------------------------------------------------------------------------
+// Reads before the entity exists and before any write return the registered default.
+static int RegisteredDefaultInt(const char* name)
+{
+#ifndef CLIENT_DLL
+	const ScriptNetDataVar_t* const pVar = ScriptNetData_FindRegisteredVar(name, SNDC_GLOBAL_NON_REWIND);
+	return pVar ? pVar->iDefault : 0;
+#else
+	return 0;
+#endif
+}
+
+static float RegisteredDefaultFloat(const char* name)
+{
+#ifndef CLIENT_DLL
+	const ScriptNetDataVar_t* const pVar = ScriptNetData_FindRegisteredVar(name, SNDC_GLOBAL_NON_REWIND);
+	return pVar ? pVar->flDefault : 0.0f;
+#else
+	return 0.0f;
+#endif
+}
+
 SQRESULT Script_GetGlobalNonRewindNetBool(HSQUIRRELVM v)
 {
 	const SQChar* name = nullptr;
@@ -388,7 +432,7 @@ SQRESULT Script_GetGlobalNonRewindNetBool(HSQUIRRELVM v)
 	if (it != s_nonRewindVars.end() && it->second.type == NonRewindVar_t::BOOL)
 		sq_pushbool(v, it->second.bVal);
 	else
-		sq_pushbool(v, false);
+		sq_pushbool(v, RegisteredDefaultInt(name) != 0);
 
 	SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 }
@@ -410,7 +454,7 @@ SQRESULT Script_GetGlobalNonRewindNetInt(HSQUIRRELVM v)
 	if (it != s_nonRewindVars.end() && it->second.type == NonRewindVar_t::INT)
 		sq_pushinteger(v, it->second.iVal);
 	else
-		sq_pushinteger(v, 0);
+		sq_pushinteger(v, RegisteredDefaultInt(name));
 
 	SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 }
@@ -432,7 +476,7 @@ SQRESULT Script_GetGlobalNonRewindNetFloat(HSQUIRRELVM v)
 	if (it != s_nonRewindVars.end() && it->second.type == NonRewindVar_t::FLOAT)
 		sq_pushfloat(v, it->second.fVal);
 	else
-		sq_pushfloat(v, 0.0f);
+		sq_pushfloat(v, RegisteredDefaultFloat(name));
 
 	SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 }
@@ -454,7 +498,7 @@ SQRESULT Script_GetGlobalNonRewindNetTime(HSQUIRRELVM v)
 	if (it != s_nonRewindVars.end() && it->second.type == NonRewindVar_t::TIME)
 		sq_pushfloat(v, it->second.fVal);
 	else
-		sq_pushfloat(v, 0.0f);
+		sq_pushfloat(v, RegisteredDefaultFloat(name));
 
 	SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 }
@@ -636,6 +680,41 @@ SQRESULT Script_SetNonRewindMusicPack(HSQUIRRELVM v)
 }
 
 #ifndef CLIENT_DLL
+//-----------------------------------------------------------------------------
+// Purpose: the engine's entity init only knows the five stock categories, so the entity
+// starts with SNDC_GLOBAL's defaults in every array; replace them with this category's own.
+//-----------------------------------------------------------------------------
+void GlobalNonRewind_ApplyRegisteredDefaults()
+{
+	if (!g_pScriptNetDataNonRewindEnt)
+		return;
+
+	uint8_t* const pEnt = reinterpret_cast<uint8_t*>(g_pScriptNetDataNonRewindEnt);
+	memset(pEnt + ENT_OFFSET_BOOLS, 0, ENT_OFFSET_ENTITIES - ENT_OFFSET_BOOLS);
+
+	int applied = 0;
+	for (const ScriptNetDataVar_t& var : ScriptNetData_GetRegisteredVars())
+	{
+		if (var.nCategory != SNDC_GLOBAL_NON_REWIND)
+			continue;
+
+		bool ok = false;
+		switch (var.nType)
+		{
+		case SNVT_BOOL:                  ok = EntitySetBool(var.name.c_str(), var.iDefault != 0); break;
+		case SNVT_INT:
+		case SNVT_UNSIGNED_INT:
+		case SNVT_BIG_INT:               ok = EntitySetInt(var.name.c_str(), var.iDefault); break;
+		case SNVT_TIME:
+		case SNVT_FLOAT_RANGE_OVER_TIME: ok = EntitySetFloat(var.name.c_str(), var.flDefault); break;
+		default: break;
+		}
+		applied += ok ? 1 : 0;
+	}
+
+	DevMsg(eDLL_T::SERVER, "[GNR-DEFAULTS] %d registered default(s) written to the non-rewind entity\n", applied);
+}
+
 //-----------------------------------------------------------------------------
 // Purpose: mode init scripts write before the entity exists; reads prefer the entity
 //-----------------------------------------------------------------------------

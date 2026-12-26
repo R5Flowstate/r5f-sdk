@@ -42,6 +42,8 @@ public:
 	netadr_t* GetNetAddress(void) { return &m_Address; }
 
 protected:
+	virtual void DropAcceptedSockets(void);
+
 	CSocketCreator m_Socket;
 	netadr_t m_Address;
 	CryptoKey_t m_NetKey;

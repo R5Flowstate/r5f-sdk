@@ -1,0 +1,402 @@
+{
+ "Flowstate_AddCallback_OnChatMessage": {
+  "example": "void function Filter( FlowstateChatMessage msg )\n{\n\tif ( msg.text == \"badword\" )\n\t\tmsg.blocked = true\n}\n\nFlowstate_AddCallback_OnChatMessage( Filter )",
+  "note": "Adds a server chat filter callback. Callbacks run in registration order and see earlier edits; set msg.blocked to stop delivery and msg.text to edit. Text is rechecked after the chain."
+ },
+ "Flowstate_AddCallback_OnChatMessageReceived": {
+  "example": "void function OnChat( FlowstateClientChatMessage msg )\n{\n\tif ( msg.text == \"spam\" )\n\t\tmsg.blocked = true\n}\n\nFlowstate_AddCallback_OnChatMessageReceived( OnChat )",
+  "note": "Adds a CLIENT chat receive callback for SayText, ChatBuilder and Hud chat lines. Edit msg.text or set msg.blocked; admin messages are readable but their text and block flag are discarded. Callbacks run on the main thread."
+ },
+ "Flowstate_AddCallback_OnClientCommand": {
+  "example": "void function OnCmd( entity player, array<string> args )\n{\n\tif ( args.len() > 0 && args[0] == \"noclip\" )\n\t\tprintt( \"noclip from \" + string( player ) )\n}\n\nFlowstate_AddCallback_OnClientCommand( OnCmd )",
+  "note": "Adds a server observer for client console commands. It runs before the stock handler, gets a fresh copy of the arguments with the command name first, skips bridge-internal commands, and does not consume the command."
+ },
+ "Flowstate_AddCallback_OnModSettingChanged": {
+  "example": "void function OnChanged( string value )\n{\n\tprintt( \"setting is now \" + value )\n}\n\nFlowstate_AddCallback_OnModSettingChanged( \"mymod_enabled\", OnChanged )",
+  "note": "Watches one mod-owned ConVar on the CLIENT or UI and calls the callback with its new string value when it changes, including from the console. Implementation polls watched names every 0.5 s."
+ },
+ "Flowstate_AddChatCommand": {
+  "example": "void function OnStats( entity player, array<string> args )\n{\n\tFlowstate_ChatPrint( player, \"Stats: 0 deaths\" )\n}\n\nFlowstate_AddChatCommand( \"stats\", OnStats, \"Show your stats\" )",
+  "note": "Registers a !name chat command on the server. The name is lowercase [a-z][a-z0-9_]{2,31}; !help is built in when commands exist. The callback gets the sender and the arguments after the command name."
+ },
+ "Flowstate_AddConCommand": {
+  "example": "void function OnPing( array<string> args )\n{\n\tprintt( \"pong \" + string( args.len() ) )\n}\n\nFlowstate_AddConCommand( \"mymod_ping\", OnPing, \"Print pong\" )",
+  "note": "Registers a real console command in the current VM. The name is [a-z][a-z0-9_]{2,63}; protected, engine and duplicate names are refused. The callback receives the arguments after the command name and runs on the main thread."
+ },
+ "Flowstate_AddCustomScoreEventMessage": {
+  "example": "Flowstate_AddCustomScoreEventMessage( \"ROUND WON\", 3.0 )",
+  "note": "CLIENT: queues a Lockdown-style score splash message for eventText. Multiple messages stack."
+ },
+ "Flowstate_Afk_Init": {
+  "example": "Flowstate_Afk_Init()",
+  "note": "SERVER: reads the anti-AFK playlist vars (warn, grace, interval, kick enable, thread enable) into file state and logs once."
+ },
+ "Flowstate_AutoChangeLevelRounds": {
+  "example": "int rounds = Flowstate_AutoChangeLevelRounds()",
+  "note": "Returns the flowstateRoundsBeforeChangeLevel playlist value, default 2."
+ },
+ "Flowstate_CancelPoll": {
+  "example": "Flowstate_CancelPoll( player, pollId )",
+  "note": "Cancels the player's live poll when pollId matches it. The player's callback is not called."
+ },
+ "Flowstate_ChatBroadcast": {
+  "example": "Flowstate_ChatBroadcast( \"Round starting in 10 seconds.\" )",
+  "note": "Sends one message to every connected player's chat. Text splits over 64-byte segments on character boundaries; S30 chat renders plain text."
+ },
+ "Flowstate_ChatPrint": {
+  "example": "Flowstate_ChatPrint( player, \"Welcome to the server.\" )",
+  "note": "Sends one message to a player's chat. Text splits over 64-byte segments on character boundaries; colour is accepted but S30 chat renders plain text. Returns false for a bad player or text."
+ },
+ "Flowstate_ChatSendAs": {
+  "example": "Flowstate_ChatSendAs( sender, \"Supply drop incoming!\", true )",
+  "note": "Sends a chat line as if another entity said it, through the normal recipient rules (team, dead, comms bans). Hooks do not run again. Bots may be the sender. Returns false on bad input."
+ },
+ "Flowstate_ChatWrite": {
+  "example": "Flowstate_ChatWrite( \"Local notice\" )",
+  "note": "Writes a local chat line on the CLIENT. S30 renders chat as plain text, so colour is not drawn; the function still accepts it."
+ },
+ "Flowstate_CheckForLv4MagazinesAndRefillAmmo": {
+  "example": "Flowstate_CheckForLv4MagazinesAndRefillAmmo( player )",
+  "note": "Stub in workarounds.gnut on S30: logs a warning and does nothing."
+ },
+ "Flowstate_CheckForMapTriggersRemoval": {
+  "example": "Flowstate_CheckForMapTriggersRemoval( false )",
+  "note": "SERVER once at load: removes trigger_hurt and trigger_out_of_bounds entities from custom maps (or all matching triggers when removeAll is true)."
+ },
+ "Flowstate_ClearStatusMessage": {
+  "example": "Flowstate_ClearStatusMessage( player, \"kills\" )",
+  "note": "Removes one named status item from a player's HUD, or all of them when id is empty."
+ },
+ "Flowstate_ClientPrint": {
+  "example": "Flowstate_ClientPrint( player, \"Loaded FlowstateSample\" )",
+  "note": "Prints one line to a player's client console. Text 512 bytes; rate limited per player."
+ },
+ "Flowstate_CreatePoll": {
+  "example": "void function OnVote( entity player, int option )\n{\n\tFlowstate_ChatPrint( player, \"Vote: \" + string( option ) )\n}\n\nint pollId = Flowstate_CreatePoll( player, \"Next map?\", [ \"Arena\", \"Range\" ], 15.0, OnVote )",
+  "note": "Starts a one-at-a-time poll on a player's HUD with 2 to 6 options (64 bytes each), question 128 and duration 0.5 to 60. Returns the poll id. The callback receives the 0-based option index, or -1 on timeout; a new poll or cancel replaces the old one."
+ },
+ "Flowstate_DecodeJSON": {
+  "example": "table t = Flowstate_DecodeJSON( \"{\\\"score\\\":7,\\\"name\\\":\\\"ace\\\"}\" )\nprintt( string( t[\"score\"] ) )",
+  "note": "Parses JSON text into a table. Returns an empty table when the text is invalid or the root is not an object; integers outside int32 become floats and the last duplicate key wins."
+ },
+ "Flowstate_DecodeJSONValue": {
+  "example": "var v = Flowstate_DecodeJSONValue( \"[1,2,3]\" )\nif ( typeof( v ) == \"array\" )\n\tprintt( \"items=\" + string( expect array( v ).len() ) )",
+  "note": "Parses any JSON value into a script value, or null on bad text. Integers outside int32 become floats."
+ },
+ "Flowstate_DoorsEnabled": {
+  "example": "if ( Flowstate_DoorsEnabled() )\n\tprintt( \"doors on\" )",
+  "note": "Returns the flowstateDoorsEnabled playlist bool, default false."
+ },
+ "Flowstate_EnableAutoChangeLevel": {
+  "example": "if ( Flowstate_EnableAutoChangeLevel() )\n\tprintt( \"auto map change on\" )",
+  "note": "Returns the flowstateAutoChangeLevelEnable playlist bool, default false."
+ },
+ "Flowstate_EncodeJSON": {
+  "example": "table doc = { name = \"ace\", score = 7 }\nstring text = Flowstate_EncodeJSON( doc )\nif ( text != \"\" )\n\tprintt( text )",
+  "note": "Encodes null, bool, int, float, string, array, table and vector as JSON text. Keys are sorted, 1.0 stays a float, non-finite floats become null, and any other type or depth over 32 returns an empty string."
+ },
+ "Flowstate_FetchToken": {
+  "example": "string ref = Flowstate_FetchToken( 4 )",
+  "note": "Looks up a registered localization ref by token id and returns it, or empty for id 0 or an unknown id."
+ },
+ "Flowstate_FetchTokenID": {
+  "example": "int token = Flowstate_FetchTokenID( \"#FS_ROUND_START\" )",
+  "note": "SERVER: returns the token id for a registered ref; 0 for an empty or unknown ref (unknown logs once)."
+ },
+ "Flowstate_FileIsFolder": {
+  "example": "if ( Flowstate_FileIsFolder( FLOWSTATE_MOD_ID, \"saves\" ) )\n\tprintt( \"folder present\" )",
+  "note": "True when the path in the mod file area is an existing folder."
+ },
+ "Flowstate_FileSize": {
+  "example": "int size = Flowstate_FileSize( FLOWSTATE_MOD_ID, \"state.json\" )\nif ( size >= 0 )\n\tprintt( \"bytes=\" + string( size ) )",
+  "note": "Size in bytes of a file in the mod file area, or -1 when missing or invalid."
+ },
+ "Flowstate_FileSpaceRemaining": {
+  "example": "printt( \"free=\" + string( Flowstate_FileSpaceRemaining( FLOWSTATE_MOD_ID ) ) )",
+  "note": "Bytes left of this mod's file quota, or -1 when the mod id is invalid."
+ },
+ "Flowstate_GetDissolveTime": {
+  "example": "float t = Flowstate_GetDissolveTime()",
+  "note": "Returns the dissolve_drops_time playlist float, default 7."
+ },
+ "Flowstate_GetMod": {
+  "example": "FlowstateModInfo ornull m = Flowstate_GetMod( \"R5Flowstate.FlowstateSample\" )\nif ( m != null )\n\tprintt( expect FlowstateModInfo( m ).version )",
+  "note": "Finds one installed mod by id, case-insensitive, or returns null when it is not installed."
+ },
+ "Flowstate_GetMods": {
+  "example": "foreach ( FlowstateModInfo m in Flowstate_GetMods() )\n{\n\tprintt( m.id + \" enabled=\" + string( m.enabled ) )\n}",
+  "note": "Returns every installed mod as FlowstateModInfo records, cached per VM until the installed-mod epoch changes."
+ },
+ "Flowstate_GetUserInfo": {
+  "example": "string name = Flowstate_GetUserInfo( player, \"name\", \"player\" )\nFlowstate_ChatPrint( player, \"Hello \" + name )",
+  "note": "Reads a replicated client ConVar value as text for a player. Secret keys (password, token, auth, key, secret and the convar guard list), bots and missing keys give defaultValue. The value is player-chosen text up to 256 bytes: treat it as untrusted."
+ },
+ "Flowstate_GetUserInfoBool": {
+  "example": "bool muted = Flowstate_GetUserInfoBool( player, \"cl_mute_all\", false )",
+  "note": "Reads a client ConVar as a bool (0/1/true/false); anything else gives defaultValue. Secret keys, bots and missing keys give defaultValue."
+ },
+ "Flowstate_GetUserInfoFloat": {
+  "example": "float fov = Flowstate_GetUserInfoFloat( player, \"fov\", 90.0 )",
+  "note": "Reads a client ConVar as a finite float; non-finite or unparseable text gives defaultValue. Secret keys, bots and missing keys give defaultValue."
+ },
+ "Flowstate_GetUserInfoInt": {
+  "example": "int sens = Flowstate_GetUserInfoInt( player, \"mouse_sensitivity\", 5 )",
+  "note": "Reads a client ConVar as an int; the full string must parse or defaultValue is returned. Secret keys, bots and missing keys give defaultValue."
+ },
+ "Flowstate_InitAFKThreadForPlayer": {
+  "example": "Flowstate_InitAFKThreadForPlayer( player )",
+  "note": "SERVER: attaches the anti-AFK callbacks and movement baseline for a valid non-admin player when AFK kick and the AFK thread are enabled."
+ },
+ "Flowstate_IsDedicated": {
+  "example": "if ( Flowstate_IsDedicated() )\n\tprintt( \"dedicated server\" )",
+  "note": "True when the SERVER VM is running in the dedicated server rather than a listen host."
+ },
+ "Flowstate_IsGame1v1Type": {
+  "example": "if ( Flowstate_IsGame1v1Type() )\n\tprintt( \"1v1 rules\" )",
+  "note": "True when the current playlist or active game mode is fs_1v1."
+ },
+ "Flowstate_IsLGDuels": {
+  "example": "if ( Flowstate_IsLGDuels() )\n\tprintt( \"LG duels\" )",
+  "note": "True when the current playlist name is fs_lgduels_1v1."
+ },
+ "Flowstate_IsModEnabled": {
+  "example": "if ( Flowstate_IsModEnabled( \"R5Flowstate.FlowstateSample\" ) )\n\tprintt( \"sample is on\" )",
+  "note": "True when the named mod is installed and enabled in this product's current session mask."
+ },
+ "Flowstate_IsMovementGym": {
+  "example": "if ( Flowstate_IsMovementGym() )\n\tprintt( \"movement gym\" )",
+  "note": "True when the current playlist name is fs_movementgym."
+ },
+ "Flowstate_LgDuels1v1_Init": {
+  "example": "Flowstate_LgDuels1v1_Init()",
+  "note": "SERVER init for the fs_lgduels_1v1 playlist: sets the spawn playlist and weapon settings."
+ },
+ "Flowstate_LoadJSONFile": {
+  "example": "table state = Flowstate_LoadJSONFile( FLOWSTATE_MOD_ID, \"state.json\" )\nif ( \"visits\" in state )\n\tif ( \"visits\" in state )\n\tprintt( \"visits=\" + string( state[\"visits\"] ) )",
+  "note": "Reads a JSON file from the mod file area and decodes it as a table. Returns an empty table when the file is missing or its root is not an object."
+ },
+ "Flowstate_ModSettings_AddButton": {
+  "example": "void function OnTest()\n{\n\tprintt( \"button pressed\" )\n}\n\nFlowstate_ModSettings_AddButton( \"R5Flowstate.FlowstateSample\", \"Test button\", OnTest )",
+  "note": "UI ModInit: adds a button row with a callback. Buttons never run on their own; the callback runs in try/catch only when the user presses the row."
+ },
+ "Flowstate_ModSettings_AddCategory": {
+  "example": "Flowstate_ModSettings_AddCategory( \"R5Flowstate.FlowstateSample\", \"General\" )",
+  "note": "UI ModInit: adds a category heading row before the settings that follow for that mod."
+ },
+ "Flowstate_ModSettings_AddColor": {
+  "example": "Flowstate_ModSettings_AddColor( \"R5Flowstate.FlowstateSample\", \"fs_sample_color\", \"Accent\" )",
+  "note": "UI ModInit: shows a mod-owned ConVar as three 0-255 sliders and a preview. The value is stored as r g b in that order."
+ },
+ "Flowstate_ModSettings_AddEnum": {
+  "example": "Flowstate_ModSettings_AddEnum( \"R5Flowstate.FlowstateSample\", \"fs_sample_mode\", \"Mode\", [ \"Fast\", \"Normal\", \"Slow\" ] )",
+  "note": "UI ModInit: shows a mod-owned ConVar as an enum row with 1 to 32 options of 48 bytes. The stored value is the option index."
+ },
+ "Flowstate_ModSettings_AddSlider": {
+  "example": "Flowstate_ModSettings_AddSlider( \"R5Flowstate.FlowstateSample\", \"fs_sample_rate\", \"Rate\", 0.0, 1.0, 0.1 )",
+  "note": "UI ModInit: shows a mod-owned ConVar as a slider with finite minValue < maxValue and step > 0. Values clamp and snap to the step."
+ },
+ "Flowstate_ModSettings_AddText": {
+  "example": "Flowstate_ModSettings_AddText( \"R5Flowstate.FlowstateSample\", \"fs_sample_announce\", \"Announcement\" )",
+  "note": "UI ModInit: shows a mod-owned ConVar as a text entry row. Quotes, control bytes and values over 512 bytes are refused."
+ },
+ "Flowstate_ModSettings_AddTitle": {
+  "example": "Flowstate_ModSettings_AddTitle( \"R5Flowstate.FlowstateSample\", \"Flowstate Sample\" )",
+  "note": "UI ModInit: sets the display title for a mod's settings page. Mod text, not localized unless it starts with #."
+ },
+ "Flowstate_ModSettings_AddToggle": {
+  "example": "Flowstate_ModSettings_AddToggle( \"R5Flowstate.FlowstateSample\", \"fs_sample_enabled\", \"Enabled\" )",
+  "note": "UI ModInit: shows a mod-owned ConVar as a toggle row. The ConVar must belong to modId or the call is refused and logged."
+ },
+ "Flowstate_ModSettings_GetModTitle": {
+  "example": "string title = Flowstate_ModSettings_GetModTitle( \"R5Flowstate.FlowstateSample\" )",
+  "note": "Returns the title registered with Flowstate_ModSettings_AddTitle, else the mod's name, else the id."
+ },
+ "Flowstate_ModSettings_HasAny": {
+  "example": "if ( Flowstate_ModSettings_HasAny() )\n\tprintt( \"mod settings available\" )",
+  "note": "True when any enabled mod has a declared setting record or the UI script registered a row. Used to decide whether the MODS tab is shown."
+ },
+ "Flowstate_ModSettings_RowsForMod": {
+  "example": "foreach ( FlowstateModSettingRow row in Flowstate_ModSettings_RowsForMod( \"R5Flowstate.FlowstateSample\" ) )\n\tprintt( row.conVar + \" \" + row.type )",
+  "note": "UI: returns the merged declared and script-registered rows for one mod, in display order."
+ },
+ "Flowstate_ModSettings_RunButton": {
+  "example": "Flowstate_ModSettings_RunButton( \"R5Flowstate.FlowstateSample:1\" )",
+  "note": "Runs the callback registered for a button row key. Called by the MODS settings page on click; wraps the callback in try/catch."
+ },
+ "Flowstate_MovementGym_ClassicMovement": {
+  "example": "bool classic = Flowstate_MovementGym_ClassicMovement()",
+  "note": "Returns the flowstate_MovementGym_ClassicMovement playlist bool, default false."
+ },
+ "Flowstate_MovementGym_ClassicMovement_AutoBHOP": {
+  "example": "bool bhop = Flowstate_MovementGym_ClassicMovement_AutoBHOP()",
+  "note": "Returns the flowstate_MovementGym_ClassicMovement_AutoBHOP playlist bool, default false."
+ },
+ "Flowstate_MovementGym_ClassicMovement_Type": {
+  "example": "int mode = Flowstate_MovementGym_ClassicMovement_Type()",
+  "note": "Returns the flowstate_MovementGym_ClassicMovement_Type playlist int, default 0."
+ },
+ "Flowstate_SaveJSONFile": {
+  "example": "table state = { visits = 3 }\nFlowstate_SaveJSONFile( FLOWSTATE_MOD_ID, \"state.json\", state )",
+  "note": "Encodes a value and writes it to the mod file area (same path rules and quota as ModFile_Write). Returns false on a bad value or refused path."
+ },
+ "Flowstate_SendAnnouncement": {
+  "example": "Flowstate_SendAnnouncement( player, \"Round 1\", \"Fight!\", <1, 0.8, 0.2>, 4.0 )",
+  "note": "Shows a stock announcement on one player's screen. Title 128 bytes, text 512, duration 0.5 to 60 finite, colour clamped. Rate limited 20 burst and 10 per second per player; bots and partial clients are skipped."
+ },
+ "Flowstate_SendInfoMessage": {
+  "example": "Flowstate_SendInfoMessage( player, \"You are spectating.\", 3.0 )",
+  "note": "Shows a short info line on one player's HUD. Text 512 bytes, duration 0.5 to 60 finite, rate limited per player."
+ },
+ "Flowstate_SendLargeMessage": {
+  "example": "Flowstate_SendLargeMessage( player, \"Winner\", \"Better luck next round.\", 8.0 )",
+  "note": "Shows a large title and body message on one player's HUD. Title 128 bytes, text 512, duration 0.5 to 60 finite, rate limited per player."
+ },
+ "Flowstate_SetStatusMessage": {
+  "example": "Flowstate_SetStatusMessage( player, \"kills\", \"Kills\", \"3\" )",
+  "note": "Creates or edits one named status item on a player's HUD. Id is [a-z0-9_]{1,32}; up to 16 items per player. An unchanged title and text is not resent."
+ },
+ "Flowstate_ShowRespawnTimeUI": {
+  "example": "Flowstate_ShowRespawnTimeUI( 15 )",
+  "note": "CLIENT remote callback for the 1v1 respawn timer (registered with a -1 to 1200 int range); the current build leaves the body empty."
+ },
+ "ModFile_Delete": {
+  "example": "ModFile_Delete( FLOWSTATE_MOD_ID, \"notes.txt\" )",
+  "note": "Deletes one file under the mod file area; false when missing or refused. Empty parent folders are removed up to the mod root."
+ },
+ "ModFile_Exists": {
+  "example": "if ( ModFile_Exists( FLOWSTATE_MOD_ID, \"notes.txt\" ) )\n\tprintt( \"present\" )",
+  "note": "True when the file exists under the mod file area."
+ },
+ "ModFile_List": {
+  "example": "array<string> names = ModFile_List( FLOWSTATE_MOD_ID, \"\" )",
+  "note": "Lists file and folder names directly under a folder path in the mod file area; empty on a missing or bad path."
+ },
+ "ModFile_Read": {
+  "example": "string text = ModFile_Read( FLOWSTATE_MOD_ID, \"notes.txt\" )",
+  "note": "Reads a file under platform/mod_data/<namespace>/ as text; empty string when missing, refused or over 4 MiB. Paths are validated and NUL is refused."
+ },
+ "ModFile_Write": {
+  "example": "bool ok = ModFile_Write( FLOWSTATE_MOD_ID, \"notes.txt\", \"hello\" )",
+  "note": "Writes text to a file under platform/mod_data/<namespace>/. Limits: 4 MiB per file, 256 files and 32 MiB per mod, and a 4 MiB burst budget refilling at 1 MiB/s."
+ },
+ "ModHttp_Body": {
+  "example": "string body = ModHttp_Body( FLOWSTATE_MOD_ID, req )",
+  "note": "Returns the response body for a finished request; empty when pending or failed."
+ },
+ "ModHttp_Free": {
+  "example": "ModHttp_Free( FLOWSTATE_MOD_ID, req )",
+  "note": "Releases a request result; results are also dropped when the VM ends."
+ },
+ "ModHttp_Get": {
+  "example": "void function OnBody( int status, string body )\n{\n\tprintt( \"status=\" + string( status ) )\n}\n\nModHttp_Get( FLOWSTATE_MOD_ID, \"https://api.example.com/score\", OnBody, 10.0 )",
+  "note": "Threaded GET helper: calls callback( status, body ) with 0 and empty on failure or timeout, and returns the request id or 0 on refused arguments. Never raises a server script error."
+ },
+ "ModHttp_Post": {
+  "example": "void function OnBody( int status, string body )\n{\n\tprintt( string( status ) )\n}\n\nModHttp_Post( FLOWSTATE_MOD_ID, \"https://api.example.com/score\", \"{\\\"v\\\":1}\", OnBody )",
+  "note": "Threaded POST helper with the same timeout and failure rules as ModHttp_Get; body is the request body, callback receives status and response text."
+ },
+ "ModHttp_Request": {
+  "example": "int req = ModHttp_Request( FLOWSTATE_MOD_ID, \"GET\", \"https://api.example.com/score\", \"\", \"\" )",
+  "note": "Starts an outbound HTTPS request to a host listed in mod.vdf HttpHosts. Returns a request id, or 0 when refused. Headers are one Name: value per line. Limits: 8 in flight and 30 per minute per mod."
+ },
+ "ModHttp_Status": {
+  "example": "int status = ModHttp_Status( FLOWSTATE_MOD_ID, req )",
+  "note": "Returns -1 while the request is pending, 0 on transport failure, else the HTTP status code."
+ },
+ "ModJson_AppendArray": {
+  "example": "ModJson_AppendArray( FLOWSTATE_MOD_ID, doc, \"grid\" )",
+  "note": "Appends an empty array to the array at a path (creating it as an array when absent); false on failure."
+ },
+ "ModJson_AppendBool": {
+  "example": "ModJson_AppendBool( FLOWSTATE_MOD_ID, doc, \"flags\", true )",
+  "note": "Appends a bool to the array at a path (creating it as an array when absent); false on a bad handle/path or non-array."
+ },
+ "ModJson_AppendFloat": {
+  "example": "ModJson_AppendFloat( FLOWSTATE_MOD_ID, doc, \"values\", 1.5 )",
+  "note": "Appends a float to the array at a path (creating it as an array when absent); false on a bad handle/path or non-array."
+ },
+ "ModJson_AppendInt": {
+  "example": "ModJson_AppendInt( FLOWSTATE_MOD_ID, doc, \"items\", 3 )",
+  "note": "Appends an int to the array at a path (creating it as an array when absent); false on a bad handle/path or non-array."
+ },
+ "ModJson_AppendObject": {
+  "example": "ModJson_AppendObject( FLOWSTATE_MOD_ID, doc, \"list\" )",
+  "note": "Appends an empty object to the array at a path (creating it as an array when absent); false on failure."
+ },
+ "ModJson_AppendString": {
+  "example": "ModJson_AppendString( FLOWSTATE_MOD_ID, doc, \"names\", \"ace\" )",
+  "note": "Appends a string to the array at a path (creating it as an array when absent); false on a bad handle/path or non-array."
+ },
+ "ModJson_Free": {
+  "example": "ModJson_Free( FLOWSTATE_MOD_ID, doc )",
+  "note": "Releases one JSON document handle for a mod. Handles also free when the VM ends."
+ },
+ "ModJson_GetBool": {
+  "example": "bool ok = ModJson_GetBool( FLOWSTATE_MOD_ID, doc, \"ok\", false )",
+  "note": "Reads a bool at a path, or defaultValue when the path is missing or holds another type."
+ },
+ "ModJson_GetFloat": {
+  "example": "float ratio = ModJson_GetFloat( FLOWSTATE_MOD_ID, doc, \"ratio\", 0.0 )",
+  "note": "Reads a float at a path, or defaultValue when the path is missing or holds another type."
+ },
+ "ModJson_GetInt": {
+  "example": "int score = ModJson_GetInt( FLOWSTATE_MOD_ID, doc, \"score\", 0 )",
+  "note": "Reads an int at a path, or defaultValue when the path is missing or holds another type."
+ },
+ "ModJson_GetString": {
+  "example": "string name = ModJson_GetString( FLOWSTATE_MOD_ID, doc, \"name\", \"\" )",
+  "note": "Reads a string at a path, or defaultValue when the path is missing or holds another type."
+ },
+ "ModJson_Keys": {
+  "example": "array<string> keys = ModJson_Keys( FLOWSTATE_MOD_ID, doc, \"\" )",
+  "note": "Returns the keys of the object at a path as an array of strings, empty for a missing path or non-object."
+ },
+ "ModJson_New": {
+  "example": "int doc = ModJson_New( FLOWSTATE_MOD_ID )\nModJson_SetInt( FLOWSTATE_MOD_ID, doc, \"count\", 1 )",
+  "note": "Creates an empty JSON object handle for one mod; 0 when the mod has too many handles open."
+ },
+ "ModJson_Parse": {
+  "example": "int doc = ModJson_Parse( FLOWSTATE_MOD_ID, \"{\\\"a\\\":1}\" )\nif ( doc != 0 )\n{\n\tprintt( string( ModJson_GetInt( FLOWSTATE_MOD_ID, doc, \"a\", 0 ) ) )\n\tModJson_Free( FLOWSTATE_MOD_ID, doc )\n}",
+  "note": "Parses JSON text into a handle for one mod, 0 on failure. Limits: 1 MiB text, depth 32, 64 open handles per mod, freed at VM end."
+ },
+ "ModJson_Remove": {
+  "example": "ModJson_Remove( FLOWSTATE_MOD_ID, doc, \"score\" )",
+  "note": "Removes the object key or array item at a path; false when the path is missing or the parent is not a container."
+ },
+ "ModJson_SetArray": {
+  "example": "ModJson_SetArray( FLOWSTATE_MOD_ID, doc, \"items\" )",
+  "note": "Makes the value at a path an empty array, creating intermediates; false on failure."
+ },
+ "ModJson_SetBool": {
+  "example": "ModJson_SetBool( FLOWSTATE_MOD_ID, doc, \"ok\", true )",
+  "note": "Writes a bool at a path, creating intermediate objects; false on a bad handle/path or type conflict."
+ },
+ "ModJson_SetFloat": {
+  "example": "ModJson_SetFloat( FLOWSTATE_MOD_ID, doc, \"ratio\", 0.5 )",
+  "note": "Writes a float at a path, creating intermediate objects; false on a bad handle/path or type conflict."
+ },
+ "ModJson_SetInt": {
+  "example": "ModJson_SetInt( FLOWSTATE_MOD_ID, doc, \"score\", 7 )",
+  "note": "Writes an int at a path, creating intermediate objects; false on a bad handle/path or type conflict."
+ },
+ "ModJson_SetObject": {
+  "example": "ModJson_SetObject( FLOWSTATE_MOD_ID, doc, \"meta\" )",
+  "note": "Makes the value at a path an empty object, creating intermediates; false on failure."
+ },
+ "ModJson_SetString": {
+  "example": "ModJson_SetString( FLOWSTATE_MOD_ID, doc, \"name\", \"ace\" )",
+  "note": "Writes a string at a path, creating intermediate objects; false on a bad handle/path or type conflict."
+ },
+ "ModJson_Size": {
+  "example": "int n = ModJson_Size( FLOWSTATE_MOD_ID, doc, \"items\" )",
+  "note": "Number of entries at a path (object keys or array items), 0 for a missing path or scalar."
+ },
+ "ModJson_Stringify": {
+  "example": "string text = ModJson_Stringify( FLOWSTATE_MOD_ID, doc )",
+  "note": "Serialises a handle back to JSON text; empty string on a bad handle or when the text would exceed 1 MiB."
+ },
+ "ModJson_Type": {
+  "example": "string kind = ModJson_Type( FLOWSTATE_MOD_ID, doc, \"a\" )",
+  "note": "Returns the type of the value at a /-separated path: object, array, string, int, float, bool or null; wrong type or missing path gives null as text."
+ }
+}

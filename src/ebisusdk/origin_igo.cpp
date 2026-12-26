@@ -3,7 +3,8 @@
 // Purpose: keep IGO64.dll out of the process. The overlay's Present/raw-input
 //          hooks fight the client's swapchain and input. LSX identity is
 //          untouched -- StartIGO runs after the handshake and its return is
-//          discarded.
+//          discarded. The same LoadLibrary hooks map a missing XInput1_3.dll
+//          (DirectX June 2010 redist) onto the in-box XInput1_4.dll.
 //
 //=============================================================================//
 #include "core/stdafx.h"
@@ -135,6 +136,33 @@ static PFN_LoadLibraryW v_LoadLibraryW = nullptr;
 static PFN_LoadLibraryExA v_LoadLibraryExA = nullptr;
 static PFN_LoadLibraryExW v_LoadLibraryExW = nullptr;
 
+static volatile LONG s_xinputFallbacks = 0;
+
+// Only the bare-name probe falls back; the engine tries bin/x64_retail first by
+// full path, and a redirect there would shadow a real XInput1_3 in System32.
+static HMODULE XInput_LoadFallback(LPCSTR lpLibFileName)
+{
+	if (!lpLibFileName || IgoGuard_BasenameA(lpLibFileName) != lpLibFileName
+		|| V_stricmp(lpLibFileName, "XInput1_3.dll") != 0 || !v_LoadLibraryExA)
+		return nullptr;
+
+	const DWORD gle = GetLastError();
+	HMODULE hFallback = v_LoadLibraryExA("XInput1_4.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+	if (!hFallback)
+	{
+		Warning(eDLL_T::ENGINE,
+			"[XINPUT] XInput1_3.dll and XInput1_4.dll both missing -- controller support off "
+			"(install the DirectX June 2010 runtime)\n");
+		SetLastError(gle);
+		return nullptr;
+	}
+
+	if (InterlockedIncrement(&s_xinputFallbacks) == 1)
+		Warning(eDLL_T::ENGINE,
+			"[XINPUT] XInput1_3.dll missing (DirectX June 2010 runtime not installed) -- using XInput1_4.dll\n");
+	return hFallback;
+}
+
 static HMODULE WINAPI Hook_LoadLibraryA(LPCSTR lpLibFileName)
 {
 	if (IgoGuard_IsRequested() && IgoGuard_IsIgoNameA(IgoGuard_BasenameA(lpLibFileName)))
@@ -149,7 +177,10 @@ static HMODULE WINAPI Hook_LoadLibraryA(LPCSTR lpLibFileName)
 		SetLastError(ERROR_PROC_NOT_FOUND);
 		return nullptr;
 	}
-	return v_LoadLibraryA(lpLibFileName);
+	HMODULE hModule = v_LoadLibraryA(lpLibFileName);
+	if (!hModule)
+		hModule = XInput_LoadFallback(lpLibFileName);
+	return hModule;
 }
 
 static HMODULE WINAPI Hook_LoadLibraryW(LPCWSTR lpLibFileName)
@@ -185,7 +216,10 @@ static HMODULE WINAPI Hook_LoadLibraryExA(LPCSTR lpLibFileName, HANDLE hFile, DW
 		SetLastError(ERROR_PROC_NOT_FOUND);
 		return nullptr;
 	}
-	return v_LoadLibraryExA(lpLibFileName, hFile, dwFlags);
+	HMODULE hModule = v_LoadLibraryExA(lpLibFileName, hFile, dwFlags);
+	if (!hModule && !(dwFlags & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE)))
+		hModule = XInput_LoadFallback(lpLibFileName);
+	return hModule;
 }
 
 static HMODULE WINAPI Hook_LoadLibraryExW(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags)
@@ -305,8 +339,8 @@ static void OriginIgoGuardStatus_f(const CCommand& args)
 		IgoGuard_IsRequested() ? 1 : 0, optedOut ? 1 : 0,
 		s_loadHookInstalled ? 1 : 0, s_startIgoHooked ? 1 : 0, s_startIgoAddr);
 	Msg(eDLL_T::ENGINE,
-		"[IGO-GUARD] startIgo_hits=%ld blocked_loads=%ld first='%s'\n",
-		(long)s_startIgoHits, (long)s_blockedLoads,
+		"[IGO-GUARD] startIgo_hits=%ld blocked_loads=%ld xinput_fallbacks=%ld first='%s'\n",
+		(long)s_startIgoHits, (long)s_blockedLoads, (long)s_xinputFallbacks,
 		s_firstBlocked[0] ? s_firstBlocked : "(none)");
 }
 
@@ -318,6 +352,9 @@ static ConCommand origin_igo_guard_status(
 
 void Origin_InstallIgoGuard(void)
 {
+	// Installed even when the overlay is allowed: the XInput fallback rides them.
+	IgoGuard_InstallLoadHooks();
+
 	if (!IgoGuard_IsRequested())
 	{
 		SDK_Log("[IGO-GUARD] inactive (-sdk_allow_igo) -- overlay left stock\n");
@@ -325,6 +362,5 @@ void Origin_InstallIgoGuard(void)
 	}
 
 	SDK_Log("[IGO-GUARD] active -- blocking IGO64 and no-op StartIGO\n");
-	IgoGuard_InstallLoadHooks();
 	IgoGuard_InstallStartIgoHook();
 }

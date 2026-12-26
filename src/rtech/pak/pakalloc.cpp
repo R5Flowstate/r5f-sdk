@@ -40,7 +40,7 @@ bool Pak_ValidateAlignments(const PakFile_s* const pak)
 //-----------------------------------------------------------------------------
 // aligns the slab headers for each asset type
 //-----------------------------------------------------------------------------
-void Pak_AlignSlabHeaders(PakFile_s* const pak, PakSlabDescriptor_s* const desc)
+bool Pak_AlignSlabHeaders(PakFile_s* const pak, PakSlabDescriptor_s* const desc)
 {
     uint64_t headersSize = 0;
     uint32_t slabHeaderAlignment = desc->slabAlignmentForType[SF_HEAD];
@@ -49,35 +49,70 @@ void Pak_AlignSlabHeaders(PakFile_s* const pak, PakSlabDescriptor_s* const desc)
     {
         const PakAssetBinding_s& binding = g_pakGlobals->assetBindings[i];
 
-        if (desc->assetTypeCount[i])
+        if (!desc->assetTypeCount[i])
+            continue;
+
+        assert(binding.headerAlignment > 0 && IsPowerOfTwo(binding.headerAlignment));
+        const uint64_t nAligned = ALIGN_VALUE(headersSize, static_cast<uint64_t>(binding.headerAlignment));
+        const uint64_t nStruct = binding.structSize;
+        const uint64_t nCount = desc->assetTypeCount[i];
+        if (nStruct != 0 && nCount > (PAK_MAX_HEAD_SLAB / nStruct))
         {
-            assert(binding.headerAlignment > 0 && IsPowerOfTwo(binding.headerAlignment));
-            const size_t alignedSize = ALIGN_VALUE(headersSize, static_cast<size_t>(binding.headerAlignment));
-
-            pak->memoryData.unkAssetTypeBindingSizes[i] = alignedSize;
-            headersSize = alignedSize + (desc->assetTypeCount[i] * binding.structSize);
-
-            desc->slabSizeForType[SF_HEAD] = headersSize;
-
-            slabHeaderAlignment = Max(slabHeaderAlignment, binding.headerAlignment);
-            desc->slabAlignmentForType[SF_HEAD] = slabHeaderAlignment;
+            Warning(eDLL_T::RTECH, "[PAK-SLAB] type %u header slab exceeds %llu in '%s'\n",
+                i, PAK_MAX_HEAD_SLAB, pak->GetName());
+            return false;
         }
+
+        const uint64_t nSlotBytes = nCount * nStruct;
+        if (nAligned > PAK_MAX_HEAD_SLAB || nSlotBytes > PAK_MAX_HEAD_SLAB - nAligned)
+        {
+            Warning(eDLL_T::RTECH, "[PAK-SLAB] type %u header slab exceeds %llu in '%s'\n",
+                i, PAK_MAX_HEAD_SLAB, pak->GetName());
+            return false;
+        }
+
+        pak->memoryData.unkAssetTypeBindingSizes[i] = nAligned;
+        headersSize = nAligned + nSlotBytes;
+
+        desc->slabSizeForType[SF_HEAD] = headersSize;
+
+        slabHeaderAlignment = Max(slabHeaderAlignment, binding.headerAlignment);
+        desc->slabAlignmentForType[SF_HEAD] = slabHeaderAlignment;
     }
 
-    // Headers are copied at their declared size but laid out at the type's structSize, so a longer
-    // header (newer asset versions on an older binding) overlaps the next slot; the last one would
-    // run past the slab.
+    // Headers are copied at headerSize but packed at structSize. The extra bytes
+    // still have to land in the slab when every structSize is 0, or the copy
+    // target is a null header buffer.
     uint64_t tailSlack = 0;
     for (uint32_t i = 0; i < pak->GetAssetCount(); ++i)
     {
         const PakAsset_s& asset = pak->memoryData.assetEntries[i];
+        if (asset.headerSize > PAK_MAX_ASSET_HEADER)
+        {
+            Warning(eDLL_T::RTECH, "[PAK-SLAB] asset %u header %u exceeds %u in '%s'\n",
+                i, asset.headerSize, PAK_MAX_ASSET_HEADER, pak->GetName());
+            return false;
+        }
+
         const uint32_t structSize = g_pakGlobals->assetBindings[asset.HashTableIndexForAssetType()].structSize;
         if (asset.headerSize > structSize)
-            tailSlack = Max<uint64_t>(tailSlack, asset.headerSize - structSize);
+            tailSlack = Max<uint64_t>(tailSlack, static_cast<uint64_t>(asset.headerSize) - structSize);
     }
 
-    if (tailSlack && desc->slabSizeForType[SF_HEAD])
-        desc->slabSizeForType[SF_HEAD] += tailSlack;
+    if (tailSlack)
+    {
+        const uint64_t nHave = desc->slabSizeForType[SF_HEAD];
+        if (tailSlack > PAK_MAX_HEAD_SLAB || nHave > PAK_MAX_HEAD_SLAB - tailSlack)
+        {
+            Warning(eDLL_T::RTECH, "[PAK-SLAB] header slab exceeds %llu in '%s'\n",
+                PAK_MAX_HEAD_SLAB, pak->GetName());
+            return false;
+        }
+
+        desc->slabSizeForType[SF_HEAD] = nHave + tailSlack;
+    }
+
+    return true;
 }
 
 //-----------------------------------------------------------------------------

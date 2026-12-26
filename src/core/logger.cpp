@@ -483,6 +483,12 @@ void EngineLoggerSink(LogType_t logType, LogLevel_t logLevel, eDLL_T context,
 static const boost::regex s_AnsiRowRegex(R"(\x1b\[[\d;]+m)");
 static std::mutex s_LogMutex;
 PFN_LogTap g_LogTap = nullptr;
+static volatile PFN_HostLogSink s_pfnHostLogSink = nullptr;
+
+void SDK_SetHostLogSink(PFN_HostLogSink pfnSink)
+{
+	s_pfnHostLogSink = pfnSink;
+}
 
 // The console runs with VT processing on, so any escape in logged text is executed. Script and
 // wire text may carry them: keep only SGR color codes, and none at all from script contexts.
@@ -921,13 +927,19 @@ void EngineLoggerSink(LogType_t logType, LogLevel_t logLevel, eDLL_T context,
 	if (ntlogger && !bDropFirehose)
 		ntlogger->debug(message);
 
+	// Script output kept off this terminal still reaches a subscribed console.
+	if ((bToConsole || bSquirrel) && !bConsoleSpam && !bDropFirehose && !LoggedFromClient(context))
+	{
+		const PFN_HostLogSink pfnHostSink = s_pfnHostLogSink;
+		if (pfnHostSink)
+			pfnHostSink(int(context), int(logType), formatted.c_str());
+		else
+			RCONServer()->SendConsoleLog(formatted.c_str(), formatted.length(), pszUpTime, contextTextStartIndex,
+				int(context), int(logType));
+	}
+
 	if (bToConsole && !bConsoleSpam && !bDropFirehose)
 	{
-		if (!LoggedFromClient(context) && RCONServer()->ShouldSend(netcon::response_e::SERVERDATA_RESPONSE_CONSOLE_LOG))
-		{
-			RCONServer()->SendEncoded(formatted.c_str(), formatted.length(), pszUpTime, contextTextStartIndex, netcon::response_e::SERVERDATA_RESPONSE_CONSOLE_LOG,
-				int(context), int(logType));
-		}
 #ifndef DEDICATED
 		g_Console.AddLog(message.c_str(), ImGui::ColorConvertFloat4ToU32(overlayColor));
 

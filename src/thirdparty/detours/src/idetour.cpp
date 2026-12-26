@@ -148,6 +148,158 @@ void Detour_UnlinkSharedTargets(void)
 	s_bDetourChainsLinked = false;
 }
 
+void Detour_ForgetTarget(void* pFn, void* pDetour)
+{
+	if (!pFn)
+		return;
+	auto it = s_DetourTargets.find(pFn);
+	if (it == s_DetourTargets.end())
+		return;
+	std::vector<DetourClaim_t>& claims = it->second;
+	for (size_t i = 0; i < claims.size(); ++i)
+	{
+		if (claims[i].pDetour == pDetour)
+		{
+			claims.erase(claims.begin() + (ptrdiff_t)i);
+			break;
+		}
+	}
+	if (claims.empty())
+	{
+		s_DetourTargets.erase(it);
+		for (size_t i = 0; i < s_DetourTargetOrder.size(); ++i)
+		{
+			if (s_DetourTargetOrder[i] == pFn)
+			{
+				s_DetourTargetOrder.erase(s_DetourTargetOrder.begin() + (ptrdiff_t)i);
+				break;
+			}
+		}
+	}
+}
+
+bool Detour_TargetClaimed(void* pFn)
+{
+	if (!pFn)
+		return false;
+	auto it = s_DetourTargets.find(pFn);
+	return it != s_DetourTargets.end() && !it->second.empty();
+}
+
+bool Detour_AppendRuntimeHook(void* pFn, void* pDetour, void** ppNextStore, void** ppHead)
+{
+	if (!pFn || !pDetour || !ppNextStore || !ppHead)
+		return false;
+	auto it = s_DetourTargets.find(pFn);
+	if (it == s_DetourTargets.end() || it->second.empty())
+		return false;
+	std::vector<DetourClaim_t>& claims = it->second;
+	void* const pEntry = Detour_ResolveEntryHook(reinterpret_cast<const unsigned char*>(pFn));
+	if (!pEntry)
+		return false;
+	// Walk the linked chain from the entry hook to the claim that points at the trampoline.
+	DetourClaim_t* tail = nullptr;
+	void* cur = pEntry;
+	for (size_t guard = 0; guard < claims.size() + 4; ++guard)
+	{
+		DetourClaim_t* found = nullptr;
+		for (DetourClaim_t& c : claims)
+		{
+			if (c.pDetour == cur)
+			{
+				found = &c;
+				break;
+			}
+		}
+		if (!found)
+			break;
+		tail = found;
+		void* const next = found->ppPointer ? *found->ppPointer : nullptr;
+		if (!next || next == cur)
+		{
+			tail = nullptr;
+			break;
+		}
+		cur = next;
+	}
+	if (!tail || !tail->ppPointer)
+		return false;
+	void* const oldNext = *tail->ppPointer;
+	*ppNextStore = oldNext;
+	*ppHead = oldNext;
+	// Unlink restores pTrampoline; a lone hook has none recorded yet.
+	if (!tail->pTrampoline)
+		tail->pTrampoline = oldNext;
+	InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(tail->ppPointer), pDetour);
+	claims.push_back(DetourClaim_t{ pDetour, ppNextStore, oldNext, "engine mod" });
+	s_bDetourChainsLinked = true;
+	return true;
+}
+
+void* Detour_ResolveTarget(void* p)
+{
+	for (const auto& entry : s_DetourTargets)
+		for (const DetourClaim_t& claim : entry.second)
+			if (claim.ppPointer && *claim.ppPointer == p)
+				return entry.first;
+	return p;
+}
+
+// Every attach, raw ones included. DetourSetup has already recorded its own.
+void Detour_RecordAttach(void* pRequested, void* pTarget, void* pDetour, void** ppPointer)
+{
+	for (void* const pKey : { pRequested, pTarget })
+	{
+		const auto it = s_DetourTargets.find(pKey);
+		if (it == s_DetourTargets.end())
+			continue;
+		for (const DetourClaim_t& claim : it->second)
+			if (claim.pDetour == pDetour)
+				return;
+	}
+	std::vector<DetourClaim_t>& claims = s_DetourTargets[pTarget];
+	if (claims.empty())
+		s_DetourTargetOrder.push_back(pTarget);
+	claims.push_back(DetourClaim_t{ pDetour, ppPointer, nullptr, "raw attach" });
+}
+
+bool Detour_RemoveRuntimeHook(void* pFn, void* pDetour)
+{
+	if (!pFn || !pDetour)
+		return false;
+	auto it = s_DetourTargets.find(pFn);
+	if (it == s_DetourTargets.end() || it->second.empty())
+		return false;
+	std::vector<DetourClaim_t>& claims = it->second;
+	size_t idx = claims.size();
+	for (size_t i = 0; i < claims.size(); ++i)
+	{
+		if (claims[i].pDetour == pDetour)
+		{
+			idx = i;
+			break;
+		}
+	}
+	if (idx == claims.size())
+		return false;
+	if (idx == 0)
+		return false;
+	DetourClaim_t* pred = nullptr;
+	for (DetourClaim_t& c : claims)
+	{
+		if (c.ppPointer && *c.ppPointer == pDetour)
+		{
+			pred = &c;
+			break;
+		}
+	}
+	if (!pred)
+		return false;
+	InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(pred->ppPointer), claims[idx].pTrampoline);
+	claims.erase(claims.begin() + (ptrdiff_t)idx);
+	return true;
+}
+
 void Detour_ResetNullSkipCount(void)
 {
 	InterlockedExchange(&s_nDetourNullSkips, 0);
@@ -246,7 +398,20 @@ void Detour_NoteAttachTarget(void* pFn, void* pDetour, void** ppPointer)
 	}
 	std::vector<DetourClaim_t>& claims = s_DetourTargets[pFn];
 	if (claims.empty())
+	{
+		// A target that already starts with a jmp was detoured by a raw DetourAttach outside
+		// this registry; it cannot be linked, so one of the two hooks never runs.
+		const unsigned char* const p = reinterpret_cast<const unsigned char*>(pFn);
+		if (p[0] == 0xE9 || (p[0] == 0xFF && p[1] == 0x25))
+		{
+			char raw[256];
+			_snprintf_s(raw, _TRUNCATE,
+				"[DETOUR] %s hooks %p, which a raw DetourAttach outside the registry already hooked -- one of the two never runs\n",
+				pszClass, pFn);
+			Detour_Log(raw);
+		}
 		s_DetourTargetOrder.push_back(pFn);
+	}
 	for (const DetourClaim_t& claim : claims)
 		if (claim.pDetour == pDetour)
 			return; // the same hook twice would link to itself

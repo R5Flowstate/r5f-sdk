@@ -10,6 +10,7 @@
 #include "edict.h"
 #include "engine/client/cl_main.h"
 #include "localize/localize.h"
+#include "tier0/threadtools.h"
 
 static ConVar hudchat_ignore_server_messages("hudchat_ignore_server_messages", "0", FCVAR_RELEASE | FCVAR_ARCHIVE, "Disables server messages appearing in the chat box");
 
@@ -327,6 +328,12 @@ void ChatBuilder_ApplyS2CPayload(const uint8_t* const pData, const int nBytes)
 {
 	if (!pData)
 		return;
+
+	if (!ThreadInMainThread())
+	{
+		Warning(eDLL_T::CLIENT, "[CHATBUILDER] apply refused -- not on the main thread\n");
+		return;
+	}
 
 	if (!g_ppHudChat || !*g_ppHudChat)
 	{

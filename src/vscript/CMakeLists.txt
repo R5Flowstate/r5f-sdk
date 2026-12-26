@@ -19,6 +19,12 @@ add_sources( SOURCE_GROUP "Private"
     "script_convar_guard.h"
     "script_wraps.cpp"
     "script_wraps.h"
+    "script_compiler_limits.cpp"
+    "script_compiler_limits.h"
+    "plugin_natives.cpp"
+    "plugin_natives.h"
+    "mod_script_natives.cpp"
+    "mod_script_natives.h"
 )
 
 # Client S21 override TUs (client_target_only). Detour registration is

@@ -15,6 +15,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <shellapi.h>
 #include <cstring>
 #include <cstdint>
 
@@ -136,12 +137,21 @@ static bool OfflineGuard_IsPlatformClientName(const char* display)
 		return false;
 
 	// Substrings of platform client process names (case-insensitive).
+	// EALauncher is the origin2:// handler, Link2EA the link2ea:// handler.
 	static const char* const kSubs[] = {
 		"EADesktop",
 		"EALaunchHelper",
+		"EALauncher",
+		"Link2EA",
 		"EABackgroundService",
 		"EACoreServer",
 		"EALocalHostSvc",
+		"EASteamLauncher",
+		"EASteamProxy",
+		"EAEgsLauncher",
+		"EAEgsProxy",
+		"OriginLegacyCompatibility",
+		"GetGameToken",
 		"Origin.exe",
 		"OriginClient",
 		"EAAppLauncher",
@@ -153,6 +163,38 @@ static bool OfflineGuard_IsPlatformClientName(const char* display)
 			return true;
 	}
 	return false;
+}
+
+static bool OfflineGuard_IsPlatformTarget(const char* display)
+{
+	if (!display || !display[0])
+		return false;
+
+	const char* p = display;
+	while (*p == ' ' || *p == '\t' || *p == '"')
+		++p;
+
+	static const char* const kSchemes[] = {
+		"link2ea:",
+		"origin2:",
+		"origin:",
+		"eadm:",
+	};
+
+	for (size_t i = 0; i < SDK_ARRAYSIZE(kSchemes); ++i)
+	{
+		if (V_strnicmp(p, kSchemes[i], static_cast<int>(strlen(kSchemes[i]))) == 0)
+			return true;
+	}
+	return OfflineGuard_IsPlatformClientName(display);
+}
+
+// URL query strings can carry session tokens; never log past the '?'.
+static void OfflineGuard_StripQuery(char* display)
+{
+	char* const q = strchr(display, '?');
+	if (q)
+		*q = '\0';
 }
 
 static void OfflineGuard_RecordPlatformSpawn(const char* display)
@@ -269,6 +311,106 @@ static BOOL WINAPI Hook_CreateProcessW(
 		lpStartupInfo, lpProcessInformation);
 }
 
+//--- ShellExecute watchdog ---------------------------------------------------
+// URL-protocol launches (link2ea://, origin2://) go through shell32, not the
+// CreateProcess calls above.
+typedef HINSTANCE(WINAPI* PFN_ShellExecuteA)(HWND, LPCSTR, LPCSTR, LPCSTR, LPCSTR, INT);
+typedef HINSTANCE(WINAPI* PFN_ShellExecuteW)(HWND, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, INT);
+typedef BOOL(WINAPI* PFN_ShellExecuteExA)(SHELLEXECUTEINFOA*);
+typedef BOOL(WINAPI* PFN_ShellExecuteExW)(SHELLEXECUTEINFOW*);
+
+static PFN_ShellExecuteA v_ShellExecuteA = nullptr;
+static PFN_ShellExecuteW v_ShellExecuteW = nullptr;
+static PFN_ShellExecuteExA v_ShellExecuteExA = nullptr;
+static PFN_ShellExecuteExW v_ShellExecuteExW = nullptr;
+
+static volatile LONG s_shellCount = 0;
+
+// Returns true when the launch must be refused.
+static bool OfflineGuard_CheckShell(const char* tag, char* display)
+{
+	InterlockedIncrement(&s_shellCount);
+
+	if (!OfflineGuard_IsPlatformTarget(display))
+	{
+		OfflineGuard_StripQuery(display);
+		Msg(eDLL_T::ENGINE, "[OFFLINE-GUARD] shell open (%s): %s\n", tag, display);
+		return false;
+	}
+
+	OfflineGuard_StripQuery(display);
+	OfflineGuard_RecordPlatformSpawn(display);
+	Warning(eDLL_T::ENGINE,
+		"[OFFLINE-GUARD] platform shell open observed (%s): %s\n", tag, display);
+
+	if (!OfflineGuard_IsRequested())
+		return false;
+
+	Warning(eDLL_T::ENGINE,
+		"[OFFLINE-GUARD] platform shell open BLOCKED (%s): %s\n", tag, display);
+	return true;
+}
+
+static HINSTANCE WINAPI Hook_ShellExecuteA(HWND hwnd, LPCSTR lpOperation, LPCSTR lpFile,
+	LPCSTR lpParameters, LPCSTR lpDirectory, INT nShowCmd)
+{
+	char display[512];
+	OfflineGuard_BuildDisplayA(lpFile, nullptr, display, sizeof(display));
+
+	if (OfflineGuard_CheckShell("A", display))
+	{
+		SetLastError(ERROR_ACCESS_DENIED);
+		return reinterpret_cast<HINSTANCE>(static_cast<INT_PTR>(SE_ERR_ACCESSDENIED));
+	}
+
+	return v_ShellExecuteA(hwnd, lpOperation, lpFile, lpParameters, lpDirectory, nShowCmd);
+}
+
+static HINSTANCE WINAPI Hook_ShellExecuteW(HWND hwnd, LPCWSTR lpOperation, LPCWSTR lpFile,
+	LPCWSTR lpParameters, LPCWSTR lpDirectory, INT nShowCmd)
+{
+	char display[512];
+	OfflineGuard_BuildDisplayW(lpFile, nullptr, display, sizeof(display));
+
+	if (OfflineGuard_CheckShell("W", display))
+	{
+		SetLastError(ERROR_ACCESS_DENIED);
+		return reinterpret_cast<HINSTANCE>(static_cast<INT_PTR>(SE_ERR_ACCESSDENIED));
+	}
+
+	return v_ShellExecuteW(hwnd, lpOperation, lpFile, lpParameters, lpDirectory, nShowCmd);
+}
+
+static BOOL WINAPI Hook_ShellExecuteExA(SHELLEXECUTEINFOA* pInfo)
+{
+	char display[512];
+	OfflineGuard_BuildDisplayA(pInfo ? pInfo->lpFile : nullptr, nullptr, display, sizeof(display));
+
+	if (OfflineGuard_CheckShell("ExA", display))
+	{
+		pInfo->hInstApp = reinterpret_cast<HINSTANCE>(static_cast<INT_PTR>(SE_ERR_ACCESSDENIED));
+		SetLastError(ERROR_ACCESS_DENIED);
+		return FALSE;
+	}
+
+	return v_ShellExecuteExA(pInfo);
+}
+
+static BOOL WINAPI Hook_ShellExecuteExW(SHELLEXECUTEINFOW* pInfo)
+{
+	char display[512];
+	OfflineGuard_BuildDisplayW(pInfo ? pInfo->lpFile : nullptr, nullptr, display, sizeof(display));
+
+	if (OfflineGuard_CheckShell("ExW", display))
+	{
+		pInfo->hInstApp = reinterpret_cast<HINSTANCE>(static_cast<INT_PTR>(SE_ERR_ACCESSDENIED));
+		SetLastError(ERROR_ACCESS_DENIED);
+		return FALSE;
+	}
+
+	return v_ShellExecuteExW(pInfo);
+}
+
 static void OfflineGuard_InstallWatchdog(void)
 {
 	v_CreateProcessA = reinterpret_cast<PFN_CreateProcessA>(
@@ -281,23 +423,60 @@ static void OfflineGuard_InstallWatchdog(void)
 		Warning(eDLL_T::ENGINE,
 			"[OFFLINE-GUARD] CreateProcess resolve failed (A=%p W=%p) -- watchdog not installed\n",
 			(void*)v_CreateProcessA, (void*)v_CreateProcessW);
+	}
+	else
+	{
+		DetourTransactionBegin();
+		DetourUpdateThread(GetCurrentThread());
+		DetourAttach(&(LPVOID&)v_CreateProcessA, (PBYTE)Hook_CreateProcessA);
+		DetourAttach(&(LPVOID&)v_CreateProcessW, (PBYTE)Hook_CreateProcessW);
+		const LONG err = DetourTransactionCommit();
+		if (err != NO_ERROR)
+		{
+			Warning(eDLL_T::ENGINE,
+				"[OFFLINE-GUARD] CreateProcess detour commit failed (err=%ld) -- watchdog inactive\n",
+				(long)err);
+		}
+		else
+		{
+			SDK_Log("[OFFLINE-GUARD] CreateProcess watchdog installed (A+W)\n");
+		}
+	}
+
+	v_ShellExecuteA = reinterpret_cast<PFN_ShellExecuteA>(
+		DetourFindFunction("SHELL32.dll", "ShellExecuteA"));
+	v_ShellExecuteW = reinterpret_cast<PFN_ShellExecuteW>(
+		DetourFindFunction("SHELL32.dll", "ShellExecuteW"));
+	v_ShellExecuteExA = reinterpret_cast<PFN_ShellExecuteExA>(
+		DetourFindFunction("SHELL32.dll", "ShellExecuteExA"));
+	v_ShellExecuteExW = reinterpret_cast<PFN_ShellExecuteExW>(
+		DetourFindFunction("SHELL32.dll", "ShellExecuteExW"));
+
+	if (!v_ShellExecuteA || !v_ShellExecuteW || !v_ShellExecuteExA || !v_ShellExecuteExW)
+	{
+		Warning(eDLL_T::ENGINE,
+			"[OFFLINE-GUARD] ShellExecute resolve failed (A=%p W=%p ExA=%p ExW=%p) -- shell watchdog not installed\n",
+			(void*)v_ShellExecuteA, (void*)v_ShellExecuteW,
+			(void*)v_ShellExecuteExA, (void*)v_ShellExecuteExW);
 		return;
 	}
 
 	DetourTransactionBegin();
 	DetourUpdateThread(GetCurrentThread());
-	DetourAttach(&(LPVOID&)v_CreateProcessA, (PBYTE)Hook_CreateProcessA);
-	DetourAttach(&(LPVOID&)v_CreateProcessW, (PBYTE)Hook_CreateProcessW);
-	const LONG err = DetourTransactionCommit();
-	if (err != NO_ERROR)
+	DetourAttach(&(LPVOID&)v_ShellExecuteA, (PBYTE)Hook_ShellExecuteA);
+	DetourAttach(&(LPVOID&)v_ShellExecuteW, (PBYTE)Hook_ShellExecuteW);
+	DetourAttach(&(LPVOID&)v_ShellExecuteExA, (PBYTE)Hook_ShellExecuteExA);
+	DetourAttach(&(LPVOID&)v_ShellExecuteExW, (PBYTE)Hook_ShellExecuteExW);
+	const LONG shellErr = DetourTransactionCommit();
+	if (shellErr != NO_ERROR)
 	{
 		Warning(eDLL_T::ENGINE,
-			"[OFFLINE-GUARD] CreateProcess detour commit failed (err=%ld) -- watchdog inactive\n",
-			(long)err);
+			"[OFFLINE-GUARD] ShellExecute detour commit failed (err=%ld) -- shell watchdog inactive\n",
+			(long)shellErr);
 		return;
 	}
 
-	SDK_Log("[OFFLINE-GUARD] CreateProcess watchdog installed (A+W)\n");
+	SDK_Log("[OFFLINE-GUARD] ShellExecute watchdog installed (A+W+ExA+ExW)\n");
 }
 
 //--- byte patches (apply D/E/A1/A2/C or none) --------------------------------
@@ -667,8 +846,8 @@ static void OriginOfflineGuardStatus_f(const CCommand& args)
 		"[OFFLINE-GUARD] cross-check=%s anchor=%p target=%p\n",
 		crossLabel, s_crossCheckAnchor, s_crossCheckTarget);
 	Msg(eDLL_T::ENGINE,
-		"[OFFLINE-GUARD] spawns=%ld platform_spawns=%ld first='%s'\n",
-		(long)s_spawnCount, (long)s_platformSpawnCount,
+		"[OFFLINE-GUARD] spawns=%ld shell_opens=%ld platform_spawns=%ld first='%s'\n",
+		(long)s_spawnCount, (long)s_shellCount, (long)s_platformSpawnCount,
 		s_firstPlatformName[0] ? s_firstPlatformName : "(none)");
 }
 

@@ -47,9 +47,14 @@ struct ConnectedNetConsoleData_s
 	bool helloSent;        // Server only: our session id has been announced to the peer.
 	NetConFrameHeader_s frameHeader; // Current frame header.
 	vector<byte> recvBuffer;
+	vector<byte> sendPending; // Bytes the socket would not take yet; flushed before any newer frame.
+	size_t sendPendingOfs;    // Bytes of sendPending already sent.
+	u32 droppedLogLines;      // Log lines refused while sendPending was full.
 
 	ConnectedNetConsoleData_s(SocketHandle_t hSocket = -1)
 	{
+		sendPendingOfs = 0;
+		droppedLogLines = 0;
 		socket = hSocket;
 		payloadLen = 0;
 		payloadRead = 0;

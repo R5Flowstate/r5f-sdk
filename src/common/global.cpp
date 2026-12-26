@@ -10,7 +10,6 @@
 #include "completion.h"
 #include "callback.h"
 #include "global.h"
-#include "game/client/visual_clutter.h"
 #include "game/client/classvar_natives.h"
 
 ConVar curl_debug("curl_debug", "0", FCVAR_DEVELOPMENTONLY, "Determines whether or not to enable curl debug logging.", "1 = curl logs; 0 (zero) = no logs");
@@ -80,7 +79,40 @@ static void FpsMaxChanged_f(IConVar* var, const char* pOldValue, float flOldValu
 static void FpsMax_ApplyUnlocked(IConVar* var);
 
 static ConVar fps_max_unlimited("fps_max_unlimited", "0", FCVAR_RELEASE | FCVAR_ARCHIVE,
-	"When 1, force fps_max to 0 (unlocked).", FpsMaxChanged_f);
+	"When 1, force fps_max to 0 (as fast as the usercmd rate allows).", FpsMaxChanged_f);
+
+static ConVar* s_pCmdFrameTimeMin = nullptr;
+static bool s_bCmdRateBound = false;
+
+// A frame shorter than usercmd_frametime_min builds no usercmd and runs no new
+// prediction, so above that rate the camera and predicted anims advance on an
+// uneven frame cadence. FilterTime clamps every fps_max to fps_absolute_max.
+static void FpsAbsoluteMax_FollowCmdRate(void)
+{
+	if (!fps_absolute_max || !s_pCmdFrameTimeMin)
+		return;
+
+	const float flMin = s_pCmdFrameTimeMin->GetFloat();
+	if (!(flMin > 0.f))
+		return;
+
+	// The frame limiter can land a frame slightly early; stay 2% under the gate.
+	const float flCap = Clamp(floorf(0.98f / flMin), 60.f, 1000.f);
+	if (fps_absolute_max->GetFloat() != flCap)
+	{
+		fps_absolute_max->SetValue(flCap);
+		Msg(eDLL_T::CLIENT, "[FPS-CAP] fps_absolute_max %.0f (usercmd_frametime_min %.6f)\n", flCap, flMin);
+	}
+}
+
+static void CmdFrameTimeMinChanged_f(IConVar* var, const char* pOldValue, float flOldValue, ChangeUserData_t pUserData)
+{
+	NOTE_UNUSED(var);
+	NOTE_UNUSED(pOldValue);
+	NOTE_UNUSED(flOldValue);
+	NOTE_UNUSED(pUserData);
+	FpsAbsoluteMax_FollowCmdRate();
+}
 
 static void FpsMax_ApplyUnlocked(IConVar* var)
 {
@@ -183,10 +215,15 @@ static void FpsMax_BindShipped(void)
 	{
 		fps_absolute_max->RemoveFlags(FCVAR_DEVELOPMENTONLY);
 		fps_absolute_max->AddFlags(FCVAR_RELEASE);
-		// FilterTime substitutes this when fps_max<=0 and min-clamps to it.
-		if (fps_absolute_max->GetFloat() <= 300.f)
-			fps_absolute_max->SetValue(10000.f);
 	}
+
+	s_pCmdFrameTimeMin = g_pCVar->FindVar("usercmd_frametime_min");
+	if (s_pCmdFrameTimeMin && !s_bCmdRateBound)
+	{
+		s_pCmdFrameTimeMin->InstallChangeCallback(CmdFrameTimeMinChanged_f, nullptr, false);
+		s_bCmdRateBound = true;
+	}
+	FpsAbsoluteMax_FollowCmdRate();
 
 	// Nonzero clamps the frame target to 60 fps while the lobby/character select state is up.
 	ConVar* const pLobbyCap = g_pCVar->FindVar("lobby_cap_fps");
@@ -201,6 +238,25 @@ static void FpsMax_BindShipped(void)
 		Warning(eDLL_T::CLIENT, "[FPS-CAP] 'lobby_cap_fps' not registered -- lobby stays capped at 60\n");
 
 	FpsMax_ApplyUnlocked(nullptr);
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: retail load timeout (120 s). A cold DX12 pipeline cache can stall
+// a map load past the stock 60 s.
+//-----------------------------------------------------------------------------
+static void NetTimeout_LoadDefault(void)
+{
+	// The first pass runs before the engine links its static ConVars.
+	if (!g_pCVar || !g_pCVar->FindVar("fps_max"))
+		return;
+	ConVar* const pVar = g_pCVar->FindVar("timeout_during_load");
+	if (!pVar)
+	{
+		Warning(eDLL_T::CLIENT, "[CVAR] 'timeout_during_load' not registered -- stock 60 s kept\n");
+		return;
+	}
+	pVar->SetDefault("120");
+	pVar->SetValue("120");
 }
 
 //-----------------------------------------------------------------------------
@@ -307,19 +363,42 @@ void Bridge_ApplyLaunchConVarTokens(void)
 	}
 }
 
+static void ConCommand_RefuseRemoteConnectAndQuit(void)
+{
+	static const char* const kRemote[] =
+	{
+		"exit",
+		"silentconnect",
+		"connectAsSpectator",
+		"connectWithKey",
+		"quit",
+		"connect",
+	};
+
+	if (!g_pCVar)
+		return;
+
+	for (size_t i = 0; i < SDK_ARRAYSIZE(kRemote); ++i)
+	{
+		if (ConCommandBase* const pBase = g_pCVar->FindCommandBase(kRemote[i]))
+			pBase->RemoveFlags(FCVAR_SERVER_CAN_EXECUTE);
+	}
+}
+
 //-----------------------------------------------------------------------------
 // Purpose: Re-apply "+<convar> <value>" after SDK ConVars are registered.
 //-----------------------------------------------------------------------------
 void Bridge_ApplyLaunchConVarOverrides(void)
 {
 	SoftenedLocale_DefaultOn();
-	VisualClutter_ApplyPin();
+	NetTimeout_LoadDefault();
 
 	Bridge_ApplyLaunchConVarTokens();
 
 	ClientRenderCvars_BindShipped();
 	FpsMax_BindShipped();
 	ClassVar_BindShipped();
+	ConCommand_RefuseRemoteConnectAndQuit();
 }
 
 //-----------------------------------------------------------------------------
@@ -627,6 +706,8 @@ void ConCommand_InitShipped(void)
 		map_background->RemoveFlags(FCVAR_DEVELOPMENTONLY | FCVAR_SERVER_CAN_EXECUTE);
 		ss_map->RemoveFlags(FCVAR_DEVELOPMENTONLY | FCVAR_SERVER_CAN_EXECUTE);
 	}
+
+	ConCommand_RefuseRemoteConnectAndQuit();
 }
 
 //-----------------------------------------------------------------------------
@@ -787,10 +868,29 @@ void Bridge_ApplyLaunchConVarTokens(void)
 }
 
 //-----------------------------------------------------------------------------
+// Purpose: retail load timeout (120 s), matching the client so the dedi does
+// not drop a player whose map load is still compiling pipelines.
+//-----------------------------------------------------------------------------
+static void NetTimeout_LoadDefault(void)
+{
+	if (!g_pCVar)
+		return;
+	ConVar* const pVar = g_pCVar->FindVar("timeout_during_load");
+	if (!pVar)
+	{
+		Warning(eDLL_T::SERVER, "[CVAR] 'timeout_during_load' not registered -- stock 60 s kept\n");
+		return;
+	}
+	pVar->SetDefault("120");
+	pVar->SetValue("120");
+}
+
+//-----------------------------------------------------------------------------
 // Purpose: Re-apply "+<convar> <value>" after SDK ConVars are registered.
 //-----------------------------------------------------------------------------
 void Bridge_ApplyLaunchConVarOverrides(void)
 {
+	NetTimeout_LoadDefault();
 	Bridge_ApplyLaunchConVarTokens();
 }
 

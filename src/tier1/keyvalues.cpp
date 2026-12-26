@@ -25,7 +25,11 @@
 static const char* s_LastFileLoadingFrom = "unknown"; // just needed for error messages
 static constexpr ssize_t kMaxKvDiskBytes = 64 * 1024 * 1024;
 static constexpr int kKvIncludeDepthMax = 8;
+static constexpr int kKvIncludeCountMax = 128;
+static constexpr ssize_t kKvIncludeBytesMax = 16 * 1024 * 1024;
 static int s_kvIncludeDepth = 0;
+static int s_kvIncludeCount = 0;
+static ssize_t s_kvIncludeBytes = 0;
 CExpressionEvaluator g_ExpressionEvaluator;
 
 #define INTERNALWRITE( pData, nLen ) InternalWrite( pFileSystem, pHandle, pBuf, pData, nLen )
@@ -1885,6 +1889,12 @@ bool KeyValues::LoadFromFile(IBaseFileSystem* filesystem, const char* resourceNa
 	if (!filesystem)
 		return false;
 
+	if (s_kvIncludeDepth == 0)
+	{
+		s_kvIncludeCount = 0;
+		s_kvIncludeBytes = 0;
+	}
+
 	FileHandle_t f = filesystem->Open(resourceName, "rb", pathID);
 	if (!f)
 		return false;
@@ -1907,6 +1917,18 @@ bool KeyValues::LoadFromFile(IBaseFileSystem* filesystem, const char* resourceNa
 		filesystem->Close(f);
 		return false;
 	}
+
+	if (s_kvIncludeDepth > 0
+		&& (fileSize > kKvIncludeBytesMax || s_kvIncludeBytes > kKvIncludeBytesMax - fileSize))
+	{
+		Warning(eDLL_T::COMMON, "[KV-DISK] '%s' include bytes over cap -- skipped\n",
+			resourceName);
+		filesystem->Close(f);
+		return false;
+	}
+
+	if (s_kvIncludeDepth > 0)
+		s_kvIncludeBytes += fileSize;
 
 	// +2 for the double null terminator used to detect a Unicode file.
 	char* const pBuf = new (std::nothrow) char[fileSize + 2];
@@ -1979,6 +2001,14 @@ void KeyValues::ParseIncludedKeys(char const* resourceName, const char* filetoin
 		return;
 	}
 
+	if (s_kvIncludeCount >= kKvIncludeCountMax)
+	{
+		Warning(eDLL_T::COMMON, "[KV-DISK] include count over %d -- skipped '%s'\n",
+			kKvIncludeCountMax, filetoinclude);
+		return;
+	}
+
+	++s_kvIncludeCount;
 	++s_kvIncludeDepth;
 
 	// Get relative subdirectory
@@ -2055,6 +2085,8 @@ void KeyValues::RecursiveMergeKeyValues(KeyValues* baseKV)
 	// Merge ourselves
 	// we always want to keep our value, so nothing to do here
 
+	KeyValues* pLastChild = FindLastSubKey();
+
 	// Now merge our children
 	for (KeyValues* baseChild = baseKV->m_pSub; baseChild != NULL; baseChild = baseChild->m_pPeer)
 	{
@@ -2078,7 +2110,8 @@ void KeyValues::RecursiveMergeKeyValues(KeyValues* baseKV)
 		{
 			KeyValues* dat = baseChild->MakeCopy();
 			Assert(dat);
-			AddSubKey(dat);
+			AddSubkeyUsingKnownLastChild(dat, pLastChild);
+			pLastChild = dat;
 		}
 	}
 }
@@ -2257,7 +2290,11 @@ KeyValues* KeyValues::MakeCopy(void) const
 static const char* s_LastFileLoadingFrom = "unknown"; // just needed for error messages
 static constexpr ssize_t kMaxKvDiskBytes = 64 * 1024 * 1024;
 static constexpr int kKvIncludeDepthMax = 8;
+static constexpr int kKvIncludeCountMax = 128;
+static constexpr ssize_t kKvIncludeBytesMax = 16 * 1024 * 1024;
 static int s_kvIncludeDepth = 0;
+static int s_kvIncludeCount = 0;
+static ssize_t s_kvIncludeBytes = 0;
 CExpressionEvaluator g_ExpressionEvaluator;
 
 #define INTERNALWRITE( pData, nLen ) InternalWrite( pFileSystem, pHandle, pBuf, pData, nLen )
@@ -4114,6 +4151,12 @@ bool KeyValues::LoadFromFile(IBaseFileSystem* filesystem, const char* resourceNa
 {
 	//TM_ZONE_FILTERED( TELEMETRY_LEVEL0, 50, TMZF_NONE, "%s %s", __FUNCTION__, tmDynamicString( TELEMETRY_LEVEL0, resourceName ) );
 
+	if (s_kvIncludeDepth == 0)
+	{
+		s_kvIncludeCount = 0;
+		s_kvIncludeBytes = 0;
+	}
+
 	FileHandle_t f = filesystem->Open(resourceName, "rb", pathID);
 	if (!f)
 		return false;
@@ -4136,6 +4179,18 @@ bool KeyValues::LoadFromFile(IBaseFileSystem* filesystem, const char* resourceNa
 		filesystem->Close(f);
 		return false;
 	}
+
+	if (s_kvIncludeDepth > 0
+		&& (fileSize > kKvIncludeBytesMax || s_kvIncludeBytes > kKvIncludeBytesMax - fileSize))
+	{
+		Warning(eDLL_T::COMMON, "[KV-DISK] '%s' include bytes over cap -- skipped\n",
+			resourceName);
+		filesystem->Close(f);
+		return false;
+	}
+
+	if (s_kvIncludeDepth > 0)
+		s_kvIncludeBytes += fileSize;
 
 	const uint64_t bufSize = ((IFileSystem*)filesystem)->GetOptimalReadSize(f, fileSize+2);
 	char* const pBuf = (char*)((IFileSystem*)filesystem)->AllocOptimalReadBuffer(f, bufSize, 0);
@@ -4208,6 +4263,14 @@ void KeyValues::ParseIncludedKeys(char const* resourceName, const char* filetoin
 		return;
 	}
 
+	if (s_kvIncludeCount >= kKvIncludeCountMax)
+	{
+		Warning(eDLL_T::COMMON, "[KV-DISK] include count over %d -- skipped '%s'\n",
+			kKvIncludeCountMax, filetoinclude);
+		return;
+	}
+
+	++s_kvIncludeCount;
 	++s_kvIncludeDepth;
 
 	// Get relative subdirectory
@@ -4284,6 +4347,8 @@ void KeyValues::RecursiveMergeKeyValues(KeyValues* baseKV)
 	// Merge ourselves
 	// we always want to keep our value, so nothing to do here
 
+	KeyValues* pLastChild = FindLastSubKey();
+
 	// Now merge our children
 	for (KeyValues* baseChild = baseKV->m_pSub; baseChild != NULL; baseChild = baseChild->m_pPeer)
 	{
@@ -4307,7 +4372,8 @@ void KeyValues::RecursiveMergeKeyValues(KeyValues* baseKV)
 		{
 			KeyValues* dat = baseChild->MakeCopy();
 			Assert(dat);
-			AddSubKey(dat);
+			AddSubkeyUsingKnownLastChild(dat, pLastChild);
+			pLastChild = dat;
 		}
 	}
 }

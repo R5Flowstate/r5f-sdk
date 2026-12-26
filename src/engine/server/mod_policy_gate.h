@@ -11,6 +11,8 @@ inline void(*v_CHostState_State_GameShutDown)(class CHostState* thisptr) = nullp
 
 void ModPolicyGate_OnFrame(void);
 void ModPolicyGate_ResetAll(void);
+// A client with an engine mod has been let in since this server started.
+bool ModPolicyGate_EngineModSeen(void);
 
 ///////////////////////////////////////////////////////////////////////////////
 class VModPolicyGate : public IDetour

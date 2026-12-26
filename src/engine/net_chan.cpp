@@ -624,6 +624,7 @@ void VNetChan::Detour(const bool bAttach) const
 #include "engine/server/server.h"
 #include "engine/client/client.h"
 #include "engine/server/demo_record_sv.h"
+#include "engine/server/snapshot_send.h"
 #include "server/vengineserver_impl.h"
 #include <cmath>
 
@@ -1321,6 +1322,9 @@ bool CNetChan::ProcessMessages(bf_read* buf)
                 const bool bRepeat = (s_pLastChan == this && s_nLastKey == nKey);
                 s_pLastChan = this;
                 s_nLastKey = nKey;
+
+                if (cmd == 5 && !bWouldReconnect)
+                    SnapshotSend_OnClientSignonState(this, nState);
 
                 if (bWouldReconnect || !bRepeat)
                 {

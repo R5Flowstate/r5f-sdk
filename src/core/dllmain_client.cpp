@@ -26,6 +26,7 @@
 #include "engine/client/clientstate.h"
 #include "ebisusdk/EbisuSDK.h"
 #include "engine/client/demo_bridge.h"
+#include "engine/client/local_lobby.h"
 #include "common/global.h"
 /*****************************************************************************/
 #include "windows/id3dx.h"
@@ -41,6 +42,7 @@
 #include "engine/sys_mainwind.h"
 #include "filesystem/filesystem.h"
 #include "pluginsystem/modsystem.h"
+#include "pluginsystem/pluginhost.h"
 #include "vstdlib/keyvaluessystem.h"
 #include "vscript/vscript_s21_override.h"
 #include "vscript/vsquirrel_s21.h"
@@ -1344,6 +1346,10 @@ void SDK_Shutdown()
 	}
 
 	Msg(eDLL_T::NONE, "SDK shutdown initiated\n");
+
+	PluginHost_Shutdown();
+
+	LocalLobby_Stop("shutdown");
 
 	DemoRecord_Shutdown();
 

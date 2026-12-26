@@ -31,6 +31,8 @@ void WeaponScriptVars_RegisterS21EWeaponVarAliases(CSquirrelVM* s);
 // Native settings slot backing an S21-only weapon key, or nullptr.
 const char* WeaponScriptVars_GetReservedSlot(const char* s21Key);
 float WeaponScriptVars_GetScriptFloat0(void* pWeapon);
+int WeaponScriptVars_GetServerScriptInt1(void* pWeapon);
+float WeaponScriptVars_GetServerScriptTime1(void* pWeapon);
 void WeaponScriptVars_SetScriptFloat0(void* pWeapon, float value);
 void WeaponScriptVars_LevelShutdown();
 

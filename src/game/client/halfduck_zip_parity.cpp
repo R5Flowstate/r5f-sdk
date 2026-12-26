@@ -12,6 +12,7 @@
 #include "engine/client/net_bridge_internal.h"
 #include "game/client/halfduck_zip_parity.h"
 #include "game/client/zipline_disconnect.h"
+#include "game/client/mantle_boost.h"
 
 //-----------------------------------------------------------------------------
 // Raw layout constants -- read off this engine's own Duck.
@@ -350,7 +351,7 @@ static void HalfDuck_FsmTraceEmit(
 //-----------------------------------------------------------------------------
 // Post-orig: engine writes the latch on the standing->duck edge; consumer reads later.
 //-----------------------------------------------------------------------------
-static double __fastcall Hook_C_GameMovement_Duck(void* ctx)
+static double HalfDuck_Duck(void* ctx)
 {
 	uint8_t* const player = ctx
 		? *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(ctx) + HD_CTX_OFF_PLAYER)
@@ -480,6 +481,15 @@ static double __fastcall Hook_C_GameMovement_Duck(void* ctx)
 	const bool bZipNow = v_C_Player__Zipline_IsZiplining(player);
 	ZipDisc_OnCommand(player, post.nGroundEnt != -1, bZipNow);
 
+	return flResult;
+}
+
+static double __fastcall Hook_C_GameMovement_Duck(void* ctx)
+{
+	MantleBoostDuckGate_t mbGate;
+	MantleBoostClient_BeforeDuck(ctx, mbGate);
+	const double flResult = HalfDuck_Duck(ctx);
+	MantleBoostClient_AfterDuck(ctx, mbGate);
 	return flResult;
 }
 

@@ -7,6 +7,7 @@
 
 
 #include "context_action.h"
+#include "game/shared/dt_extend.h"
 #include "game/shared/edict_dirty.h"
 #include "game/shared/vscript_gamedll_defs.h"
 #include "vscript/languages/squirrel_re/include/sqvm.h"
@@ -38,6 +39,11 @@ static SQRESULT Script_ContextAction_SetEmoting(HSQUIRRELVM v)
 	void* pEnt = nullptr;
 	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pEnt)) || !pEnt)
 		SCRIPT_CHECK_AND_RETURN(v, SQ_ERROR);
+	if (!DTExtend_EntityHasSendTable(pEnt, "DT_BaseCombatCharacter"))
+	{
+		Warning(eDLL_T::SERVER, "[CTX-ACT] SetEmoting refused: not a combat character\n");
+		SCRIPT_CHECK_AND_RETURN(v, SQ_ERROR);
+	}
 
 	int* const pField = ContextAction_Field(pEnt);
 	const int cur = *pField;
@@ -58,6 +64,11 @@ static SQRESULT Script_ContextAction_ClearEmoting(HSQUIRRELVM v)
 	void* pEnt = nullptr;
 	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pEnt)) || !pEnt)
 		SCRIPT_CHECK_AND_RETURN(v, SQ_ERROR);
+	if (!DTExtend_EntityHasSendTable(pEnt, "DT_BaseCombatCharacter"))
+	{
+		Warning(eDLL_T::SERVER, "[CTX-ACT] ClearEmoting refused: not a combat character\n");
+		SCRIPT_CHECK_AND_RETURN(v, SQ_ERROR);
+	}
 
 	int* const pField = ContextAction_Field(pEnt);
 	const int cur = *pField;
@@ -80,6 +91,11 @@ static SQRESULT Script_ContextAction_IsEmoting(HSQUIRRELVM v)
 	void* pEnt = nullptr;
 	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pEnt)) || !pEnt)
 		SCRIPT_CHECK_AND_RETURN(v, SQ_ERROR);
+	if (!DTExtend_EntityHasSendTable(pEnt, "DT_BaseCombatCharacter"))
+	{
+		Warning(eDLL_T::SERVER, "[CTX-ACT] IsEmoting refused: not a combat character\n");
+		SCRIPT_CHECK_AND_RETURN(v, SQ_ERROR);
+	}
 
 	sq_pushbool(v, *ContextAction_Field(pEnt) == kContextActionEmote);
 	SCRIPT_CHECK_AND_RETURN(v, SQ_OK);

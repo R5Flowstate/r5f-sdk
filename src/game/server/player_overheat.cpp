@@ -15,18 +15,21 @@
 #include "game/shared/player_extend_sidecar.h"
 #include "game/shared/edict_dirty.h"
 #include "game/server/player_overheat.h"
+#include "game/server/akimbo.h"
+#include "game/server/script_error_guard.h"
 #include "game/server/baseentity.h"
 #include "game/server/entitylist.h"
 #include "game/server/r1/weapon_x.h"
 #include "public/tier1/sdk_parse.h"
 #include "public/tier1/strtools.h"
+#include "pluginsystem/modsystem.h"
 #include "public/globalvars_base.h"
 
 #include <unordered_map>
 #include <string>
-#include <fstream>
+#include <sstream>
 
-extern CGlobalVars* gpGlobals;
+#include "game/server/game_globals.h"
 
 // Server CWeapon inline classname char[65] (same slot as vscript_server diag).
 static constexpr int SERVER_WEAPON_NAME_OFFSET = 0x15B0;
@@ -48,7 +51,6 @@ static ConVar bridge_player_overheat_diag("bridge_player_overheat_diag", "0",
 struct PlayerOverheatWeaponConfig
 {
 	bool doesPlayerOverheat = true;
-	bool hasPerBullet = false;
 	float perBullet = 0.0f;
 };
 
@@ -117,7 +119,7 @@ static void* PlayerOverheat_GetWeaponOwner(void* pWeapon)
 }
 
 //-----------------------------------------------------------------------------
-// does_player_overheat defaults true (explicit 0 disables). Absent per_bullet = no meter.
+// does_player_overheat defaults true (explicit 0 disables). Only positive per-bullet values override timing.
 //-----------------------------------------------------------------------------
 static PlayerOverheatWeaponConfig LoadPlayerOverheatWeaponConfigFromFile(
 	const std::string& weaponClassName)
@@ -134,24 +136,11 @@ static PlayerOverheatWeaponConfig LoadPlayerOverheatWeaponConfigFromFile(
 		return config;
 	}
 
-	const char* searchPaths[] = {
-		"platform/scripts/weapons/"
-	};
-
-	std::ifstream file;
-	for (const char* basePath : searchPaths)
-	{
-		const std::string path = std::string(basePath) + weaponClassName + ".txt";
-		// Failed open leaves failbit; open refuses to reopen without clear().
-		file.clear();
-		file.open(path);
-		if (file.is_open())
-			break;
-	}
-
-	if (!file.is_open())
+	std::string fileText;
+	if (!ModSystem_ReadWeaponFile(weaponClassName.c_str(), fileText))
 		return config;
 
+	std::istringstream file(fileText);
 	std::string line;
 	while (std::getline(file, line))
 	{
@@ -176,7 +165,6 @@ static PlayerOverheatWeaponConfig LoadPlayerOverheatWeaponConfigFromFile(
 		}
 		else if (key == "player_overheat_per_bullet")
 		{
-			config.hasPerBullet = true;
 			config.perBullet = static_cast<float>(Sdk_ParseFloat(value));
 		}
 	}
@@ -272,6 +260,13 @@ static SQRESULT Script_DoesWeaponPlayerOverheat(HSQUIRRELVM v)
 		sq_pushbool(v, false);
 		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 	}
+	if (!DTExtend_EntityHasSendTable(pWeapon, "DT_WeaponX"))
+	{
+		Warning(eDLL_T::SERVER,
+			"[PlayerOverheat] entity is not a weapon -- DoesWeaponPlayerOverheat ignored\n");
+		sq_pushbool(v, false);
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	}
 
 	char className[65];
 	V_strncpy(className,
@@ -328,7 +323,32 @@ static void PlayerOverheat_RaiseEvent(void* pPlayer, void* pWeapon)
 	ScriptVariant_t args[2];
 	args[0] = hPlayer;
 	args[1] = hWeapon;
-	g_pServerScript->ExecuteFunction(hFunc, args, 2, nullptr, nullptr);
+	ScriptErrorGuard_s guard;
+	ScriptErrorGuard_Begin(guard);
+	const bool bStatusError = g_pServerScript->ExecuteFunction(hFunc, args, 2, nullptr, nullptr) == SCRIPT_ERROR;
+	if (ScriptErrorGuard_End(guard) || bStatusError)
+		Warning(eDLL_T::SERVER, "[PlayerOverheat] CodeCallback_OnPlayerOverheat script error -- ignored\n");
+}
+
+// The client budgets 100 heat over 1.33 seconds. GetFireInterval includes
+// fire_duration and the reciprocal of the current (modified) fire rate.
+static float PlayerOverheat_FromCadence(void* pWeapon)
+{
+	float interval;
+	if (!Weapon_GetFireInterval(pWeapon, interval))
+		return 0.0f;
+
+	// Server CWeaponX::m_modVars. Use the configured burst length, not the
+	// remaining shots in the current burst.
+	const auto* const vars = static_cast<const unsigned char*>(pWeapon) + 0x17E0;
+	const int burstCount = *reinterpret_cast<const int*>(vars + 0x34);
+	const float rechamberTime = *reinterpret_cast<const float*>(vars + 0x4B0);
+	interval += 0.5f * rechamberTime;
+	if (burstCount > 0)
+		interval += *reinterpret_cast<const float*>(vars + 0x38) / burstCount;
+
+	constexpr float heatDuration = 1.33f;
+	return interval > heatDuration ? 90.0f : interval * PLAYER_OVERHEAT_MAX / heatDuration;
 }
 
 //-----------------------------------------------------------------------------
@@ -343,11 +363,18 @@ void PlayerOverheat_OnWeaponFired(void* pWeapon)
 	if (!bridge_player_overheat.GetBool())
 		return;
 
+	if (!DTExtend_EntityHasSendTable(pWeapon, "DT_WeaponX"))
+		return;
+
 	void* const pPlayer = PlayerOverheat_GetWeaponOwner(pWeapon);
-	if (!pPlayer)
+	if (!pPlayer || !DTExtend_EntityHasSendTable(pPlayer, "DT_BaseCombatCharacter"))
 		return;
 
 	if (BCCExtend_GetI32(pPlayer, offsetof(BCCExtendWire, m_bIsPlayerOverheating)) == 0)
+		return;
+
+	// The client predicts no heat for abilities, grenades and melee.
+	if (Weapon_IsOffhand(pWeapon))
 		return;
 
 	char className[65];
@@ -358,11 +385,13 @@ void PlayerOverheat_OnWeaponFired(void* pWeapon)
 	const PlayerOverheatWeaponConfig& config = GetPlayerOverheatWeaponConfig(className);
 	if (!config.doesPlayerOverheat)
 		return;
-	if (!config.hasPerBullet)
+
+	const float perShot = config.perBullet > 0.0f ? config.perBullet : PlayerOverheat_FromCadence(pWeapon);
+	if (!(perShot > 0.0f))
 		return;
 
-	float flNext = BCCExtend_GetF32(pPlayer, offsetof(BCCExtendWire, m_playerOverheatValue))
-		+ config.perBullet;
+	const float current = BCCExtend_GetF32(pPlayer, offsetof(BCCExtendWire, m_playerOverheatValue));
+	float flNext = truncf(current + perShot);
 	if (flNext < 0.0f)
 		flNext = 0.0f;
 	else if (flNext > PLAYER_OVERHEAT_MAX)
@@ -381,7 +410,7 @@ void PlayerOverheat_OnWeaponFired(void* pWeapon)
 			Msg(eDLL_T::SERVER,
 				"[PlayerOverheat] accumulate class='%s' per=%.1f value=%.1f\n",
 				(className && className[0]) ? className : "(empty)",
-				config.perBullet, flNext);
+				perShot, flNext);
 		}
 	}
 

@@ -27,6 +27,7 @@ extern uint8_t* g_pOrigPdataDef;
 extern const size_t   kSdkPdefBufferSize;
 extern const uint32_t kSdkPdefArrayBaseOff;
 extern const uint32_t kSdkPdefEntryCount;
+extern const uint32_t kSdkPdefItemsCap;     // struct item definitions LoadDef accepts
 extern const uint32_t kSdkPdefCounterOff;
 extern const uint32_t kSdkPdefSubTableOff;  // baseStruct ptr offset within g_pSdkPdataDef
 

@@ -30,7 +30,7 @@ static bool s_bPatched = false;
 static void* s_pReadReliable = nullptr;
 
 static ConVar sdk_netchan_relrecv_free("sdk_netchan_relrecv_free", "1",
-	FCVAR_RELEASE,
+	FCVAR_DEVELOPMENTONLY,
 	"Free the live reliable-receive buffer before a first-fragment store. 0 = stock.");
 
 static void RelRecv_WarnFree(void* pOld, void* pNew)

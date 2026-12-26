@@ -132,6 +132,13 @@ void DetourRegistry_LoadConfig(const char* configPath)
 
 		if (_stricmp(state, "disabled") == 0 || _stricmp(state, "skip") == 0)
 		{
+			if (_stricmp(name, "VClientStringCmdRestrict") == 0
+				|| _stricmp(name, "VScriptRemoteS2CGate") == 0
+				|| _stricmp(name, "VNetChan") == 0)
+			{
+				Warning(eDLL_T::ENGINE, "[DETOUR] cfg cannot disable %s\n", name);
+				continue;
+			}
 			g_DisabledClasses.insert(name);
 			loaded++;
 		}

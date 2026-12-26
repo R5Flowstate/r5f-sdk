@@ -28,10 +28,11 @@ static ConVar sdk_settings_assets_table_size("sdk_settings_assets_table_size",
 	"(default engine cap is 8192). Range [8192, 32768] -- must be a power "
 	"of 2 and fit in uint16 wire encoding.");
 
-// ParticleEffectNames table-only grow 2048->4096. Parallel structure stays 2048.
+// ParticleEffectNames grow 2048 -> kParticleEffectNamesSize (string_table_grow.h); the
+// networked index width follows it (dt_extend kEffectIndexBits).
 static ConVar sdk_particle_effect_table_grow("sdk_particle_effect_table_grow",
 	"1", FCVAR_DEVELOPMENTONLY | FCVAR_REPLICATED,
-	"Grow ParticleEffectNames network string table 2048->4096. 1=grow, 0=stock 2048. Restart required.");
+	"Grow ParticleEffectNames network string table past the stock 2048 (to kParticleEffectNamesSize). 1=grow, 0=stock 2048. Restart required.");
 
 //-----------------------------------------------------------------------------
 // modelprecache sizing is owned by weapon_legendary_ext.cpp (table + model_t* array together).
@@ -56,7 +57,7 @@ void VStringTableGrow::Detour(const bool bAttach) const
 
 	// SettingsAssets CreateStringTable: unique LEA disp32 C2 3A 65 00; imm32 at +16.
 	CMemory hit = Module_FindPattern(g_GameDll,
-		"4C 8D 05 C2 3A 65 00 48 89 05 ?? ?? ?? ?? 41 B9 00 20 00 00");
+		"4C 8D 05 C2 3A 65 00 48 89 05 ?? ?? ?? ?? 41 B9 ?? ?? ?? ??"); // the imm is this patch's site
 	if (!hit)
 	{
 		Warning(eDLL_T::ENGINE,
@@ -69,7 +70,7 @@ void VStringTableGrow::Detour(const bool bAttach) const
 	const uint32_t expected = 0x2000u;
 	uint32_t current = 0;
 	memcpy(&current, pImm, 4);
-	if (current != expected)
+	if (current != expected && current != static_cast<uint32_t>(target))
 	{
 		Warning(eDLL_T::ENGINE,
 			"[string-table] SettingsAssets imm32 mismatch @ %p "
@@ -95,7 +96,7 @@ void VStringTableGrow::Detour(const bool bAttach) const
 		"[string-table] SettingsAssets max entries patched: 0x%X -> 0x%X "
 		"(@ %p)\n", expected, newSize, pImm);
 
-	// ParticleEffectNames 0x800 -> 0x1000. Read +sdk_particle_effect_table_grow from the command line (this Detour runs before launch-cvar apply).
+	// ParticleEffectNames 0x800 -> kParticleEffectNamesSize. Read +sdk_particle_effect_table_grow from the command line (this Detour runs before launch-cvar apply).
 	bool growEnabled = sdk_particle_effect_table_grow.GetBool();
 	{
 		const char* pszVal = nullptr;
@@ -124,7 +125,7 @@ void VStringTableGrow::Detour(const bool bAttach) const
 		else
 		{
 			uint8_t* pJmp = reinterpret_cast<uint8_t*>(fullHit.GetPtr() + 0x1E);
-			if (*pJmp != 0xE9)
+			if (*pJmp != 0xE9 && *pJmp != 0xC3)
 			{
 				Warning(eDLL_T::ENGINE,
 					"[string-table] table-full tail-jmp byte mismatch @ %p "
@@ -155,7 +156,7 @@ void VStringTableGrow::Detour(const bool bAttach) const
 	else
 	{
 		CMemory particleHit = Module_FindPattern(g_GameDll,
-			"4C 8D 05 82 3C 65 00 48 89 05 ?? ?? ?? ?? 41 B9 00 08 00 00");
+			"4C 8D 05 82 3C 65 00 48 89 05 ?? ?? ?? ?? 41 B9 ?? ?? ?? ??");
 		if (!particleHit)
 		{
 			Warning(eDLL_T::ENGINE,
@@ -168,7 +169,7 @@ void VStringTableGrow::Detour(const bool bAttach) const
 			const uint32_t partExpected = 0x0800u;
 			uint32_t partCurrent = 0;
 			memcpy(&partCurrent, pPartImm, 4);
-			if (partCurrent != partExpected)
+			if (partCurrent != partExpected && partCurrent != static_cast<uint32_t>(kParticleEffectNamesSize))
 			{
 				Warning(eDLL_T::ENGINE,
 					"[string-table] ParticleEffectNames imm32 mismatch @ %p "
@@ -177,7 +178,7 @@ void VStringTableGrow::Detour(const bool bAttach) const
 			}
 			else
 			{
-				const uint32_t newPartSize = 0x1000u;
+				const uint32_t newPartSize = static_cast<uint32_t>(kParticleEffectNamesSize);
 				DWORD oldPartProt = 0;
 				if (!VirtualProtect(pPartImm, 4, PAGE_EXECUTE_READWRITE, &oldPartProt))
 				{
@@ -194,6 +195,73 @@ void VStringTableGrow::Detour(const bool bAttach) const
 						"[string-table] ParticleEffectNames max entries patched: "
 						"0x%X -> 0x%X (@ %p)\n",
 						partExpected, newPartSize, pPartImm);
+				}
+			}
+		}
+	}
+
+	// ImpactEffectTableNames 0x100 -> kImpactEffectTableNamesSize: unique LEA disp32 67 3C 65 00; imm32 at +16.
+	CMemory impactHit = Module_FindPattern(g_GameDll,
+		"4C 8D 05 67 3C 65 00 48 89 05 ?? ?? ?? ?? 41 B9 ?? ?? ?? ??");
+	if (!impactHit)
+	{
+		Warning(eDLL_T::ENGINE,
+			"[string-table] ImpactEffectTableNames imm32 site not found -- "
+			"engine retains stock 256-entry cap.\n");
+	}
+	else
+	{
+		uint8_t* pImpactImm = reinterpret_cast<uint8_t*>(impactHit.GetPtr() + 16);
+		uint32_t impactCurrent = 0;
+		memcpy(&impactCurrent, pImpactImm, 4);
+		DWORD oldImpactProt = 0;
+		if (impactCurrent != 0x100u && impactCurrent != static_cast<uint32_t>(kImpactEffectTableNamesSize))
+		{
+			Warning(eDLL_T::ENGINE,
+				"[string-table] ImpactEffectTableNames imm32 mismatch @ %p "
+				"(expected 0x100 got 0x%X) -- not patching.\n", pImpactImm, impactCurrent);
+		}
+		else if (!VirtualProtect(pImpactImm, 4, PAGE_EXECUTE_READWRITE, &oldImpactProt))
+		{
+			Warning(eDLL_T::ENGINE,
+				"[string-table] VirtualProtect failed @ %p (gle=%lu)\n",
+				pImpactImm, GetLastError());
+		}
+		else
+		{
+			const uint32_t newImpactSize = static_cast<uint32_t>(kImpactEffectTableNamesSize);
+			memcpy(pImpactImm, &newImpactSize, 4);
+			VirtualProtect(pImpactImm, 4, oldImpactProt, &oldImpactProt);
+			FlushInstructionCache(GetCurrentProcess(), pImpactImm, 4);
+			Msg(eDLL_T::ENGINE,
+				"[string-table] ImpactEffectTableNames max entries patched: "
+				"0x100 -> 0x%X (@ %p)\n", newImpactSize, pImpactImm);
+
+			// SetRagdollImpactFX rejects an index > 0xFF ("tableIndex must be in the
+			// interval [0, 256)", a script error = host shutdown). Bound check imm32
+			// at +8, the message's upper bound imm32 at +0x8A.
+			CMemory ragdollHit = Module_FindPattern(g_GameDll,
+				"44 8B CA 4C 8B C1 81 FA FF 00 00 00 77 ?? 41 BA 00 02 00 00");
+			uint8_t* const pFn = ragdollHit ? reinterpret_cast<uint8_t*>(ragdollHit.GetPtr()) : nullptr;
+			const uint8_t kMsgBound[] = { 0x41, 0xB8, 0x00, 0x01, 0x00, 0x00 };
+			if (!pFn || memcmp(pFn + 0x88, kMsgBound, sizeof(kMsgBound)) != 0)
+			{
+				Warning(eDLL_T::ENGINE,
+					"[string-table] SetRagdollImpactFX bound check not found -- "
+					"impact tables past 256 fail there.\n");
+			}
+			else
+			{
+				DWORD oldRagProt = 0;
+				if (VirtualProtect(pFn, 0x90, PAGE_EXECUTE_READWRITE, &oldRagProt))
+				{
+					const uint32_t nMaxIndex = newImpactSize - 1;
+					memcpy(pFn + 8, &nMaxIndex, 4);
+					memcpy(pFn + 0x8A, &newImpactSize, 4);
+					VirtualProtect(pFn, 0x90, oldRagProt, &oldRagProt);
+					FlushInstructionCache(GetCurrentProcess(), pFn, 0x90);
+					Msg(eDLL_T::ENGINE,
+						"[string-table] SetRagdollImpactFX bound 0xFF -> 0x%X (@ %p)\n", nMaxIndex, pFn);
 				}
 			}
 		}

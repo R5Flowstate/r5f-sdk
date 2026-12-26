@@ -164,7 +164,9 @@ void CBaseFileSystem::VAddMapPackFile(CBaseFileSystem* pFileSystem, const char* 
 static bool FileSystem_IsStalePlaylistPreload(const char* const pszVpkPath)
 {
 	static const char* s_pszBootMap = CommandLine()->ParmValue("+map", (const char*)nullptr);
-	static bool s_bBootMapPending = (s_pszBootMap && s_pszBootMap[0]);
+	// Only a level VPK clears the filter below, so a boot map without one (mod maps) must never arm it, or every
+	// later changelevel to a level would have its VPK skipped.
+	static bool s_bBootMapPending = (s_pszBootMap && !V_strncmp(s_pszBootMap, "mp_rr_", sizeof("mp_rr_") - 1));
 
 	if (!s_bBootMapPending || fs_stalePlaylistPreload.GetBool())
 		return false;

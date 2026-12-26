@@ -724,8 +724,41 @@ studiomodelcache_t* CMDLCache::GetModelCache(const MDLHandle_t handle)
 //-----------------------------------------------------------------------------
 vcollide_t* CMDLCache::GetVCollide(CMDLCache* const cache, const MDLHandle_t handle)
 {
-    // Native passthrough.
+    // The native getter dereferences the model and physics caches without checking them, so a
+    // model that is missing from the loaded paks (a name-only dictionary entry) faults here.
+    if (!HasPhysicsCache(cache, handle))
+        return nullptr;
+
     return CMDLCache__GetVCollide(cache, handle);
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: whether the model behind a handle is loaded with a physics cache
+//-----------------------------------------------------------------------------
+bool CMDLCache::HasPhysicsCache(CMDLCache* const cache, const MDLHandle_t handle)
+{
+    if (handle == MDLHANDLE_INVALID)
+        return false;
+
+    const studiomodelcache_t* const modelCache = cache->GetModelCache(handle);
+
+    if (!IsValidDataCacheHandle(modelCache) || !modelCache->GetPhysicsCache())
+    {
+        static CThreadFastMutex s_warnMutex;
+        static std::unordered_set<MDLHandle_t> s_warned;
+        bool bFirst;
+        {
+            AUTO_LOCK(s_warnMutex);
+            bFirst = s_warned.insert(handle).second;
+        }
+
+        if (bFirst)
+            Warning(eDLL_T::ENGINE, "[MDL-PHYS] model \"%s\" is not loaded; no collision for it.\n", cache->GetModelName(handle));
+
+        return false;
+    }
+
+    return true;
 }
 
 //-----------------------------------------------------------------------------
@@ -737,6 +770,9 @@ vcollide_t* CMDLCache::GetVCollide(CMDLCache* const cache, const MDLHandle_t han
 void* CMDLCache::GetPhysicsGeometry(CMDLCache* const cache, const MDLHandle_t handle)
 {
     // Native passthrough: door/static-prop path, geoms trace BVH.
+    if (!HasPhysicsCache(cache, handle))
+        return nullptr;
+
     return CMDLCache__GetPhysicsGeometry(cache, handle);
 }
 
@@ -796,7 +832,60 @@ studiohwdata_t* CMDLCache::GetHardwareData(CMDLCache* const cache, const MDLHand
 //-----------------------------------------------------------------------------
 studiohdr_t* CMDLCache::GetErrorModel(void)
 {
+    // The fallback used to be remembered only as a side effect of FindMDL landing on the
+    // error model, which nothing on the dedi does before the first missing model, so every
+    // missing model was fatal. Resolve mdl/error.rmdl by name when nothing is cached yet.
+    if (!g_StudioMdlFallbackHandler.HasFallbackModel() && g_pMDLCache)
+        g_pMDLCache->FindErrorModelByName();
+
     return g_StudioMdlFallbackHandler.GetFallbackModelHeader();
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: caches mdl/error.rmdl as the fallback model, found by name in the
+//          model dictionary (its header names itself "mdl/error", without the
+//          extension, so the name check in FindMDL never matches it)
+// Output : true if the fallback is set
+//-----------------------------------------------------------------------------
+bool CMDLCache::FindErrorModelByName(void)
+{
+    MDLHandle_t handle;
+    studiodata_t* studioData;
+    {
+        AUTO_LOCK(m_MDLMutex);
+        handle = m_MDLDict.Find(ERROR_MODEL);
+
+        if (handle == m_MDLDict.InvalidIndex())
+        {
+            static bool s_bWarned = false;
+            if (!s_bWarned)
+            {
+                s_bWarned = true;
+                Warning(eDLL_T::ENGINE, "[MDL-FALLBACK] \"%s\" is not in the model dictionary yet; no fallback model.\n", ERROR_MODEL);
+            }
+            return false;
+        }
+
+        studioData = m_MDLDict.Element(handle);
+    }
+
+    studiomodelcache_t* const modelCache = studioData ? studioData->GetModelCache() : nullptr;
+    studiohdr_t* const studioHdr = IsValidDataCacheHandle(modelCache) ? modelCache->GetStudioHdr() : nullptr;
+
+    if (!studioHdr)
+    {
+        static bool s_bWarned = false;
+        if (!s_bWarned)
+        {
+            s_bWarned = true;
+            Warning(eDLL_T::ENGINE, "[MDL-FALLBACK] \"%s\" (handle %hu) has no loaded model data; no fallback model.\n", ERROR_MODEL, handle);
+        }
+        return false;
+    }
+
+    g_StudioMdlFallbackHandler.SetFallbackModel(studioHdr, handle);
+    Msg(eDLL_T::ENGINE, "[MDL-FALLBACK] \"%s\" (handle %hu) is the fallback for missing models.\n", ERROR_MODEL, handle);
+    return true;
 }
 const char* CMDLCache::GetErrorModelName(void)
 {

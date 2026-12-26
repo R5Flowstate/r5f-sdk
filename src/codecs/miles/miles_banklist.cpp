@@ -387,6 +387,23 @@ static unsigned long long ModBank_U64(const unsigned char* const pBuf, const uns
 	return nVal;
 }
 
+static bool ModBank_EntriesFit(const unsigned long long nEntries, const unsigned long long nFileSize,
+	const unsigned int nCount)
+{
+	if (nEntries > nFileSize || nEntries > 0xFFFFFFFFull)
+	{
+		Warning(eDLL_T::AUDIO, "[MILES-BANK] bank entries offset out of range\n");
+		return false;
+	}
+	const unsigned long long nSpan = static_cast<unsigned long long>(nCount) * MPRJ_BANKENTRY_SIZE;
+	if (nSpan > nFileSize - nEntries)
+	{
+		Warning(eDLL_T::AUDIO, "[MILES-BANK] bank entries table exceeds file\n");
+		return false;
+	}
+	return true;
+}
+
 static bool ModBank_FileSize(const char* const pszPath, unsigned long long* const pSize)
 {
 	WIN32_FILE_ATTRIBUTE_DATA fad = {};
@@ -555,7 +572,7 @@ static bool ModBank_BuildProject(const std::vector<unsigned char>& disk, const u
 	const unsigned long long nStrings = ModBank_U64(disk.data(), MPRJ_STRINGS_OFF);
 	const unsigned long long nEntries = ModBank_U64(disk.data(), MPRJ_BANKENTRIES_OFF);
 	if (disk[MPRJ_BANK_COUNT_OFF] != 2 || nFileSize < 0x100 || nFileSize > disk.size()
-		|| nStrings > nFileSize || nEntries + 2 * MPRJ_BANKENTRY_SIZE > nFileSize)
+		|| nStrings > nFileSize || !ModBank_EntriesFit(nEntries, nFileSize, 2))
 	{
 		return false;
 	}
@@ -614,7 +631,7 @@ static bool ModBank_VerifyProjectBytes(const std::vector<unsigned char>& img,
 	}
 
 	const unsigned long long nEntries = ModBank_U64(img.data(), MPRJ_BANKENTRIES_OFF);
-	if (nEntries + 3 * MPRJ_BANKENTRY_SIZE > nFileSize)
+	if (!ModBank_EntriesFit(nEntries, nFileSize, 3))
 		return false;
 
 	return ModBank_U32(img.data(), static_cast<unsigned int>(nEntries)) == 0
@@ -851,7 +868,7 @@ static bool ModBank_ValidateAndBuild(char* const pszOutName, const size_t nNameC
 
 	const unsigned long long nEntries = ModBank_U64(diskProject.data(), MPRJ_BANKENTRIES_OFF);
 	const unsigned int nFileSizeP = ModBank_U32(diskProject.data(), MPRJ_FILESIZE_OFF);
-	if (nEntries + 2 * MPRJ_BANKENTRY_SIZE > nFileSizeP || nFileSizeP > diskProject.size())
+	if (!ModBank_EntriesFit(nEntries, nFileSizeP, 2) || nFileSizeP > diskProject.size())
 	{
 		Warning(eDLL_T::AUDIO, "[MILES-BANK] %s bank table out of range -- refusing mod bank '%s'\n",
 			MILES_PROJECT_PATH, szBank);

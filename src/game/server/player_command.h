@@ -47,6 +47,10 @@ protected:
 
 inline void (*CPlayerMove__RunCommand)(CPlayerMove* thisp, CPlayer* player, CUserCmd* ucmd, IMoveHelper* moveHelper);
 
+// Commands this player has handed to RunCommand so far; PhysicsSimulate diffs it
+// across the engine call to separate executed commands from trimmed ones.
+int PlayerMove_RunCount(const CPlayer* player);
+
 // Wrapper entries are counted as CMDCHAIN_WRAPPER_ENTERED (bridge_cmd_chain.h),
 // alongside every other stage of the chain, so the whole path is read off one
 // line instead of one counter per subsystem.

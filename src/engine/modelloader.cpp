@@ -212,10 +212,6 @@ void CMapLoadHelper::Constructor(CMapLoadHelper* loader, int lumpToLoad)
 			return;
 		}
 
-		loader->m_nLumpSize = lumpSize;
-		loader->m_nLumpOffset = lumpOffset;
-		loader->m_nLumpVersion = lump->version;
-
 		FileHandle_t mapFileHandle = *s_MapFileHandle;
 
 		if (mapFileHandle == FILESYSTEM_INVALID_HANDLE)
@@ -223,6 +219,14 @@ void CMapLoadHelper::Constructor(CMapLoadHelper* loader, int lumpToLoad)
 			Error(eDLL_T::ENGINE, EXIT_FAILURE, "Can't load map from invalid handle!!!\n");
 		}
 
+		const int64_t nBspLen = FileSystem()->Size(mapFileHandle);
+		const int64_t nOff = lumpOffset;
+		const int64_t nLen = lumpSize;
+		const bool bPackedRangeOk = nOff >= 0 && nBspLen > 0 && nOff <= nBspLen && nLen <= nBspLen - nOff;
+
+		loader->m_nLumpSize = lumpSize;
+		loader->m_nLumpOffset = lumpOffset;
+		loader->m_nLumpVersion = lump->version;
 		loader->m_nUncompressedLumpSize = lumpSize;
 
 		FileSystemCache fileCache;
@@ -243,6 +247,19 @@ void CMapLoadHelper::Constructor(CMapLoadHelper* loader, int lumpToLoad)
 				// IBaseFileSystem::Read, not IFileSystem::ReadEx.
 				BaseFileSystem()->Read(loader->m_pRawData, lumpSize, hLumpFile);
 				FileSystem()->Close(hLumpFile);
+			}
+			else if (!bPackedRangeOk)
+			{
+				Warning(eDLL_T::ENGINE, "[MAP-LUMP] lump %d offset %d size %d rejected (bsp %lld)\n",
+					lumpToLoad, lumpOffset, lumpSize, static_cast<long long>(nBspLen));
+				delete[] loader->m_pRawData;
+				loader->m_pRawData = nullptr;
+				loader->m_pData = nullptr;
+				loader->m_nLumpSize = 0;
+				loader->m_nLumpOffset = 0;
+				loader->m_nLumpVersion = 0;
+				loader->m_nUncompressedLumpSize = 0;
+				return;
 			}
 			else // Seek to offset in packed BSP file to load the lump.
 			{
@@ -331,6 +348,19 @@ void CMapLoadHelper::Constructor(CMapLoadHelper* loader, int lumpToLoad)
 //-----------------------------------------------------------------------------
 void CMapLoadHelper::Init(void* pMapModel, const char* loadname)
 {
+	// A map load that unwound before its Shutdown (Host_Error longjmp) leaves the
+	// count raised; Init then skips setup and the brush body writes through a null world.
+	if (s_MapLoadCount && *s_MapLoadCount > 0 && v_Map_LoadModel
+		&& _ReturnAddress() == s_pWorldLoadInitRet)
+	{
+		Warning(eDLL_T::ENGINE, "[MAP-LOAD] '%s': load count %d left by an unfinished map load -- closing it\n",
+			loadname ? loadname : "(null)", *s_MapLoadCount);
+
+		// v_Map_LoadModel is the helper's Shutdown: decrements, closes the file at 0.
+		for (int i = 0; *s_MapLoadCount > 0 && i < 16; ++i)
+			v_Map_LoadModel();
+	}
+
 	if (!s_MapLoadCount || *s_MapLoadCount == 1)
 	{
 		s_pCellAABBNodes     = nullptr;
@@ -754,10 +784,6 @@ void CMapLoadHelper::Constructor(CMapLoadHelper* loader, int lumpToLoad)
 			return;
 		}
 
-		loader->m_nLumpSize = lumpSize;
-		loader->m_nLumpOffset = lumpOffset;
-		loader->m_nLumpVersion = lump->version;
-
 		FileHandle_t mapFileHandle = *s_MapFileHandle;
 
 		if (mapFileHandle == FILESYSTEM_INVALID_HANDLE)
@@ -765,6 +791,14 @@ void CMapLoadHelper::Constructor(CMapLoadHelper* loader, int lumpToLoad)
 			Error(eDLL_T::ENGINE, EXIT_FAILURE, "Can't load map from invalid handle!!!\n");
 		}
 
+		const int64_t nBspLen = FileSystem()->Size(mapFileHandle);
+		const int64_t nOff = lumpOffset;
+		const int64_t nLen = lumpSize;
+		const bool bPackedRangeOk = nOff >= 0 && nBspLen > 0 && nOff <= nBspLen && nLen <= nBspLen - nOff;
+
+		loader->m_nLumpSize = lumpSize;
+		loader->m_nLumpOffset = lumpOffset;
+		loader->m_nLumpVersion = lump->version;
 		loader->m_nUncompressedLumpSize = lumpSize;
 
 		FileSystemCache fileCache;
@@ -784,8 +818,12 @@ void CMapLoadHelper::Constructor(CMapLoadHelper* loader, int lumpToLoad)
 		}
 		else
 		{
-			loader->m_pRawData = new byte[lumpSize];
+			const bool bEntLump = (lumpToLoad == LUMP_ENTITIES);
+			const size_t nAlloc = static_cast<size_t>(lumpSize) + (bEntLump ? 1u : 0u);
+			loader->m_pRawData = new byte[nAlloc];
 			loader->m_pData = loader->m_pRawData;
+			if (bEntLump)
+				loader->m_pRawData[lumpSize] = 0;
 
 			FileHandle_t hLumpFile = FileSystem()->Open(lumpPathBuf, "rb");
 			if (hLumpFile != FILESYSTEM_INVALID_HANDLE)
@@ -794,11 +832,26 @@ void CMapLoadHelper::Constructor(CMapLoadHelper* loader, int lumpToLoad)
 				FileSystem()->ReadEx(loader->m_pRawData, lumpSize, lumpSize, hLumpFile);
 				FileSystem()->Close(hLumpFile);
 			}
+			else if (!bPackedRangeOk)
+			{
+				Warning(eDLL_T::ENGINE, "[MAP-LUMP] lump %d offset %d size %d rejected (bsp %lld)\n",
+					lumpToLoad, lumpOffset, lumpSize, static_cast<long long>(nBspLen));
+				delete[] loader->m_pRawData;
+				loader->m_pRawData = nullptr;
+				loader->m_pData = nullptr;
+				loader->m_nLumpSize = 0;
+				loader->m_nLumpOffset = 0;
+				loader->m_nLumpVersion = 0;
+				loader->m_nUncompressedLumpSize = 0;
+				return;
+			}
 			else // Seek to offset in packed BSP file to load the lump.
 			{
 				FileSystem()->Seek(mapFileHandle, loader->m_nLumpOffset, FILESYSTEM_SEEK_HEAD);
 				FileSystem()->ReadEx(loader->m_pRawData, lumpSize, lumpSize, mapFileHandle);
 			}
+			if (bEntLump)
+				loader->m_pRawData[lumpSize] = 0;
 		}
 
 		//---------------------------------------------------------------------

@@ -12,6 +12,11 @@
 #include "tier0/module.h"
 #include "public/tier0/memaddr.h"
 #include "thirdparty/detours/include/detours.h"
+#include "vscript/languages/squirrel_re/include/sqvm.h"
+#include "vscript/languages/squirrel_re/vsquirrel.h"
+#include "vscript/languages/squirrel_re/include/squirrel.h"
+#include "game/shared/vscript_gamedll_defs.h"
+#include "game/shared/edict_dirty.h"
 
 #include <atomic>
 
@@ -31,6 +36,10 @@ static constexpr int kMaxEntIndex = 256;
 // the wire proxy reads it from the snapshot encode path. Count is never widened:
 // the native byte already holds every reachable stack size.
 static std::atomic<uint16_t> s_fullType[kMaxEntIndex][kConsumableInvSlots];
+
+// S30 ConsumableInventoryItem.flags (locked / dummy ammo / infinite ammo amp). The
+// native slot has no room for them; S30 reads them from bits 32..63 of the slot.
+static std::atomic<uint32_t> s_flags[kMaxEntIndex][kConsumableInvSlots];
 
 static inline uint8_t* NativeSlot(const void* player, int slot)
 {
@@ -71,7 +80,10 @@ static void ShadowClearRow(const void* player)
 		return;
 
 	for (int i = 0; i < kConsumableInvSlots; ++i)
+	{
 		s_fullType[ent][i].store(0, std::memory_order_relaxed);
+		s_flags[ent][i].store(0, std::memory_order_relaxed);
+	}
 }
 
 void ConsumableInv_LevelShutdown()
@@ -79,8 +91,81 @@ void ConsumableInv_LevelShutdown()
 	for (int e = 0; e < kMaxEntIndex; ++e)
 	{
 		for (int i = 0; i < kConsumableInvSlots; ++i)
+		{
 			s_fullType[e][i].store(0, std::memory_order_relaxed);
+			s_flags[e][i].store(0, std::memory_order_relaxed);
+		}
 	}
+}
+
+uint32_t ConsumableInv_GetFlagsByEnt(int ent, int slot)
+{
+	if (ent < 0 || ent >= kMaxEntIndex || slot < 0 || slot >= kConsumableInvSlots)
+		return 0;
+
+	return s_flags[ent][slot].load(std::memory_order_relaxed);
+}
+
+//-----------------------------------------------------------------------------
+// Script: per-slot item flags. Set clears them with the row, so scripts write
+// them after every ConsumableInventory_Set, in slot order.
+//-----------------------------------------------------------------------------
+static SQRESULT Script_ConsumableInventory_SetSlotFlags(HSQUIRRELVM v)
+{
+	void* pPlayer = nullptr;
+	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)))
+		return SQ_ERROR;
+
+	SQInteger slot = -1;
+	SQInteger flags = 0;
+	sq_getinteger(v, 2, &slot);
+	sq_getinteger(v, 3, &flags);
+
+	const int ent = pPlayer ? EntIndex(pPlayer) : -1;
+	if (ent < 0 || slot < 0 || slot >= kConsumableInvSlots)
+	{
+		static bool s_warned = false;
+		if (!s_warned)
+		{
+			s_warned = true;
+			Warning(eDLL_T::SERVER, "[CONSUMABLEINV-FLAGS] SetSlotFlags refused: ent=%d slot=%lld\n",
+				ent, static_cast<long long>(slot));
+		}
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	}
+
+	const uint32_t value = static_cast<uint32_t>(flags);
+	if (s_flags[ent][slot].exchange(value, std::memory_order_relaxed) != value)
+		MarkEntityEdictDirty(pPlayer);
+
+	SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+}
+
+static SQRESULT Script_ConsumableInventory_GetSlotFlags(HSQUIRRELVM v)
+{
+	void* pPlayer = nullptr;
+	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)))
+		return SQ_ERROR;
+
+	SQInteger slot = -1;
+	sq_getinteger(v, 2, &slot);
+
+	const int ent = pPlayer ? EntIndex(pPlayer) : -1;
+	sq_pushinteger(v, static_cast<SQInteger>(ConsumableInv_GetFlagsByEnt(ent, static_cast<int>(slot))));
+	SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+}
+
+void ConsumableInv_RegisterPlayerFuncs(ScriptClassDescriptor_t* playerStruct)
+{
+	playerStruct->AddFunction(
+		"ConsumableInventory_SetSlotFlags", "Script_ConsumableInventory_SetSlotFlags",
+		"Sets the item flags of one consumable inventory slot (0-31)", "void", "int slot, int flags", false,
+		Script_ConsumableInventory_SetSlotFlags);
+
+	playerStruct->AddFunction(
+		"ConsumableInventory_GetSlotFlags", "Script_ConsumableInventory_GetSlotFlags",
+		"Gets the item flags of one consumable inventory slot (0-31)", "int", "int slot", false,
+		Script_ConsumableInventory_GetSlotFlags);
 }
 
 uint16_t ConsumableInv_ResolveTypeByEnt(int ent, int slot, uint16_t nativeType)

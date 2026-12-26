@@ -1,7 +1,8 @@
 //=============================================================================//
 //
-// Purpose: append sequences to a resident animrig's list at virtual-model
-//          build time, from platform/rig_extend.txt ("<rig guid> <seq guid>").
+// Purpose: append or substitute sequences on a resident animrig's list at
+//          virtual-model build time, from platform/rig_extend.txt and the
+//          enabled mods' RigExtend files (row format: public/rig_extend_core.h).
 //
 //=============================================================================//
 #ifndef DATACACHE_RIG_EXTEND_H

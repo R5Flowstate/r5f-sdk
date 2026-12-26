@@ -17,6 +17,7 @@
 #include "sqvm.h"
 #include "sqstate.h"
 #include "sqstdaux.h"
+#include "pluginsystem/modsystem.h"
 
 //---------------------------------------------------------------------------------
 // Purpose: prints the compile error and context to the console
@@ -37,6 +38,16 @@ void SQVM_CompileError(HSQUIRRELVM v, const SQChar* pszError, const SQChar* pszF
 	Error(context, NO_ERROR, "%s SCRIPT COMPILE ERROR: %s\n", v->GetContextName(), pszError);
 	Error(context, NO_ERROR, " -> %s\n\n", szContextBuf);
 	Error(context, NO_ERROR, "%s line [%d] column [%d]\n", pszFile, nLine, nColumn);
+
+	if (ModSystem_DevMode() && context == eDLL_T::SCRIPT_SERVER)
+	{
+		char szMod[64];
+		if (!pszFile || !ModSystem_ModIdForPath(pszFile, szMod, sizeof(szMod)))
+			szMod[0] = '\0';
+		Msg(eDLL_T::MODSYSTEM, "[MODDEV] compile error path=%s line=%llu mod=%s\n",
+			pszFile ? pszFile : "(unknown)", static_cast<unsigned long long>(nLine),
+			szMod[0] ? szMod : "(none)");
+	}
 }
 
 //---------------------------------------------------------------------------------

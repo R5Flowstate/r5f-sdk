@@ -5,6 +5,7 @@
 #include "tier0/threadtools.h"
 #include "engine/cmd.h"
 #include "engine/cmd_frame_queue.h"
+#include "common/callback.h"
 #include <deque>
 #include <mutex>
 #include <string>
@@ -210,7 +211,20 @@ bool Cmd_ExecuteUnrestricted(const char* const pCommandString, const char* const
 			cmd.Tokenize(pValueString, cmd_source_t::kCommandSrcCode);
 		}
 
+#ifndef CLIENT_DLL
+		// The engine leaves the index of the last client that sent a command in
+		// place; console authority means no command client.
+		const int nPrevClient = g_nCommandClientIndex ? *g_nCommandClientIndex : -1;
+		if (g_nCommandClientIndex)
+			*g_nCommandClientIndex = -1;
+#endif // !CLIENT_DLL
+
 		v_Cmd_Dispatch(ECommandTarget_t::CBUF_SERVER, pCommandBase, &cmd, false);
+
+#ifndef CLIENT_DLL
+		if (g_nCommandClientIndex)
+			*g_nCommandClientIndex = nPrevClient;
+#endif // !CLIENT_DLL
 	}
 
 	return true;

@@ -244,6 +244,45 @@ static size_t Pak_RTechDecoderInit(PakDecoder_s* const decoder, const uint8_t* c
 	return decoder->decompSize;
 }
 
+static size_t Pak_DecoderOutAlloc(const PakDecoder_s* const decoder)
+{
+	if (decoder->outputMask == ~0ull)
+		return decoder->decompSize;
+	if (decoder->fileSize)
+		return decoder->fileSize;
+	return decoder->outputMask + 1;
+}
+
+static bool Pak_DecoderOutStartOk(const PakDecoder_s* const decoder, const uint64_t pos)
+{
+	const size_t nAlloc = Pak_DecoderOutAlloc(decoder);
+	if (!nAlloc)
+		return false;
+	if (decoder->outputMask == ~0ull)
+		return pos < nAlloc;
+	return (pos & decoder->outputMask) < nAlloc;
+}
+
+static bool Pak_DecoderOutSpanOk(const PakDecoder_s* const decoder, const uint64_t pos, const uint64_t n)
+{
+	const size_t nAlloc = Pak_DecoderOutAlloc(decoder);
+	if (!n)
+		return true;
+	if (!nAlloc)
+		return false;
+	if (decoder->outputMask == ~0ull)
+		return pos <= nAlloc && n <= nAlloc - pos;
+	const uint64_t off = pos & decoder->outputMask;
+	return off < nAlloc && n <= nAlloc - off;
+}
+
+static bool Pak_DecoderFailOut(PakDecoder_s* const decoder)
+{
+	Warning(eDLL_T::RTECH, "[PAK-DECODE] output would pass the allocated ring\n");
+	decoder->decodeMode = PakDecodeMode_e::MODE_DISABLED;
+	return false;
+}
+
 static void Pak_RingCopy(uint8_t* const dstBase, uint64_t dstPos, const uint64_t dstMask,
 	const uint8_t* const srcBase, uint64_t srcPos, const uint64_t srcMask, unsigned n)
 {
@@ -409,6 +448,8 @@ static bool Pak_RTechStreamDecode(PakDecoder_s* const decoder, const size_t inLe
 				currentBit += v64 + 3;
 				v19 = v62 >> v64;
 				v66 = v63 + (v62 & ((1 << v64) - 1)) + v56;
+				if (!Pak_DecoderOutStartOk(decoder, outBufBytePos))
+					goto LABEL_OUT_OOB;
 				Pak_RingCopy(outputBuf, outBufBytePos, decoder->outputMask,
 					inputBuf, inBufBytePos, decoder->inputMask, v66);
 				inBufBytePos += v66;
@@ -416,6 +457,8 @@ static bool Pak_RTechStreamDecode(PakDecoder_s* const decoder, const size_t inLe
 			}
 			else
 			{
+				if (!Pak_DecoderOutStartOk(decoder, outBufBytePos))
+					goto LABEL_OUT_OOB;
 				Pak_RingCopy(outputBuf, outBufBytePos, decoder->outputMask,
 					inputBuf, inBufBytePos, decoder->inputMask, v56);
 				inBufBytePos += v56;
@@ -464,6 +507,8 @@ static bool Pak_RTechStreamDecode(PakDecoder_s* const decoder, const size_t inLe
 				currentBit += v45 + 3;
 				v19 = v43 >> v45;
 				v48 = ((unsigned int)v43 & ((1 << v45) - 1)) + v44 + 17;
+				if (v48 <= 0 || !Pak_DecoderOutSpanOk(decoder, outBufBytePos, static_cast<uint64_t>(v48)))
+					goto LABEL_OUT_OOB;
 				outBufBytePos += v48;
 				if (v26 < 8)
 				{
@@ -502,6 +547,8 @@ static bool Pak_RTechStreamDecode(PakDecoder_s* const decoder, const size_t inLe
 			}
 			else
 			{
+				if (!Pak_DecoderOutSpanOk(decoder, outBufBytePos, 16))
+					goto LABEL_OUT_OOB;
 				outBufBytePos += v20;
 				*(_QWORD*)v28 = *(_QWORD*)v29;
 				*((_QWORD*)v28 + 1) = *((_QWORD*)v29 + 1);
@@ -572,6 +619,14 @@ static bool Pak_RTechStreamDecode(PakDecoder_s* const decoder, const size_t inLe
 	result = false;
 	decoder->currentByte = v19;
 	decoder->currentBit = currentBit;
+	goto LABEL_69;
+LABEL_OUT_OOB:
+	decoder->dword6C = v71;
+	decoder->currentByte = currentByte;
+	decoder->currentBit = currentBit;
+	decoder->outBufBytePos = outBufBytePos;
+	decoder->inBufBytePos = inBufBytePos;
+	return Pak_DecoderFailOut(decoder);
 LABEL_69:
 	decoder->outBufBytePos = outBufBytePos;
 	decoder->inBufBytePos = inBufBytePos;
@@ -620,17 +675,19 @@ static bool Pak_ZStdStreamDecode(PakDecoder_s* const decoder, const PakRingBuffe
 		inFrame.frameLen, NULL
 	};
 
+	if (!Pak_DecoderOutSpanOk(decoder, decoder->outBufBytePos, outFrame.frameLen))
+	{
+		return Pak_DecoderFailOut(decoder);
+	}
+
 	ZSTD_DStream* const dctx = decoder->zstreamContext;
 	const size_t ret = ZSTD_decompressStream(dctx, &outBuffer, &inBuffer);
 
 	if (ZSTD_isError(ret))
 	{
-		// NOTE: obtained here and not in the error formatter as we could check
-		// the error string during the assertion
 		const char* const decodeError = ZSTD_getErrorName(ret);
-		assert(0);
-
-		Error(eDLL_T::RTECH, EXIT_FAILURE, "%s: decode error: %s\n", __FUNCTION__, decodeError);
+		Warning(eDLL_T::RTECH, "%s: decode error: %s\n", __FUNCTION__, decodeError);
+		decoder->decodeMode = PakDecodeMode_e::MODE_DISABLED;
 		return false;
 	}
 
@@ -830,16 +887,6 @@ bool Pak_DecodePakFile(const char* const inPakFile, const char* const outPakFile
 		return false;
 	}
 
-	CIOStream outPakStream;
-
-	if (!outPakStream.Open(outPakFile, CIOStream::Mode_e::Write))
-	{
-		Error(eDLL_T::RTECH, NO_ERROR, "%s: failed to open pak file '%s' for write!\n",
-			__FUNCTION__, outPakFile);
-
-		return false;
-	}
-
 	const size_t fileSize = inPakStream.GetSize();
 
 	if (fileSize <= sizeof(PakFileHeader_s))
@@ -905,6 +952,16 @@ bool Pak_DecodePakFile(const char* const inPakFile, const char* const outPakFile
 	{
 		Warning(eDLL_T::RTECH, "%s: pak '%s' is a patch pak, but the pak(s) it patches weren't found; patch headers not updated!\n",
 			__FUNCTION__, inPakFile);
+	}
+
+	CIOStream outPakStream;
+
+	if (!outPakStream.Open(outPakFile, CIOStream::Mode_e::Write))
+	{
+		Error(eDLL_T::RTECH, NO_ERROR, "%s: failed to open pak file '%s' for write!\n",
+			__FUNCTION__, outPakFile);
+
+		return false;
 	}
 
 	outPakStream.Write(outPakBuf, outHeader->decompressedSize);

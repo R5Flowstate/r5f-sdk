@@ -11,11 +11,13 @@
 #include "tier1/cvar.h"
 #include "skydive.h"
 #include "trigger_updraft.h"
+#include "entitylist.h"
 #include "skyward.h"
 #include "baseentity.h"
 #include "game/shared/usercmd.h"
 #include "game/shared/edict_dirty.h"
 #include "game/shared/sdk_entity_state.h"
+#include "game/shared/dt_extend.h"
 #include "public/edict.h" // CGlobalVars (curTime)
 #include "mathlib/vector.h"
 #include "vscript/languages/squirrel_re/include/sqvm.h"
@@ -26,7 +28,7 @@
 
 // gpGlobals is defined in the game module; declare locally -- same pattern
 // jetdrive.cpp / zipline_cooldown.cpp use.
-extern CGlobalVars* gpGlobals;
+#include "game/server/game_globals.h"
 
 //-----------------------------------------------------------------------------
 // Server CPlayer layout. Client twin in this binary is 0x3AC8 lower.
@@ -48,6 +50,15 @@ static constexpr ptrdiff_t SD_OFF_PLAYERYAW            = 0x7B9C;
 static constexpr ptrdiff_t SD_OFF_FOLLOWING            = 0x7BA0; // bool
 // m_skydiveIsNearLeviathan -- renames to m_skydiveIsNearDisableSkydiveEndEntity
 static constexpr ptrdiff_t SD_OFF_ISNEARDISABLEEND     = 0x7BB0;
+static constexpr ptrdiff_t SD_OFF_GROUNDENTITY         = 0x3C4;  // m_hGroundEntity
+static constexpr ptrdiff_t SD_OFF_DOWNED               = 0xDBC;  // bit 0x80
+static constexpr ptrdiff_t SD_OFF_STEPSIZE             = 0x5B00;
+static constexpr ptrdiff_t SD_CTX_OFF_PLAYER           = 8;
+static constexpr ptrdiff_t SD_CTX_OFF_MOVEDATA         = 16;
+static constexpr ptrdiff_t SD_MV_OFF_ORIGIN            = 0x124;
+static constexpr ptrdiff_t SD_TRACE_OFF_ENDPOS         = 0x10;
+static constexpr ptrdiff_t SD_TRACE_OFF_NORMAL         = 0x20;
+static constexpr ptrdiff_t SD_TRACE_OFF_FRACTION       = 0x30;
 
 // Skydive_MovementIn / Skydive_MovementOut. Only these three matter: while an
 // updraft owns the ride the step's own vertical result is discarded.
@@ -104,6 +115,11 @@ static void (*v_CPlayer__EndFreefall)(void* pPlayer) = nullptr;
 static void (*v_CPlayer__BeginFreefallAnticipate)(void* pPlayer) = nullptr;
 static void (*v_CPlayer__EndFreefallAnticipate)(void* pPlayer) = nullptr;
 
+static char (*v_CGameMovement__PushEntity)(void* ctx, float* pPush, void* pTrace) = nullptr;
+static void (*v_GameMovement_TraceConfigSetup)(void* pPlayer, void* pFilterEnt, void* pCfgOut) = nullptr;
+static void (*v_GameMovement_RampMove)(void* pCfg, const float* pStart, const float* pEnd,
+	float flStepSize, int nZero, float* pOut) = nullptr;
+
 // The skydive movement step -- only the two blocks; FullTossMove is the sole
 // server caller. Signature: void (*)(const void* pIn, void* pOut).
 static void (*v_Skydive_Movement)(const void* pIn, void* pOut) = nullptr;
@@ -115,7 +131,12 @@ static bool (*v_CPlayer__IsClassModAvailableForPlayerSetting)(void* pPlayer, con
 // The movement step takes only its two blocks. FullTossMove is its single
 // caller, so the player travels through here rather than being re-derived.
 // Saved and restored so a nested move cannot leak the wrong player.
-static CPlayer* s_pMoveStepPlayer = nullptr;
+static thread_local CPlayer* s_pMoveStepPlayer = nullptr;
+static thread_local bool s_bEndingFreefall = false;
+static thread_local bool s_bTossPushCaptured = false;
+static thread_local float s_flTossPushNormalZ = 0.0f;
+static thread_local float s_flTossPushFraction = 1.0f;
+static thread_local float s_flTossPushZ = 0.0f;
 
 static ConVar bridge_skydive_server_sim("bridge_skydive_server_sim", "1", FCVAR_RELEASE,
 	"Simulate the skydive on the server once per executed usercmd, so the client's "
@@ -133,6 +154,15 @@ static ConVar bridge_skydive_updraft_lift("bridge_skydive_updraft_lift", "1", FC
 	"Carry the updraft lift through the skydive movement step, as the S21 client does. "
 	"0 leaves the S3 step authoring the vertical axis, which stops pushing the player "
 	"the moment the dive starts and drops them out of the ride.");
+
+static ConVar bridge_updraft_ramp_accept("bridge_updraft_ramp_accept", "1", FCVAR_RELEASE,
+	"Accept an upward ramp step for an updraft dive when PushEntity refused it.");
+
+static ConVar bridge_updraft_end_arms("bridge_updraft_end_arms", "1", FCVAR_RELEASE,
+	"Run the updraft skydive end arms after FullTossMove.");
+
+static ConVar bridge_updraft_downed_exempt("bridge_updraft_downed_exempt", "1", FCVAR_RELEASE,
+	"Do not end an updraft dive for the downed bit inside FullTossMove.");
 
 //-----------------------------------------------------------------------------
 // Per-player bookkeeping. The engine holds every simulated value itself; this
@@ -176,7 +206,7 @@ static void Hook_CPlayer__BeginFreefall(void* pPlayer, const Vector3D* pInitialV
 //-----------------------------------------------------------------------------
 // Purpose: end an in-flight freefall via the engine path (hooked EndFreefall)
 //-----------------------------------------------------------------------------
-static void SkydiveBridge_EndFreefall(void* pPlayer)
+void SkydiveBridge_EndFreefall(void* pPlayer)
 {
 	if (!pPlayer || !v_CPlayer__EndFreefall)
 		return;
@@ -186,51 +216,110 @@ static void SkydiveBridge_EndFreefall(void* pPlayer)
 	if (nState == PLAYER_FREEFALL_STATE_NONE)
 		return;
 
-	// Call the hook, not the trampoline -- DetourSetup rewrites v_ to the original.
 	Hook_CPlayer__EndFreefall(pPlayer);
 }
 
-//-----------------------------------------------------------------------------
-// Updraft-only freefall end. Stall arm covers a ceiling pin (trace arm is inside the engine move).
-//-----------------------------------------------------------------------------
+static int s_nUpdraftEndDiag = 0;
+
+static void SkydiveBridge_UpdraftEndDiag(const char* pszArm, CPlayer* player)
+{
+	const int nEvery = UpdraftBridge_DiagRate();
+	if (nEvery <= 0)
+		return;
+	++s_nUpdraftEndDiag;
+	if (s_nUpdraftEndDiag > 64 && (s_nUpdraftEndDiag % nEvery) != 0)
+		return;
+	Warning(eDLL_T::SERVER, "[UPDRAFT-END] arm=%s player=%p\n",
+		pszArm ? pszArm : "?", player);
+}
+
+static bool SkydiveBridge_GroundHandleResolves(const void* pPlayer)
+{
+	if (!pPlayer || !g_serverEntityList)
+		return false;
+
+	const uint32_t nGround = *reinterpret_cast<const uint32_t*>(
+		static_cast<const uint8_t*>(pPlayer) + SD_OFF_GROUNDENTITY);
+	if (nGround == 0xFFFFFFFFu)
+		return false;
+
+	const CBaseHandle handle = CBaseHandle::UnsafeFromIndex(static_cast<int>(nGround));
+	return g_serverEntityList->LookupEntity(handle) != nullptr;
+}
+
 static void SkydiveBridge_UpdraftEndArms(CPlayer* player, float flOriginZBefore)
 {
-	if (!player || !UpdraftBridge_SkydiveHandoffEnabled())
+	if (!player || !bridge_updraft_end_arms.GetBool())
 		return;
-	if (!UpdraftBridge_IsSkydiveFromUpdraft(player))
+	if (!SkydiveBridge_IsFreefalling(player))
 		return;
 
 	const uintptr_t base = reinterpret_cast<uintptr_t>(player);
 	const float flNow = gpGlobals ? gpGlobals->curTime : 0.0f;
 	const float flStart = *reinterpret_cast<const float*>(base + SD_OFF_FREEFALLSTARTTIME);
 	const float flElapsed = flNow - flStart;
+	const bool bFromUpdraft = UpdraftBridge_IsSkydiveFromUpdraft(player);
 
-	// Every arm is blocked for the first two seconds.
 	if (flElapsed < 2.0f)
 	{
-		UpdraftBridge_SetSlowTime(player, 0.0f);
+		if (bFromUpdraft)
+			UpdraftBridge_SetSlowTime(player, 0.0f);
 		return;
 	}
 
-	// A dive near an entity that disables skydive-end is never ended.
 	if (*reinterpret_cast<const uint8_t*>(base + SD_OFF_ISNEARDISABLEEND))
 		return;
 
-	// The realised vertical speed after collision, not the requested one -- this
-	// is what detects the player being pinned against geometry.
+	if (SkydiveBridge_GroundHandleResolves(player))
+		return;
+
+	if (!bFromUpdraft)
+	{
+		if (UpdraftBridge_IsInsideUpdraftTrigger(player))
+		{
+			SkydiveBridge_UpdraftEndDiag("enter", player);
+			SkydiveBridge_EndFreefall(player);
+		}
+		return;
+	}
+
 	const float flFrame = gpGlobals ? gpGlobals->frameTime : 0.0f;
 	if (flFrame > 0.0f)
 	{
-		const float flOriginZ = reinterpret_cast<CBaseEntity*>(player)->Diag_AbsOrigin().z;
-		const float flActualUpSpeed = (flOriginZ - flOriginZBefore) / flFrame;
-		UpdraftBridge_UpdateSlowTime(player, flActualUpSpeed, flNow);
+		float flActualUpSpeed = 0.0f;
+		if (s_bTossPushCaptured)
+			flActualUpSpeed = s_flTossPushFraction * s_flTossPushZ / flFrame;
+		else
+		{
+			const float flOriginZ = reinterpret_cast<CBaseEntity*>(player)->Diag_AbsOrigin().z;
+			flActualUpSpeed = (flOriginZ - flOriginZBefore) / flFrame;
+		}
+		if (std::isfinite(flActualUpSpeed))
+			UpdraftBridge_UpdateSlowTime(player, flActualUpSpeed, flNow);
 	}
 
-	if (UpdraftBridge_IsPhaseShiftedAndParented(player)
-		|| UpdraftBridge_IsStalled(player, flNow)
-		|| (!UpdraftBridge_IsInsideUpdraftTrigger(player)
-			&& !UpdraftBridge_IsSkydivingOutUpdraftTrigger(player)))
+	if (UpdraftBridge_IsPhaseShiftedAndParented(player))
 	{
+		SkydiveBridge_UpdraftEndDiag("phase", player);
+		SkydiveBridge_EndFreefall(player);
+		return;
+	}
+	if (s_bTossPushCaptured && s_flTossPushNormalZ < -0.7f)
+	{
+		SkydiveBridge_UpdraftEndDiag("ceiling", player);
+		SkydiveBridge_EndFreefall(player);
+		return;
+	}
+	if (UpdraftBridge_IsStalled(player, flNow))
+	{
+		SkydiveBridge_UpdraftEndDiag("stall", player);
+		SkydiveBridge_EndFreefall(player);
+		return;
+	}
+	if (!UpdraftBridge_IsInsideUpdraftTrigger(player)
+		&& !UpdraftBridge_IsSkydivingOutUpdraftTrigger(player))
+	{
+		SkydiveBridge_UpdraftEndDiag("leave", player);
 		SkydiveBridge_EndFreefall(player);
 	}
 }
@@ -240,35 +329,63 @@ static void SkydiveBridge_UpdraftEndArms(CPlayer* player, float flOriginZBefore)
 //-----------------------------------------------------------------------------
 static void Hook_CPlayer__EndFreefallAnticipate(void* pPlayer)
 {
-	// Updraft dives skip the anticipation clear; this engine has no such gate.
-	if (pPlayer && UpdraftBridge_AnticipateLatchEnabled()
+	if (!s_bEndingFreefall && pPlayer && UpdraftBridge_AnticipateLatchEnabled()
 		&& SkydiveBridge_ForceAnticipation(pPlayer))
 		return;
 
 	v_CPlayer__EndFreefallAnticipate(pPlayer);
 }
 
-//-----------------------------------------------------------------------------
-// Seed an updraft dive at zero speed (native would seed a 70% forward dive from the view).
-//-----------------------------------------------------------------------------
+static void Hook_CPlayer__BeginFreefallAnticipate(void* pPlayer)
+{
+	static bool s_bFirstCall = false;
+	if (!s_bFirstCall)
+	{
+		s_bFirstCall = true;
+		Msg(eDLL_T::SERVER, "[SKYDIVE] BeginFreefallAnticipate first call player=%p\n", pPlayer);
+	}
+
+	if (pPlayer && s_pMoveStepPlayer == pPlayer
+		&& UpdraftBridge_IsSkydiveFromUpdraft(pPlayer)
+		&& !UpdraftBridge_HasForceAnticipationMod(pPlayer))
+		return;
+
+	v_CPlayer__BeginFreefallAnticipate(pPlayer);
+}
+
 static void Hook_CPlayer__BeginFreefall(void* pPlayer, const Vector3D* pInitialVelocity)
 {
-	const bool bFromUpdraft = pPlayer && UpdraftBridge_IsInsideUpdraftTrigger(pPlayer);
-	Vector3D vecBefore(0.0f, 0.0f, 0.0f);
-	if (bFromUpdraft)
-		vecBefore = reinterpret_cast<CBaseEntity*>(pPlayer)->Diag_AbsVelocity();
+	const bool bInside = pPlayer && UpdraftBridge_IsInsideUpdraftTrigger(pPlayer);
+	bool bScriptVel = false;
+	if (pInitialVelocity)
+	{
+		const float ax = fabsf(pInitialVelocity->x);
+		const float ay = fabsf(pInitialVelocity->y);
+		const float az = fabsf(pInitialVelocity->z);
+		bScriptVel = fmaxf(ax, fmaxf(ay, az)) > 0.01f
+			&& std::isfinite(pInitialVelocity->x)
+			&& std::isfinite(pInitialVelocity->y)
+			&& std::isfinite(pInitialVelocity->z);
+	}
 
 	v_CPlayer__BeginFreefall(pPlayer, pInitialVelocity);
 
-	if (!bFromUpdraft)
+	if (!pPlayer)
 		return;
 
-	*reinterpret_cast<float*>(
-		reinterpret_cast<uintptr_t>(pPlayer) + SD_OFF_SPEED) = 0.0f;
+	if (bInside && !bScriptVel)
+	{
+		*reinterpret_cast<float*>(
+			reinterpret_cast<uintptr_t>(pPlayer) + SD_OFF_SPEED) = 0.0f;
 
-	if (v_CBaseEntity__SetAbsVelocity)
-		v_CBaseEntity__SetAbsVelocity(pPlayer, &vecBefore);
+		if (v_CBaseEntity__SetAbsVelocity)
+		{
+			const Vector3D vecZero(0.0f, 0.0f, 0.0f);
+			v_CBaseEntity__SetAbsVelocity(pPlayer, &vecZero);
+		}
+	}
 
+	UpdraftBridge_SetSkydiveFromUpdraft(pPlayer, bInside);
 	UpdraftBridge_OnSkydiveStartedFromUpdraft(pPlayer);
 }
 
@@ -328,63 +445,201 @@ static void Hook_Skydive_Movement(const void* pIn, void* pOut)
 //-----------------------------------------------------------------------------
 static void Hook_CPlayer__EndFreefall(void* pPlayer)
 {
-	// Clear m_skydiveFromUpdraft before the original so nested EndFreefallAnticipate is unsuppressed.
 	if (pPlayer)
 		UpdraftBridge_OnFreefallEnded(pPlayer);
 
+	const bool bPrevEnding = s_bEndingFreefall;
+	s_bEndingFreefall = true;
 	v_CPlayer__EndFreefall(pPlayer);
+	s_bEndingFreefall = bPrevEnding;
 }
 
-//-----------------------------------------------------------------------------
-// Purpose: records that the engine authored this player's skydive this tick,
-// and supplies the updraft end arms after the original has declined to end.
-//-----------------------------------------------------------------------------
+static int s_nUpdraftRampDiag = 0;
+
+static char Hook_CGameMovement_PushEntity(void* ctx, float* pPush, void* pTrace)
+{
+	static bool s_bFirstCall = false;
+	if (!s_bFirstCall)
+	{
+		s_bFirstCall = true;
+		Msg(eDLL_T::SERVER, "[UPDRAFT-RAMP] first call ctx=%p push=%p trace=%p\n",
+			ctx, pPush, pTrace);
+	}
+
+	float flPreOrigin[3] = {};
+	float flPush[3] = {};
+	void* pMv = nullptr;
+	void* pPlayer = nullptr;
+	if (ctx)
+	{
+		pPlayer = *reinterpret_cast<void**>(static_cast<uint8_t*>(ctx) + SD_CTX_OFF_PLAYER);
+		pMv = *reinterpret_cast<void**>(static_cast<uint8_t*>(ctx) + SD_CTX_OFF_MOVEDATA);
+	}
+	if (pMv)
+	{
+		const float* const pOrigin = reinterpret_cast<const float*>(
+			static_cast<const uint8_t*>(pMv) + SD_MV_OFF_ORIGIN);
+		flPreOrigin[0] = pOrigin[0];
+		flPreOrigin[1] = pOrigin[1];
+		flPreOrigin[2] = pOrigin[2];
+	}
+	if (pPush)
+	{
+		flPush[0] = pPush[0];
+		flPush[1] = pPush[1];
+		flPush[2] = pPush[2];
+	}
+
+	const char nResult = v_CGameMovement__PushEntity
+		? v_CGameMovement__PushEntity(ctx, pPush, pTrace) : 0;
+
+	if (pTrace && pPush && !s_bTossPushCaptured)
+	{
+		s_bTossPushCaptured = true;
+		s_flTossPushNormalZ = *reinterpret_cast<const float*>(
+			static_cast<const uint8_t*>(pTrace) + SD_TRACE_OFF_NORMAL + 8);
+		s_flTossPushFraction = *reinterpret_cast<const float*>(
+			static_cast<const uint8_t*>(pTrace) + SD_TRACE_OFF_FRACTION);
+		s_flTossPushZ = pPush[2];
+	}
+
+	if (bridge_updraft_ramp_accept.GetBool() && pPlayer && pMv && pTrace && pPush
+		&& v_GameMovement_TraceConfigSetup && v_GameMovement_RampMove)
+	{
+		const int nState = *reinterpret_cast<const int*>(
+			static_cast<const uint8_t*>(pPlayer) + SD_OFF_FREEFALLSTATE);
+		const float flFraction = *reinterpret_cast<const float*>(
+			static_cast<const uint8_t*>(pTrace) + SD_TRACE_OFF_FRACTION);
+		const float* const pEndPos = reinterpret_cast<const float*>(
+			static_cast<const uint8_t*>(pTrace) + SD_TRACE_OFF_ENDPOS);
+		float* const pMvOrigin = reinterpret_cast<float*>(
+			static_cast<uint8_t*>(pMv) + SD_MV_OFF_ORIGIN);
+
+		if (nState != PLAYER_FREEFALL_STATE_NONE
+			&& UpdraftBridge_IsSkydiveFromUpdraft(pPlayer)
+			&& std::isfinite(flFraction) && flFraction < 1.0f
+			&& pMvOrigin[0] == pEndPos[0]
+			&& pMvOrigin[1] == pEndPos[1]
+			&& pMvOrigin[2] == pEndPos[2])
+		{
+			alignas(16) uint8_t cfg[0x100] = {};
+			v_GameMovement_TraceConfigSetup(pPlayer, nullptr, cfg);
+
+			const float start[3] = { pEndPos[0], pEndPos[1], pEndPos[2] };
+			const float end[3] = {
+				flPreOrigin[0] + flPush[0],
+				flPreOrigin[1] + flPush[1],
+				flPreOrigin[2] + flPush[2] };
+			const float flStep = *reinterpret_cast<const float*>(
+				static_cast<const uint8_t*>(pPlayer) + SD_OFF_STEPSIZE);
+			float out[3] = {};
+
+			if (std::isfinite(start[0]) && std::isfinite(start[1]) && std::isfinite(start[2])
+				&& std::isfinite(end[0]) && std::isfinite(end[1]) && std::isfinite(end[2])
+				&& std::isfinite(flStep))
+			{
+				v_GameMovement_RampMove(cfg, start, end, flStep, 0, out);
+				if (std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]))
+				{
+					pMvOrigin[0] = out[0];
+					pMvOrigin[1] = out[1];
+					pMvOrigin[2] = out[2];
+
+					const int nEvery = UpdraftBridge_DiagRate();
+					if (nEvery > 0)
+					{
+						++s_nUpdraftRampDiag;
+						if (s_nUpdraftRampDiag <= 64 || (s_nUpdraftRampDiag % nEvery) == 0)
+							Warning(eDLL_T::SERVER,
+								"[UPDRAFT-RAMP] player=%p frac=%.3f out=(%.1f, %.1f, %.1f)\n",
+								pPlayer, flFraction, out[0], out[1], out[2]);
+					}
+				}
+			}
+		}
+	}
+
+	return nResult;
+}
+
 static int64_t Hook_CGameMovement__FullTossMove(int64_t movement)
 {
 	CPlayer* player = nullptr;
 	float flOriginZBefore = 0.0f;
+	s_bTossPushCaptured = false;
+	s_flTossPushNormalZ = 0.0f;
+	s_flTossPushFraction = 1.0f;
+	s_flTossPushZ = 0.0f;
+
+	CPlayer* const pPrevStepPlayer = s_pMoveStepPlayer;
 
 	if (movement)
-	{
 		player = *reinterpret_cast<CPlayer**>(movement + 8);
 
-		if (player)
+	s_pMoveStepPlayer = player;
+
+	uint8_t* pDowned = nullptr;
+	uint8_t nDownedSaved = 0;
+
+	if (player)
+	{
+		const uintptr_t base = reinterpret_cast<uintptr_t>(player);
+		const int nState = *reinterpret_cast<const int*>(base + SD_OFF_FREEFALLSTATE);
+
+		if (nState != 0)
 		{
-			const uintptr_t base = reinterpret_cast<uintptr_t>(player);
-			const int nState = *reinterpret_cast<const int*>(base + SD_OFF_FREEFALLSTATE);
+			++s_nEngineDriveTicks;
+			s_skydiveStateMap[player].m_flLastEngineDriveTime =
+				gpGlobals ? gpGlobals->curTime : 0.0f;
 
-			// The non-freefall half of this function is an unrelated glide path.
-			if (nState != 0)
+			static bool s_bAnnounced = false;
+			if (!s_bAnnounced)
 			{
-				++s_nEngineDriveTicks;
-				s_skydiveStateMap[player].m_flLastEngineDriveTime =
-					gpGlobals ? gpGlobals->curTime : 0.0f;
+				s_bAnnounced = true;
+				Msg(eDLL_T::SERVER,
+					"[SKYDIVE-ENGINE] the authority's own skydive movement is running "
+					"(state=%d movetype=%d dt=%.5f) -- it authors every replicated "
+					"skydive field, so this module's simulation stands down\n",
+					nState, *reinterpret_cast<const int8_t*>(base + SD_OFF_MOVETYPE),
+					gpGlobals ? gpGlobals->frameTime : -1.0f);
+			}
 
-				static bool s_bAnnounced = false;
-				if (!s_bAnnounced)
+			if (UpdraftBridge_IsSkydiveFromUpdraft(player))
+				flOriginZBefore = reinterpret_cast<CBaseEntity*>(player)->Diag_AbsOrigin().z;
+
+			if (UpdraftBridge_HasForceAnticipationMod(player)
+				&& nState == PLAYER_FREEFALL_STATE_DIVING)
+				SkydiveBridge_BeginFreefallAnticipate(player);
+
+			if (bridge_updraft_downed_exempt.GetBool()
+				&& UpdraftBridge_IsSkydiveFromUpdraft(player))
+			{
+				uint8_t& bits = *reinterpret_cast<uint8_t*>(base + SD_OFF_DOWNED);
+				if (bits & 0x80)
 				{
-					s_bAnnounced = true;
-					Msg(eDLL_T::SERVER,
-						"[SKYDIVE-ENGINE] the authority's own skydive movement is running "
-						"(state=%d movetype=%d dt=%.5f) -- it authors every replicated "
-						"skydive field, so this module's simulation stands down\n",
-						nState, *reinterpret_cast<const int8_t*>(base + SD_OFF_MOVETYPE),
-						gpGlobals ? gpGlobals->frameTime : -1.0f);
+					pDowned = &bits;
+					nDownedSaved = bits;
+					bits = static_cast<uint8_t>(bits & ~0x80u);
 				}
-
-				// Origin z before the move -- end arms need realised climb rate.
-				if (UpdraftBridge_IsSkydiveFromUpdraft(player))
-					flOriginZBefore = reinterpret_cast<CBaseEntity*>(player)->Diag_AbsOrigin().z;
 			}
 		}
 	}
 
 	SkywardBridge_PreTossMove(movement);
 
-	CPlayer* const pPrevStepPlayer = s_pMoveStepPlayer;
-	s_pMoveStepPlayer = player;
+	const bool bFollowerMove = player && SkywardBridge_IsFollowing(player);
+	if (bFollowerMove)
+		SkywardBridge_LockFollowerMove();
+
 	const int64_t result = v_CGameMovement__FullTossMove(movement);
+
+	if (pDowned)
+		*pDowned = nDownedSaved;
+
 	s_pMoveStepPlayer = pPrevStepPlayer;
+
+	if (bFollowerMove)
+		SkywardBridge_UnlockFollowerMove();
 
 	if (player)
 		SkydiveBridge_UpdraftEndArms(player, flOriginZBefore);
@@ -419,6 +674,12 @@ bool SkydiveBridge_BeginFreefall(void* pPlayer, const Vector3D& vecInitialVeloci
 			s_bWarned = true;
 			Warning(eDLL_T::SERVER, "[SKYDIVE] BeginFreefall rejected null player\n");
 		}
+		return false;
+	}
+
+	if (!DTExtend_EntityHasSendTable(pPlayer, "DT_Player"))
+	{
+		Warning(eDLL_T::SERVER, "[SKYDIVE] BeginFreefall rejected non-player\n");
 		return false;
 	}
 
@@ -730,6 +991,9 @@ void VSkydiveBridge::GetAdr(void) const
 	LogFunAdr("CPlayer::Player_EndFreefall", v_CPlayer__EndFreefall);
 	LogFunAdr("CPlayer::Player_BeginFreefallAnticipate", v_CPlayer__BeginFreefallAnticipate);
 	LogFunAdr("CPlayer::Player_EndFreefallAnticipate", v_CPlayer__EndFreefallAnticipate);
+	LogFunAdr("CGameMovement::PushEntity", v_CGameMovement__PushEntity);
+	LogFunAdr("GameMovement_TraceConfigSetup", v_GameMovement_TraceConfigSetup);
+	LogFunAdr("GameMovement_RampMove", v_GameMovement_RampMove);
 	LogFunAdr("Skydive_Movement", v_Skydive_Movement);
 	LogFunAdr("CPlayer::IsClassModAvailableForPlayerSetting",
 		v_CPlayer__IsClassModAvailableForPlayerSetting);
@@ -879,6 +1143,40 @@ void VSkydiveBridge::GetFun(void) const
 			"[SKYDIVE] IsClassModAvailableForPlayerSetting pattern unresolved -- "
 			"fissure_updraft probe cannot run and the two descent speed overrides "
 			"are inert\n");
+
+	Module_FindPattern(g_GameDll,
+		"48 8B C4 48 89 58 08 48 89 70 10 57 48 81 EC D0 00 00 00 48 8B 59 10 49 8B F0 "
+		"48 8B F9 0F 29 70 E8 4C 8D 40 88 F3 0F 10 83 24 01 00 00 F3 0F 58 02")
+		.GetPtr(v_CGameMovement__PushEntity);
+
+	if (!v_CGameMovement__PushEntity)
+	{
+		Warning(eDLL_T::SERVER,
+			"[SKYDIVE] CGameMovement::PushEntity pattern unresolved -- "
+			"updraft ramp accept and first-push capture are off\n");
+	}
+	else
+	{
+		const CMemory push(v_CGameMovement__PushEntity);
+		if (!push.Offset(0x105).CheckOpCodes({ 0xE8 }))
+			Warning(eDLL_T::SERVER,
+				"[SKYDIVE] GameMovement_TraceConfigSetup call site is not E8 -- ramp accept off\n");
+		else
+			push.Offset(0x105).FollowNearCall().GetPtr(v_GameMovement_TraceConfigSetup);
+
+		if (!push.Offset(0x150).CheckOpCodes({ 0xE8 }))
+			Warning(eDLL_T::SERVER,
+				"[SKYDIVE] GameMovement_RampMove call site is not E8 -- ramp accept off\n");
+		else
+			push.Offset(0x150).FollowNearCall().GetPtr(v_GameMovement_RampMove);
+
+		if (!v_GameMovement_TraceConfigSetup)
+			Warning(eDLL_T::SERVER,
+				"[SKYDIVE] GameMovement_TraceConfigSetup unresolved -- ramp accept off\n");
+		if (!v_GameMovement_RampMove)
+			Warning(eDLL_T::SERVER,
+				"[SKYDIVE] GameMovement_RampMove unresolved -- ramp accept off\n");
+	}
 }
 
 void VSkydiveBridge::Detour(const bool bAttach) const
@@ -891,7 +1189,11 @@ void VSkydiveBridge::Detour(const bool bAttach) const
 		DetourSetup(&v_CPlayer__EndFreefallAnticipate, &Hook_CPlayer__EndFreefallAnticipate, bAttach);
 	if (v_CPlayer__BeginFreefall)
 		DetourSetup(&v_CPlayer__BeginFreefall, &Hook_CPlayer__BeginFreefall, bAttach);
+	if (v_CPlayer__BeginFreefallAnticipate)
+		DetourSetup(&v_CPlayer__BeginFreefallAnticipate, &Hook_CPlayer__BeginFreefallAnticipate, bAttach);
 	if (v_Skydive_Movement)
 		DetourSetup(&v_Skydive_Movement, &Hook_Skydive_Movement, bAttach);
+	if (v_CGameMovement__PushEntity)
+		DetourSetup(&v_CGameMovement__PushEntity, &Hook_CGameMovement_PushEntity, bAttach);
 }
 

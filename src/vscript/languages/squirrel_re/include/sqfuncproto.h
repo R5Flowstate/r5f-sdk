@@ -10,6 +10,8 @@ struct SQFunctionProto : public SQRefCounted
 	SQObjectPtr _sourcename;
 	SQObjectPtr _funcname;
 };
+#if !defined(CLIENT_DLL)
 static_assert(offsetof(SQFunctionProto, _sourcename) == 0x48);
+#endif // !CLIENT_DLL
 
 #endif // _SQFUNCPROTO_H_

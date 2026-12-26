@@ -58,6 +58,7 @@ public:
 
 	int GetAuthenticatedCount(void) const;
 	void CloseAllSockets(void);
+	virtual void DropAcceptedSockets(void);
 
 private:
 	int                      m_nConnIndex;
@@ -65,6 +66,7 @@ private:
 	bool                     m_bInitialized;
 	bool                     m_bSocketFailure;
 	bool                     m_bPendingShutdown = false;
+	bool                     m_bPendingReboot = false;
 	CUtlVector<int>          m_vecDeferredDisconnects; // Indices queued while the frame walk holds vector references
 	bool                     m_bInFrameWalk = false;
 	std::unordered_set<IPv6Wrapper_s, IPv6Hasher_s> m_BannedList;
@@ -76,6 +78,7 @@ private:
 CRConServer* RCONServer();
 #else // !CLIENT_DLL
 #pragma once
+#include <deque>
 #include "tier1/NetAdr.h"
 #include "tier2/socketcreator.h"
 #include "tier2/netadrutils.h"
@@ -134,15 +137,37 @@ public:
 
 	bool HasAuthenticatedLoopbackSession(void);
 
+	// Thread-safe; logger threads call these holding the log mutex.
+	void SendConsoleLog(const char* pszText, const size_t nTextLen, const char* pszUpTime, const size_t nUpTimeLen,
+		const int nContext, const int nLogType);
+	bool WantsConsoleLog(void) const;
+
 	int GetAuthenticatedCount(void) const;
 	void CloseAllSockets(void);
+	virtual void DropAcceptedSockets(void);
 
 private:
+	struct HeldLog_s
+	{
+		string text;
+		string upTime;
+		int context;
+		int logType;
+	};
+
+	bool HoldsConsoleLog(void) const;
+	void FlushPending(ConnectedNetConsoleData_s& data) const;
+	void ReplayHeldLogs(ConnectedNetConsoleData_s& data);
+
+	std::deque<HeldLog_s>    m_HeldLogs; // Console lines from before a launcher-spawned server's first log subscriber.
+	u32                      m_nHeldDropped = 0;
+
 	int                      m_nConnIndex;
 	int                      m_nAuthConnections;
 	bool                     m_bInitialized;
 	bool                     m_bSocketFailure;
 	bool                     m_bPendingShutdown = false;
+	bool                     m_bPendingReboot = false;
 	CUtlVector<int>          m_vecDeferredDisconnects; // Indices queued while the frame walk holds vector references
 	bool                     m_bInFrameWalk = false;
 	std::unordered_set<IPv6Wrapper_s, IPv6Hasher_s> m_BannedList;

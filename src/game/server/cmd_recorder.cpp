@@ -17,6 +17,7 @@
 #include "game/shared/shareddefs.h"
 #include "game/server/player.h"
 #include "game/server/vscript_server.h"
+#include "game/shared/dt_extend.h"
 #include "game/server/bot_cmd.h"
 #include "engine/shared/demo_reader.h"
 #include "cmd_recorder.h"
@@ -93,6 +94,16 @@ void CmdRecorder_OnRunCommand(CPlayer* pPlayer, const CUserCmd* pCmd)
 {
 	if (!s_bInited || !pPlayer || !pCmd)
 		return;
+	if (!DTExtend_EntityHasSendTable(pPlayer, "DT_Player"))
+	{
+		static bool s_bWarned = false;
+		if (!s_bWarned)
+		{
+			s_bWarned = true;
+			Warning(eDLL_T::SERVER, "[CMDREC] OnRunCommand refused: not a player\n");
+		}
+		return;
+	}
 
 	const int nSlot = CmdRecorder_SlotOf(pPlayer);
 	if (nSlot < 0)
@@ -136,6 +147,12 @@ void CmdRecorder_OnRunCommand(CPlayer* pPlayer, const CUserCmd* pCmd)
 int CmdRecorder_Start(CPlayer* pPlayer)
 {
 	CmdRecorder_EnsureInit();
+
+	if (!pPlayer || !DTExtend_EntityHasSendTable(pPlayer, "DT_Player"))
+	{
+		Warning(eDLL_T::SERVER, "[CMDREC] start refused: not a player\n");
+		return -1;
+	}
 
 	const int nSlot = CmdRecorder_SlotOf(pPlayer);
 	if (nSlot < 0 || pPlayer->IsBot())
@@ -400,6 +417,11 @@ static CPlayer* CmdRec_ThisPlayer(HSQUIRRELVM v)
 	void* pEntity = nullptr;
 	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pEntity)) || !pEntity)
 		return nullptr;
+	if (!DTExtend_EntityHasSendTable(pEntity, "DT_Player"))
+	{
+		Warning(eDLL_T::SERVER, "[CMDREC] receiver is not a player\n");
+		return nullptr;
+	}
 	return reinterpret_cast<CPlayer*>(pEntity);
 }
 

@@ -108,6 +108,14 @@ static void** g_ppClientGlobalEnt = nullptr;
 static uint8_t* g_pServerNetVars = nullptr;
 static uint8_t* g_pClientNetVars = nullptr;
 
+// Client-chain category blocks (264 bytes each; raw 10-bit range defaults at +56).
+static uint8_t* s_pClientNetVarBlocks = nullptr;
+static constexpr int CLIENT_NETVAR_BLOCK_SIZE = 264;
+static constexpr int CLIENT_NETVAR_BLOCK_RANGE_DEFAULTS = 56;
+
+// Client-chain RegisterNetworkedVariable worker (the one the dedi registers with).
+static int64_t (*v_RegisterNetworkedVariable)(void* pVM) = nullptr;
+
 // Hook targets
 static char (*v_ServerFindGlobalNetVar)(__int64 a1, int* a2) = nullptr;
 static char (*v_ClientFindGlobalNetVar)(__int64 a1, int* a2) = nullptr;
@@ -140,7 +148,9 @@ static SQRESULT Hook_RegisterNetVarCallback_ent(HSQUIRRELVM v)   { return Script
 static constexpr int NETVAR_TYPE_OFFSET = 0x0C;
 static constexpr int NETVAR_SLOT_OFFSET = 0x10;
 
-int ScriptNetData_FindVarSlotAndType(const char* name, int expectedCategory, int* outType)
+// The client-chain table entry {hash +0, category +8, type +0xC, slot +0x10, second slot +0x14,
+// min +0x18, max +0x1C} for a var, or 0.
+static uintptr_t ScriptNetData_FindEntry(const char* name, int expectedCategory)
 {
 	// The dedi uses the CLIENT RegisterNetworkedVariable chain, so vars are
 	// stored in the CLIENT hash table (32-byte entries), NOT the
@@ -148,7 +158,7 @@ int ScriptNetData_FindVarSlotAndType(const char* name, int expectedCategory, int
 	if (!g_pClientNetVars)
 	{
 		Warning(eDLL_T::ENGINE, "[SNDC-FIND] FAIL: g_pClientNetVars is NULL\n");
-		return -1;
+		return 0;
 	}
 
 	// Get hash from server VM
@@ -158,7 +168,7 @@ int ScriptNetData_FindVarSlotAndType(const char* name, int expectedCategory, int
 	if (!vm || !vm->_sharedstate || !vm->_sharedstate->_stringtable || !v_StringTable__Add)
 	{
 		Warning(eDLL_T::ENGINE, "[SNDC-FIND] FAIL: VM/stringtable/StringTable__Add null (vm=%p)\n", (void*)vm);
-		return -1;
+		return 0;
 	}
 
 	SQString* str = v_StringTable__Add(
@@ -166,47 +176,139 @@ int ScriptNetData_FindVarSlotAndType(const char* name, int expectedCategory, int
 	if (!str)
 	{
 		Warning(eDLL_T::ENGINE, "[SNDC-FIND] FAIL: StringTable__Add('%s') returned null\n", name);
-		return -1;
+		return 0;
 	}
-	uint64_t hash = str->_hash;
+	const uint64_t hash = str->_hash;
 
 	static constexpr int BUCKET_COUNT = 250;
-	uint64_t startBucket = hash % BUCKET_COUNT;
+	const uint64_t startBucket = hash % BUCKET_COUNT;
 	for (int probe = 0; probe < BUCKET_COUNT; probe++)
 	{
-		uint64_t idx = (startBucket + probe) % BUCKET_COUNT;
-		uintptr_t entry = reinterpret_cast<uintptr_t>(g_pClientNetVars)
-			+ CLIENT_NETVAR_ENTRY_SIZE * idx;
-		uint64_t storedHash = *reinterpret_cast<uint64_t*>(entry);
+		const uint64_t idx = (startBucket + probe) % BUCKET_COUNT;
+		const uintptr_t entry = reinterpret_cast<uintptr_t>(g_pClientNetVars) + CLIENT_NETVAR_ENTRY_SIZE * idx;
+		const uint64_t storedHash = *reinterpret_cast<uint64_t*>(entry);
 		if (storedHash == 0)
-		{
-			if (probe == 0)
-				/* silent -- first-probe miss is normal for unregistered vars */
-			return -1;
-		}
-		if (storedHash == hash)
-		{
-			int category = *reinterpret_cast<int*>(entry + NETVAR_CATEGORY_OFFSET);
-			if (category == expectedCategory)
-			{
-				int slot = *reinterpret_cast<int*>(entry + NETVAR_SLOT_OFFSET);
-				if (outType)
-					*outType = *reinterpret_cast<int*>(entry + NETVAR_TYPE_OFFSET);
-				return slot;
-			}
-			else
-			{
-				/* hash collision -- continue probing */
-			}
-		}
+			return 0; // first-probe miss is normal for unregistered vars
+		// A hash match in another category is a collision: keep probing.
+		if (storedHash == hash && *reinterpret_cast<int*>(entry + NETVAR_CATEGORY_OFFSET) == expectedCategory)
+			return entry;
 	}
-	/* exhausted all probes -- var not registered */
-	return -1;
+	return 0;
+}
+
+int ScriptNetData_FindVarSlotAndType(const char* name, int expectedCategory, int* outType)
+{
+	const uintptr_t entry = ScriptNetData_FindEntry(name, expectedCategory);
+	if (!entry)
+		return -1;
+	if (outType)
+		*outType = *reinterpret_cast<int*>(entry + NETVAR_TYPE_OFFSET);
+	return *reinterpret_cast<int*>(entry + NETVAR_SLOT_OFFSET);
+}
+
+bool ScriptNetData_GetVarEntry(const char* name, int expectedCategory, int& nType, int& nSlot, int& nSlot2,
+	float& flMin, float& flMax, uint16_t& nRangeDefault)
+{
+	const uintptr_t entry = ScriptNetData_FindEntry(name, expectedCategory);
+	if (!entry || expectedCategory < 0 || expectedCategory > SNDC_GLOBAL_NON_REWIND)
+		return false;
+	nType = *reinterpret_cast<int*>(entry + NETVAR_TYPE_OFFSET);
+	nSlot = *reinterpret_cast<int*>(entry + NETVAR_SLOT_OFFSET);
+	nSlot2 = *reinterpret_cast<int*>(entry + 0x14);
+	flMin = *reinterpret_cast<float*>(entry + 0x18);
+	flMax = *reinterpret_cast<float*>(entry + 0x1C);
+	nRangeDefault = 0;
+	const bool bRange = nType == SNVT_INT || nType == SNVT_UNSIGNED_INT || nType == SNVT_FLOAT_RANGE || nType == SNVT_FLOAT_RANGE_OVER_TIME;
+	// The engine's block array holds the five stock categories; non-rewind defaults stay 0.
+	if (bRange && s_pClientNetVarBlocks && expectedCategory < SNDC_GLOBAL_NON_REWIND && nSlot >= 0 && nSlot < 64)
+		nRangeDefault = *reinterpret_cast<uint16_t*>(s_pClientNetVarBlocks + CLIENT_NETVAR_BLOCK_SIZE * expectedCategory
+			+ CLIENT_NETVAR_BLOCK_RANGE_DEFAULTS + 2 * nSlot) & 0x3FF;
+	return true;
+}
+
+//-----------------------------------------------------------------------------
+// Registered netvars by name: the engine's table keeps only hashes, and S30 clients
+// get this level's table by name (sndc_s30_remap).
+//-----------------------------------------------------------------------------
+static std::vector<ScriptNetDataVar_t> s_registeredNetVars;
+
+const std::vector<ScriptNetDataVar_t>& ScriptNetData_GetRegisteredVars()
+{
+	return s_registeredNetVars;
+}
+
+// SQ object {type +0, value +8}: int or float.
+static int ScriptNetData_ArgInt(const uint8_t* pObject)
+{
+	return *reinterpret_cast<const int*>(pObject) == 0x5000002 ? *reinterpret_cast<const int*>(pObject + 8)
+		: static_cast<int>(*reinterpret_cast<const float*>(pObject + 8));
+}
+
+static int64_t Hook_RegisterNetworkedVariable(void* pVM)
+{
+	const int64_t nResult = v_RegisterNetworkedVariable(pVM);
+	if (nResult != 0)
+		return nResult;
+	// Arguments (the worker read them the same way): name object at +16 (string at +24, characters
+	// at +64 of it), category at +32.
+	const uint8_t* const pArgs = *reinterpret_cast<uint8_t* const*>(reinterpret_cast<uint8_t*>(pVM) + 88);
+	const uint8_t* const pName = *reinterpret_cast<uint8_t* const*>(pArgs + 24);
+	ScriptNetDataVar_t var;
+	var.name = reinterpret_cast<const char*>(pName + 64);
+	var.nCategory = ScriptNetData_ArgInt(pArgs + 32);
+	// Type at +48, default at +64: int, float, bool or null.
+	var.nType = ScriptNetData_ArgInt(pArgs + 48);
+	const uint8_t* const pDefault = pArgs + 64;
+	const int nDefaultType = *reinterpret_cast<const int*>(pDefault);
+	if (nDefaultType == 0x5000004)
+	{
+		var.flDefault = *reinterpret_cast<const float*>(pDefault + 8);
+		var.iDefault = static_cast<int>(var.flDefault);
+	}
+	else if (nDefaultType == 0x5000002 || nDefaultType == 0x1000008)
+	{
+		var.iDefault = *reinterpret_cast<const int*>(pDefault + 8);
+		var.flDefault = static_cast<float>(var.iDefault);
+	}
+	s_registeredNetVars.push_back(std::move(var));
+	return nResult;
+}
+
+const ScriptNetDataVar_t* ScriptNetData_FindRegisteredVar(const char* name, int nCategory)
+{
+	for (const ScriptNetDataVar_t& var : s_registeredNetVars)
+	{
+		if (var.nCategory == nCategory && var.name == name)
+			return &var;
+	}
+	return nullptr;
 }
 
 int ScriptNetData_FindVarSlot(const char* name, int expectedCategory)
 {
 	return ScriptNetData_FindVarSlotAndType(name, expectedCategory, nullptr);
+}
+
+int ScriptNetData_RegisteredSignature(uint64_t* pHashSum)
+{
+	static constexpr int BUCKET_COUNT = 250;
+	int count = 0;
+	uint64_t sum = 0;
+	if (g_pClientNetVars)
+	{
+		for (int i = 0; i < BUCKET_COUNT; ++i)
+		{
+			const uint64_t hash = *reinterpret_cast<const uint64_t*>(g_pClientNetVars + CLIENT_NETVAR_ENTRY_SIZE * i);
+			if (hash)
+			{
+				++count;
+				sum += hash;
+			}
+		}
+	}
+	if (pHashSum)
+		*pHashSum = sum;
+	return count;
 }
 
 // TriggerGlobalChangeCallbacks: fire all registered netvar change callbacks for the GLOBAL entity.
@@ -246,6 +348,8 @@ void ScriptNetDataExt_LevelShutdown()
 		g_pScriptNetDataNonRewindEnt = nullptr;
 	}
 	s_pNonRewindClientEnt = nullptr;
+	s_registeredNetVars.clear();
+	ScriptNetDataExt_ClearEngineCallbacks();
 }
 
 // Zero changeCallback SQObjects so a destroyed VM cannot crash the next dispatch.
@@ -383,6 +487,16 @@ void VScriptNetDataExt::GetVar(void) const
 	// Client scriptNetVars.
 	g_pClientNetVars = reinterpret_cast<uint8_t*>(base + 0x29509820);
 
+	s_pClientNetVarBlocks = reinterpret_cast<uint8_t*>(base + 0x295091F0);
+
+	// The server-chain twin is byte-identical; this one hashes into the client-chain table.
+	v_RegisterNetworkedVariable = reinterpret_cast<decltype(v_RegisterNetworkedVariable)>(base + 0xC183E0);
+	if (CMemory(base + 0xC1862A).ResolveRelativeAddress(0x3, 0x7).RCast<uint8_t*>() != g_pClientNetVars)
+	{
+		Warning(eDLL_T::ENGINE, "[ScriptNetDataExt] RegisterNetworkedVariable worker validation FAILED -- mod netvars unmapped for remote S30 clients\n");
+		v_RegisterNetworkedVariable = nullptr;
+	}
+
 	Warning(eDLL_T::ENGINE, "[ScriptNetDataExt] ServerCategories=0x%p ClientCategories=0x%p\n",
 		s_pOrigServerCategories, s_pOrigClientCategories);
 	Warning(eDLL_T::ENGINE, "[ScriptNetDataExt] ServerGlobalEnt=0x%p ClientGlobalEnt=0x%p\n",
@@ -410,6 +524,8 @@ void VScriptNetDataExt::Detour(const bool bAttach) const
 		DetourSetup(&v_Engine_RegisterNetVarCallback_time,  &Hook_RegisterNetVarCallback_time,  bAttach);
 	if (v_Engine_RegisterNetVarCallback_ent)
 		DetourSetup(&v_Engine_RegisterNetVarCallback_ent,   &Hook_RegisterNetVarCallback_ent,   bAttach);
+	if (v_RegisterNetworkedVariable)
+		DetourSetup(&v_RegisterNetworkedVariable, &Hook_RegisterNetworkedVariable, bAttach);
 	if (bAttach)
 		Warning(eDLL_T::ENGINE, "[ScriptNetDataExt] RegisterNetworkedVariableChangeCallback_* detours attached (SDK-only routing)\n");
 

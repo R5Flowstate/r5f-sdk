@@ -70,5 +70,10 @@ FORCEINLINE CLZSS::CLZSS( int nWindowSize )
 }
 
 unsigned int LZSS_BoundInputBytes( const unsigned char *pInput, unsigned int unBufSize );
+
+// Exact compressed-block length published by the call site that just filled the
+// block, so the decompressor never has to bound its input by estimate.
+void LZSS_NoteExtractedBlock( const void *pBlock, unsigned int unLength );
+unsigned int LZSS_ExactExtractedBlock( const unsigned char *pInput );
 #endif
 

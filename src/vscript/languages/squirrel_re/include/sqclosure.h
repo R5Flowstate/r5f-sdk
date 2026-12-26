@@ -8,6 +8,8 @@ public:
 	char gap_40[16];
 	SQObjectPtr _function;
 };
+#if !defined(CLIENT_DLL)
 static_assert(offsetof(SQClosure, _function) == 0x50);
+#endif // !CLIENT_DLL
 
 #endif //_SQCLOSURE_H_

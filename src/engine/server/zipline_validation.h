@@ -74,6 +74,21 @@ uintptr_t ZiprailDedi_FindNearestRail(const float pos[3], float flMaxDist, float
 bool ZiprailDedi_ClosestPointOnPath(uintptr_t ent, const float pos[3],
 	float outClosest[3], float outDir[3], float* outArcDist);
 
+// Ride alpha of the path point nearest 'pos', found the way the client seeds a
+// mount. False when 'ent' is not a materialized rail.
+bool ZiprailDedi_PercentAtPosition(uintptr_t ent, const float pos[3], float* outAlpha);
+
+// Engine UTIL_GetPointOnSegmentClosestToViewCenter.
+using ZiprailViewCenterFn = bool (*)(const float* viewPos, const float* viewDir, float nearDist,
+	const float* lineA, const float* lineB, float* outClosest, float* outScreenDist);
+
+// The client's rail mount pick: segments of the node nearest 'searchOrigin' and its
+// neighbor toward the view, clipped to useRange+10 around it, scored by distance
+// from the view center. False when the client would find nothing on this rail.
+bool ZiprailDedi_FindMountPoint(uintptr_t ent, const float searchOrigin[3],
+	const float viewPos[3], const float viewDir[3], float useRange,
+	ZiprailViewCenterFn pfnViewCenter, float outUse[3], float outDir[3]);
+
 class VZiplineValidationDedi : public IDetour
 {
 	virtual void GetAdr(void) const;

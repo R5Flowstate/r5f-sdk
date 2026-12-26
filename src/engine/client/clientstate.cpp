@@ -26,7 +26,7 @@
 #include "networksystem/spire.h"
 #include "common/proto_oob.h"
 #include "engine/client/bridge_join_auth.h"
-#include "engine/client/net_bridge_skip.h"
+#include "engine/shared/msg_skip.h"
 #include "tier1/strtools.h"
 #include "tier0/commandline.h"
 
@@ -262,6 +262,8 @@ bool CClientState::VProcessServerTick(CClientState* thisptr, SVC_ServerTick* msg
     }
 }
 
+static bool S21_StringCmdDenied(const char* pszCmd);
+
 //------------------------------------------------------------------------------
 // Purpose: processes string commands sent from server
 // Input: *thisptr - 
@@ -291,7 +293,7 @@ bool CClientState::_ProcessStringCmd(CClientState* thisptr, NET_StringCmd* msg)
             return true;
         }
     }
-    else
+    else if (!S21_StringCmdDenied(msg->cmd))
     {
         Cbuf_AddText(Cbuf_GetCurrentPlayer(), msg->cmd, cmd_source_t::kCommandSrcCode);
     }
@@ -345,7 +347,7 @@ bool CClientState::_ProcessCreateStringTable(CClientState* thisptr, SVC_CreateSt
         return false;
     }
 
-    if (S21Bridge_CstCountInvalid(msg->m_nNumEntries, msg->m_nMaxEntries))
+    if (BridgeSkip_CstCountInvalid(msg->m_nNumEntries, msg->m_nMaxEntries))
     {
         static volatile LONG s_cstNumEntriesWarn = 0;
         const LONG n = InterlockedIncrement(&s_cstNumEntriesWarn);
@@ -801,6 +803,8 @@ void Bridge_NotifyConnectSessionEnded(void)
 {
     s_dispatchedConnectAdr[0] = '\0';
     s_dispatchedConnectTime = 0.0;
+    s_pendingConnectAdr[0] = '\0';
+    s_pendingConnectDeadline = 0.0;
 }
 
 const char* Bridge_LastConnectHost(void)
@@ -1143,24 +1147,41 @@ static bool S21_StringCmdNameDenied(const char* pszName)
 	static const char* const kDeny[] = {
 		"script", "script_client", "script_ui",
 		"bind", "unbind", "unbindall",
-		"exec", "execifexists", "alias", "quit",
+		"exec", "execifexists", "alias", "quit", "exit",
 		"_setClassVarClient",
 		"rcon", "cl_rcon_address", "cl_rcon_inputonly",
+		"bridge_rcon", "bridge_connect", "bridge_titan_gate",
 		"platform_user_id",
-		"connect",
+		"connect", "silentconnect", "connectAsSpectator", "connectWithKey",
+		"spire_matchmaking_hostname", "spire_matchmaking_insecure",
 		"pak_requestload", "pak_requestswap", "pak_requestunload",
+		"pak_compress", "pak_decompress", "pak_oodle_compress",
+		"sdk_melee_trace",
+		"sdk_block_cmdkeyvalues",
+		"sdk_tokenize_bounds",
+		"sdk_array_count_clamp",
+		"sdk_ent_index_clamp",
+		"sdk_lzss_decompress_bounds",
+		"sdk_datablock_recv_clamp",
 		"sdk_splitpacket_recv_clamp",
+		"sdk_netchan_relrecv_free",
+		"sdk_snap_pool_grow",
 		"language", "bridge_ui_language", "localize_ui_reset",
 		"localize_disk", "localize_disk_strict", "localize_retire_poison",
+		"reload_localization",
 		"bridge_pose_param_ext", "bridge_pose_moveyaw",
+		"cl_titan_use_self_args",
 		"playlist_reload", "datatable_reload", "modsystem_reload",
 		"modsystem_enable",
 		// These write files at a name the sender picks.
-		"con_logfile", "record", "demo_record",
+		"con_logfile", "con_removeline", "record", "demo_record",
 	};
 
 	if (!pszName || !pszName[0])
 		return false;
+
+	if (V_strnicmp(pszName, "cl_local_lobby", 14) == 0)
+		return true;
 
 	// Replay commands and their archived prune caps are the player's own.
 	if (V_strnicmp(pszName, "demo_", 5) == 0)

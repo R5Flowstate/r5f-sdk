@@ -19,7 +19,13 @@ uint16_t ConsumableInv_ResolveType(const void* player, int slot, uint16_t native
 // must resolve through the objectID the pack loop already carries.
 uint16_t ConsumableInv_ResolveTypeByEnt(int entIndex, int slot, uint16_t nativeType);
 
+// S30 item flags for a slot (bits 32..63 of the S30 wire slot); 0 when unset.
+uint32_t ConsumableInv_GetFlagsByEnt(int entIndex, int slot);
+
 void ConsumableInv_LevelShutdown();
+
+struct ScriptClassDescriptor_t;
+void ConsumableInv_RegisterPlayerFuncs(ScriptClassDescriptor_t* playerStruct);
 
 ///////////////////////////////////////////////////////////////////////////////
 class VConsumableInvBridge : public IDetour

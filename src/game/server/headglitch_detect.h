@@ -7,8 +7,11 @@
 #define GAME_SERVER_HEADGLITCH_DETECT_H
 
 class CPlayer;
+class Vector3D;
 
 void HeadGlitch_Frame(void);
+
+bool Trace_CoverLineClear(const Vector3D& start, const Vector3D& end);
 
 // Armed state, honouring the bridge_headglitch_detect 2 gamemode gate.
 bool HeadGlitch_IsEnabled(void);

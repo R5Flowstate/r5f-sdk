@@ -14,7 +14,7 @@
 #include "game/shared/sdk_entity_state.h"
 #include "public/edict.h"
 
-extern CGlobalVars* gpGlobals;
+#include "game/server/game_globals.h"
 
 // Server CPlayer layout.
 static constexpr ptrdiff_t VMP_OFF_GROUND_ENTITY  = 0x3C4;  // m_hGroundEntity

@@ -17,7 +17,7 @@
 #include "public/const.h"
 #include "public/edict.h"
 
-extern CGlobalVars* gpGlobals;
+#include "game/server/game_globals.h"
 
 static constexpr ptrdiff_t PL_CTX_OFF_PLAYER   = 8;
 static constexpr ptrdiff_t PL_CTX_OFF_MOVEDATA = 16;
@@ -29,8 +29,6 @@ static constexpr ptrdiff_t PL_OFF_HAS_JUMPED   = 0x6230; // m_bHasJumpedSinceTou
 static constexpr ptrdiff_t PL_OFF_SLIDING      = 26565;  // m_sliding
 
 static constexpr float PL_LAND_MIN_TIME = 0.2f;
-static constexpr LONG  PL_ACTIVATE_MIN_SAMPLES = 1;
-static constexpr float PL_ACTIVATE_MAX_HOLD    = 0.50f;
 static constexpr float PL_LOCK_MAX_TIME        = 8.0f;
 
 struct PlayerLaunchState
@@ -53,7 +51,8 @@ struct PlayerLaunchWireSlot
 	PlayerLaunchWire  wire;
 };
 
-static PlayerLaunchWireSlot s_launchWireSlots[64];
+static SRWLOCK s_launchWireLock = SRWLOCK_INIT;
+static PlayerLaunchWireSlot s_launchWireSlots[MAX_PLAYERS];
 static LONG s_launchWireCursor = 0;
 static volatile LONG s_launchWireUsed = 0;
 
@@ -108,6 +107,29 @@ static PlayerLaunchWireSlot* PlayerLaunchWire_FindSlot(uint64_t key)
 	return nullptr;
 }
 
+static void PlayerLaunch_OnEntityDestroy(SDKEntityHandle h, void* /*pEnt*/, ESide /*side*/, void* /*userData*/)
+{
+	const uint64_t key = PlayerLaunchWire_PackHandle(h);
+	if (!key)
+		return;
+
+	AcquireSRWLockExclusive(&s_launchWireLock);
+	PlayerLaunchWireSlot* const slot = PlayerLaunchWire_FindSlot(key);
+	if (slot)
+	{
+		InterlockedIncrement(&slot->seq);
+		slot->handleKey = 0;
+		slot->activateSamples = 0;
+		memset(&slot->wire, 0, sizeof(slot->wire));
+		InterlockedIncrement(&slot->seq);
+		InterlockedDecrement(&s_launchWireUsed);
+	}
+	ReleaseSRWLockExclusive(&s_launchWireLock);
+}
+
+static EntityDestroySubscription* const s_pLaunchDestroySub =
+	SDKEntityState_SubscribeDestroy(&PlayerLaunch_OnEntityDestroy, nullptr, ESide::Server);
+
 static void PlayerLaunchWire_Flatten(const PlayerLaunchState& s, PlayerLaunchWire& w)
 {
 	w.m_activate = s.m_activate ? 1 : 0;
@@ -116,8 +138,7 @@ static void PlayerLaunchWire_Flatten(const PlayerLaunchState& s, PlayerLaunchWir
 	w.m_velocity[0] = s.m_velocity[0];
 	w.m_velocity[1] = s.m_velocity[1];
 	w.m_velocity[2] = s.m_velocity[2];
-	// Client compares this against its own clock -- publish newest server time while arming.
-	w.m_startTime = s.m_activate ? PlayerLaunch_CurTime() : s.m_startTime;
+	w.m_startTime = s.m_startTime;
 }
 
 static void PlayerLaunch_Publish(void* pPlayer, const PlayerLaunchState& s)
@@ -128,6 +149,8 @@ static void PlayerLaunch_Publish(void* pPlayer, const PlayerLaunchState& s)
 
 	PlayerLaunchWire w;
 	PlayerLaunchWire_Flatten(s, w);
+
+	AcquireSRWLockExclusive(&s_launchWireLock);
 
 	PlayerLaunchWireSlot* slot = PlayerLaunchWire_FindSlot(key);
 	if (!slot)
@@ -140,28 +163,12 @@ static void PlayerLaunch_Publish(void* pPlayer, const PlayerLaunchState& s)
 				break;
 			}
 		}
-		if (slot)
-			InterlockedIncrement(&s_launchWireUsed);
-		else
+		if (!slot)
 		{
-			for (PlayerLaunchWireSlot& cand : s_launchWireSlots)
-			{
-				if (cand.handleKey != key
-					&& cand.wire.m_activate == 0
-					&& cand.wire.m_lock3pRotation == 0)
-				{
-					cand.handleKey = 0;
-					cand.activateSamples = 0;
-					slot = &cand;
-					break;
-				}
-			}
-			if (!slot)
-			{
-				const LONG idx = (InterlockedIncrement(&s_launchWireCursor) - 1) & 63;
-				slot = &s_launchWireSlots[idx];
-			}
+			ReleaseSRWLockExclusive(&s_launchWireLock);
+			return;
 		}
+		InterlockedIncrement(&s_launchWireUsed);
 		slot->handleKey = 0;
 		slot->activateSamples = 0;
 	}
@@ -173,6 +180,8 @@ static void PlayerLaunch_Publish(void* pPlayer, const PlayerLaunchState& s)
 	slot->wire = w;
 	InterlockedIncrement(&slot->seq);
 	slot->handleKey = key;
+
+	ReleaseSRWLockExclusive(&s_launchWireLock);
 
 	MarkEntityEdictDirty(pPlayer);
 
@@ -252,17 +261,6 @@ bool PlayerLaunch_GetWire(const void* pPlayer, PlayerLaunchWire* pOut)
 	return true;
 }
 
-static LONG PlayerLaunch_ActivateSamples(const void* pPlayer)
-{
-	if (!pPlayer)
-		return 0;
-	const uint64_t key = PlayerLaunchWire_PackHandle(SDKEntityState_GetHandle(pPlayer));
-	PlayerLaunchWireSlot* const slot = PlayerLaunchWire_FindSlot(key);
-	if (!slot)
-		return 0;
-	return slot->activateSamples;
-}
-
 void PlayerLaunch_NoteActivateSampled(const void* pPlayer)
 {
 	if (!pPlayer)
@@ -276,17 +274,18 @@ void PlayerLaunch_NoteActivateSampled(const void* pPlayer)
 
 void PlayerLaunch_LevelShutdown(void)
 {
+	AcquireSRWLockExclusive(&s_launchWireLock);
 	InterlockedExchange(&s_launchWireUsed, 0);
 	memset(s_launchWireSlots, 0, sizeof(s_launchWireSlots));
 	InterlockedExchange(&s_launchWireCursor, 0);
+	ReleaseSRWLockExclusive(&s_launchWireLock);
 }
 
+// The rotation lock outlives the flight on the client, so it cannot mark the toss.
 bool PlayerLaunch_KeepsToss(const void* pPlayer)
 {
-	PlayerLaunchWire wire;
-	if (!PlayerLaunch_GetWire(pPlayer, &wire))
-		return false;
-	return wire.m_activate != 0 || wire.m_lock3pRotation != 0;
+	const PlayerLaunchState* const pState = s_launchMap.Find(pPlayer);
+	return pState && (pState->m_activate || (pState->m_applied && !pState->m_leftGround));
 }
 
 void PlayerLaunch_BeginFullWalkMove(void* ctx)
@@ -301,7 +300,7 @@ void PlayerLaunch_EndFullWalkMove(void)
 
 void PlayerLaunch_Latch(void* pPlayer, float velX, float velY, float velZ, bool lock3pRotation)
 {
-	if (!pPlayer)
+	if (!pPlayer || !DTExtend_EntityHasSendTable(pPlayer, "DT_Player"))
 		return;
 
 	// Script supplies the vector; it lands in the movement velocity and a replicated prop.
@@ -354,9 +353,11 @@ void PlayerLaunch_ApplyFromMoveCtx(void* ctx)
 	{
 		if (!s.m_applied)
 		{
-			const float velX = s.m_velocity[0];
-			const float velY = s.m_velocity[1];
-			const float velZ = s.m_velocity[2];
+			// A launch applied more than 0.09s after it was requested keeps 3/4 of its speed.
+			const float flScale = (PlayerLaunch_CurTime() - s.m_startTime <= 0.09f) ? 1.0f : 0.75f;
+			const float velX = s.m_velocity[0] * flScale;
+			const float velY = s.m_velocity[1] * flScale;
+			const float velZ = s.m_velocity[2] * flScale;
 			const uintptr_t base = reinterpret_cast<uintptr_t>(pPlayer);
 
 			if (mv)
@@ -402,25 +403,12 @@ void PlayerLaunch_ApplyFromMoveCtx(void* ctx)
 				*reinterpret_cast<uint8_t*>(base + s_offDuckToggleOn) = 0;
 
 			s.m_applied = true;
-			PlayerLaunch_Publish(pPlayer, s);
-
-			if (sdk_player_launch_diag.GetBool())
-				Warning(eDLL_T::SERVER, "[PLAYER-LAUNCH] apply player=%p landingType=2 pulse=1\n", pPlayer);
-			return;
-		}
-
-		// Client only reaches launch state by decoding this bit from a snapshot.
-		const float held = PlayerLaunch_CurTime() - s.m_startTime;
-		if (PlayerLaunch_ActivateSamples(pPlayer) >= PL_ACTIVATE_MIN_SAMPLES
-			|| held >= PL_ACTIVATE_MAX_HOLD)
-		{
 			s.m_activate = false;
 			PlayerLaunch_Publish(pPlayer, s);
 
 			if (sdk_player_launch_diag.GetBool())
-				Warning(eDLL_T::SERVER,
-					"[PLAYER-LAUNCH] activate cleared player=%p samples=%d held=%.3f\n",
-					pPlayer, static_cast<int>(PlayerLaunch_ActivateSamples(pPlayer)), held);
+				Warning(eDLL_T::SERVER, "[PLAYER-LAUNCH] apply player=%p scale=%.2f\n", pPlayer, flScale);
+			return;
 		}
 	}
 
@@ -441,7 +429,6 @@ void PlayerLaunch_ApplyFromMoveCtx(void* ctx)
 			return;
 	}
 
-	s.m_lock3pRotation = false;
 	s.m_applied = false;
 	PlayerLaunch_Publish(pPlayer, s);
 	Translocation_EndNoProjTossForPlayer(pPlayer);

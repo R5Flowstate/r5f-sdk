@@ -9,13 +9,17 @@
 #include "engine/shared/shared_rcon.h"
 #include "engine/cmd.h"
 #include "engine/client/bridge_join_auth.h"
+#include "engine/net.h"
 #include "tier0/threadtools.h"
 #include "tier1/cvar.h"
 #include "tier1/convar.h"
 #include "protoc/netcon.pb.h"
+#include <deque>
 
-static ConVar cl_rcon_host_sendlogs("cl_rcon_host_sendlogs", "0", FCVAR_DEVELOPMENTONLY,
-	"If 1, Play Local host console ingests dedi logs over RCON. Default 0 -- changelevel spew stalls HostStateFrame in ImGui AddLog and the game connection dies.");
+static ConVar cl_rcon_host_sendlogs("cl_rcon_host_sendlogs", "0", FCVAR_RELEASE,
+	"Show the output of a launcher-hosted server in this console (the launcher already shows it in its own pane).");
+static ConVar cl_rcon_local_sendlogs("cl_rcon_local_sendlogs", "1", FCVAR_RELEASE,
+	"Show the output of a server this client started in this console.");
 
 namespace
 {
@@ -24,14 +28,21 @@ namespace
 	constexpr int kMaxAuthFails = 3;
 	constexpr int kQueueCap = 8;
 	constexpr int kLineMax = 511;
+	// A map load lands thousands of host lines in one Recv; printing them inline
+	// stalls HostStateFrame until the game connection times out.
+	constexpr size_t kLogQueueCap = 8192;
+	constexpr size_t kLogTextMax = 4096;
+	constexpr int kLogDrainLines = 64;
+	constexpr double kLogDrainSeconds = 0.002;
 	constexpr char kEnvFromLauncher[] = "FROM_R5F_LAUNCHER";
 	constexpr char kEnvPassword[] = "R5F_LOCAL_RCON";
 	constexpr char kEnvPort[] = "R5F_LOCAL_RCON_PORT";
 
 	bool s_bLatched = false;
 	bool s_bActive = false;
+	bool s_bLocalOwned = false;
 	bool s_bAuthSent = false;
-	bool s_bLogsPolicyApplied = false;
+	int s_nLogsPolicy = -1; // Subscription last sent to the host, -1 = none yet.
 	int s_nPort = kDefaultPort;
 	int s_nAuthFails = 0;
 	double s_flNextConnect = 0.0;
@@ -41,6 +52,46 @@ namespace
 	int s_nQueueHead = 0;
 	int s_nQueueTail = 0;
 	int s_nQueueCount = 0;
+
+	struct HostLogLine_s
+	{
+		string text;
+		string upTime;
+		LogType_t type;
+		eDLL_T context;
+	};
+
+	CThreadFastMutex s_LogMutex;
+	std::deque<HostLogLine_s> s_LogQueue;
+	u32 s_nLogDropped = 0;
+
+	static void DrainLogQueue(void)
+	{
+		const double flStart = Plat_FloatTime();
+
+		for (int i = 0; i < kLogDrainLines; ++i)
+		{
+			HostLogLine_s line;
+			u32 nDropped = 0;
+			{
+				CAutoLockT<CThreadFastMutex> lock(s_LogMutex);
+				if (s_LogQueue.empty())
+					return;
+				line = std::move(s_LogQueue.front());
+				s_LogQueue.pop_front();
+				nDropped = s_nLogDropped;
+				s_nLogDropped = 0;
+			}
+
+			if (nDropped)
+				Warning(eDLL_T::CLIENT, "[RCON] %u host console lines dropped (this console fell behind)\n", nDropped);
+
+			NetMsg(line.type, line.context, line.upTime.c_str(), "%s", line.text.c_str());
+
+			if (Plat_FloatTime() - flStart > kLogDrainSeconds)
+				return;
+		}
+	}
 
 	static void ClearExecQueue(void)
 	{
@@ -176,10 +227,29 @@ namespace
 		return Bridge_IsTrueLoopbackHost(pszHost);
 	}
 
+	static bool RconPeerIsLoopback(void)
+	{
+		CRConClient* const pClient = RCONClient();
+		if (!pClient)
+			return false;
+
+		CSocketCreator* const pCreator = pClient->GetSocketCreator();
+		if (pCreator && pCreator->GetAcceptedSocketCount() > 0)
+			return NET_IsAddressLoopback(pCreator->GetAcceptedSocketAddress(0));
+
+		const netadr_t* const pAddr = pClient->GetNetAddress();
+		return pAddr && NET_IsAddressLoopback(*pAddr);
+	}
+
 	static void SendAuth(void)
 	{
 		if (s_bAuthSent || s_nAuthFails >= kMaxAuthFails)
 			return;
+		if (!GameHostIsLoopback() || !RconPeerIsLoopback())
+		{
+			Warning(eDLL_T::CLIENT, "[RCON] refuse AUTH to non-loopback peer\n");
+			return;
+		}
 
 		CRConClient* const pClient = RCONClient();
 		ConnectedNetConsoleData_s* const pData = pClient ? pClient->GetData() : nullptr;
@@ -226,6 +296,8 @@ namespace
 	{
 		CRConClient* const pClient = RCONClient();
 		if (!pClient || !pClient->IsConnected())
+			return;
+		if (!GameHostIsLoopback() || !RconPeerIsLoopback())
 			return;
 
 		ConnectedNetConsoleData_s* const pData = pClient->GetData();
@@ -274,9 +346,22 @@ namespace
 		if (LastHostIsRemote() || !GameHostIsLoopback())
 		{
 			ClearExecQueue();
-			s_bLogsPolicyApplied = false;
+			s_nLogsPolicy = -1;
 			if (RCONClient() && RCONClient()->IsConnected())
 				RCONClient()->Disconnect("left loopback game");
+			return;
+		}
+
+		CRConClient* const pClient = RCONClient();
+		if (!pClient)
+			return;
+
+		if (pClient->IsConnected() && !RconPeerIsLoopback())
+		{
+			Warning(eDLL_T::CLIENT, "[RCON] refuse non-loopback peer\n");
+			pClient->Disconnect("rcon peer is not loopback");
+			s_bAuthSent = false;
+			s_nLogsPolicy = -1;
 			return;
 		}
 
@@ -285,10 +370,6 @@ namespace
 			if (pEnc->GetBool())
 				pEnc->SetValue(0);
 		}
-
-		CRConClient* const pClient = RCONClient();
-		if (!pClient)
-			return;
 
 		if (!pClient->IsInitialized())
 			RCON_InitClientAndTrySyncKeys();
@@ -301,12 +382,12 @@ namespace
 			if (pData && pData->authorized)
 			{
 				s_nAuthFails = 0;
-				if (!s_bLogsPolicyApplied && GameHostIsLoopback())
+				const int nWantLogs = RCON_LauncherClient_WantSendLogs() ? 1 : 0;
+				if (s_nLogsPolicy != nWantLogs && GameHostIsLoopback())
 				{
-					s_bLogsPolicyApplied = true;
-					const bool bWantLogs = cl_rcon_host_sendlogs.GetBool();
-					pClient->RequestConsoleLog(bWantLogs);
-					if (bWantLogs)
+					s_nLogsPolicy = nWantLogs;
+					pClient->RequestConsoleLog(nWantLogs != 0);
+					if (nWantLogs)
 						Msg(eDLL_T::CLIENT, "[RCON] host console subscribed to dedi logs\n");
 					else
 						Msg(eDLL_T::CLIENT, "[RCON] host console command-only (dedi logs stay on the dedi)\n");
@@ -323,7 +404,7 @@ namespace
 		}
 
 		s_bAuthSent = false;
-		s_bLogsPolicyApplied = false;
+		s_nLogsPolicy = -1;
 		// Clean disconnect re-arms AUTH retries; stale fails would wedge legit reconnect at kMaxAuthFails.
 		s_nAuthFails = 0;
 
@@ -355,6 +436,13 @@ void RCON_LauncherClient_Think(void)
 		if (RCON_LauncherClient_Ready())
 			DrainExecQueue();
 	}
+	DrainLogQueue();
+}
+
+bool RCON_LauncherClient_IsLauncherHosted(void)
+{
+	LatchFromEnv();
+	return s_bActive && !s_bLocalOwned;
 }
 
 bool RCON_LauncherClient_Active(void)
@@ -366,7 +454,7 @@ bool RCON_LauncherClient_Ready(void)
 {
 	if (!s_bActive)
 		return false;
-	if (!GameHostIsLoopback())
+	if (!GameHostIsLoopback() || !RconPeerIsLoopback())
 		return false;
 
 	CRConClient* const pClient = RCONClient();
@@ -395,8 +483,9 @@ bool RCON_LauncherClient_ShouldForward(const char* pszArg0)
 	ConCommandBase* const pBase = g_pCVar->FindCommandBase(pszArg0);
 	if (!pBase)
 	{
-		// Dedi-only verbs are absent from the client registry (sv_addbot).
-		if (HasIPrefix(pszArg0, "sv_"))
+		// Dedi-only verbs are absent from the client registry (sv_addbot); on a
+		// local server every name the client lacks is the server's.
+		if (s_bLocalOwned || HasIPrefix(pszArg0, "sv_"))
 			return true;
 		return RCON_IsServerAuthorityCmd(pszArg0);
 	}
@@ -415,7 +504,55 @@ bool RCON_LauncherClient_ShouldForward(const char* pszArg0)
 
 bool RCON_LauncherClient_WantSendLogs(void)
 {
-	return cl_rcon_host_sendlogs.GetBool();
+	return s_bLocalOwned ? cl_rcon_local_sendlogs.GetBool() : cl_rcon_host_sendlogs.GetBool();
+}
+
+void RCON_LauncherClient_QueueLog(int nLogType, int nContext, const char* pszUpTime, const char* pszText)
+{
+	if (!pszText || !pszText[0])
+		return;
+
+	if (nLogType < static_cast<int>(LogType_t::LOG_INFO) || nLogType > static_cast<int>(LogType_t::SQ_WARNING))
+		nLogType = static_cast<int>(LogType_t::LOG_INFO);
+	if (nContext < static_cast<int>(eDLL_T::SCRIPT_SERVER) || nContext > static_cast<int>(eDLL_T::NONE))
+		nContext = static_cast<int>(eDLL_T::NETCON);
+
+	HostLogLine_s line;
+	line.text.assign(pszText, strnlen(pszText, kLogTextMax));
+	if (line.text.length() == kLogTextMax)
+		line.text.push_back('\n');
+	line.upTime.assign(pszUpTime ? pszUpTime : "", pszUpTime ? strnlen(pszUpTime, 32) : 0);
+	line.type = static_cast<LogType_t>(nLogType);
+	line.context = static_cast<eDLL_T>(nContext);
+
+	CAutoLockT<CThreadFastMutex> lock(s_LogMutex);
+	if (s_LogQueue.size() >= kLogQueueCap)
+	{
+		s_LogQueue.pop_front();
+		++s_nLogDropped;
+	}
+	s_LogQueue.push_back(std::move(line));
+}
+
+static bool QueueExecLine(const char* const pszLine)
+{
+	CAutoLockT<CThreadFastMutex> lock(s_QueueMutex);
+	if (s_nQueueCount >= kQueueCap)
+		return false;
+
+	V_strncpy(s_szQueue[s_nQueueTail], pszLine, sizeof(s_szQueue[0]));
+	s_nQueueTail = (s_nQueueTail + 1) % kQueueCap;
+	++s_nQueueCount;
+	return true;
+}
+
+bool RCON_LauncherClient_QueueExecInternal(const char* pszLine)
+{
+	if (!RCON_LauncherClient_Ready() || !pszLine || !pszLine[0])
+		return false;
+	if (V_strlen(pszLine) >= kLineMax || strpbrk(pszLine, "\n\r;"))
+		return false;
+	return QueueExecLine(pszLine);
 }
 
 bool RCON_LauncherClient_QueueExec(const char* pszLine)
@@ -439,13 +576,74 @@ bool RCON_LauncherClient_QueueExec(const char* pszLine)
 	if (!RCON_LauncherClient_ShouldForward(pszArg0))
 		return false;
 
-	CAutoLockT<CThreadFastMutex> lock(s_QueueMutex);
-	if (s_nQueueCount >= kQueueCap)
+	return QueueExecLine(pszLine);
+}
+
+bool RCON_LauncherClient_AdoptLocal(const char* pszPassword, int nPort)
+{
+	if (!pszPassword)
+		return false;
+	if (s_bActive && !s_bLocalOwned)
 		return false;
 
-	V_strncpy(s_szQueue[s_nQueueTail], pszLine, sizeof(s_szQueue[0]));
-	s_nQueueTail = (s_nQueueTail + 1) % kQueueCap;
-	++s_nQueueCount;
+	const size_t nLen = V_strlen(pszPassword);
+	if (nLen < 8 || nLen >= sizeof(s_szPassword))
+		return false;
+	if (nPort < 1 || nPort > 65535)
+		return false;
+
+	if (RCONClient() && RCONClient()->IsConnected())
+		RCONClient()->Disconnect("local lobby retarget");
+
+	V_strncpy(s_szPassword, pszPassword, sizeof(s_szPassword));
+	s_nPort = nPort;
+	s_bLatched = true;
+	s_bActive = true;
+	s_bLocalOwned = true;
+	s_bAuthSent = false;
+	s_nAuthFails = 0;
+	s_nLogsPolicy = -1;
+	s_flNextConnect = 0.0;
+	Msg(eDLL_T::CLIENT, "[RCON] launcher session latched (loopback port %d)\n", s_nPort);
 	return true;
+}
+
+bool RCON_LauncherClient_RequestHostQuit(void)
+{
+	if (!RCON_LauncherClient_Ready())
+		return false;
+
+	CRConClient* const pClient = RCONClient();
+	ConnectedNetConsoleData_s* const pData = pClient ? pClient->GetData() : nullptr;
+	if (!pClient || !pData)
+		return false;
+
+	const char* const pszQuit = "quit";
+	const size_t nLen = 4;
+	vector<byte> vecMsg;
+	if (!pClient->Serialize(*pData, vecMsg, pszQuit, nLen, pszQuit, nLen,
+		netcon::request_e::SERVERDATA_REQUEST_EXECCOMMAND))
+	{
+		return false;
+	}
+	return pClient->Send(pData->socket, vecMsg.data(), static_cast<u32>(vecMsg.size()));
+}
+
+void RCON_LauncherClient_ClearLocal(void)
+{
+	if (!s_bLocalOwned)
+		return;
+
+	if (RCONClient() && RCONClient()->IsConnected())
+		RCONClient()->Disconnect("local lobby stopped");
+
+	SecureZeroMemory(s_szPassword, sizeof(s_szPassword));
+	ClearExecQueue();
+	s_bActive = false;
+	s_bLocalOwned = false;
+	s_bAuthSent = false;
+	s_nAuthFails = 0;
+	s_nLogsPolicy = -1;
+	s_nPort = kDefaultPort;
 }
 

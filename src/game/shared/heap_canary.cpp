@@ -14,6 +14,7 @@
 #include <vector>
 #include <string>
 #include <cstring>
+#include <mutex>
 
 // Default off. Re-arm with +sdk_heap_canary 1.
 static ConVar sdk_heap_canary("sdk_heap_canary", "0", FCVAR_DEVELOPMENTONLY,
@@ -46,8 +47,8 @@ namespace
 		size_t      origBytes;
 	};
 
-	// Single-threaded: SDK expansion module init runs on the main thread.
 	static std::vector<Entry> s_entries;
+	static std::recursive_mutex s_entriesMu;
 
 	static inline void WritePattern(uint8_t* dst, size_t n)
 	{
@@ -75,6 +76,7 @@ void RegisterTail(const char* name, void* bufStart, size_t bufBytes)
 	e.canaryBytes = kTailBytes;
 	e.origBase    = bufStart;
 	e.origBytes   = bufBytes;
+	std::lock_guard<std::recursive_mutex> lock(s_entriesMu);
 	s_entries.push_back(std::move(e));
 }
 
@@ -85,6 +87,7 @@ void Unregister(void* bufStart)
 	if (!bufStart)
 		return;
 
+	std::lock_guard<std::recursive_mutex> lock(s_entriesMu);
 	for (size_t i = s_entries.size(); i > 0; --i)
 	{
 		const size_t idx = i - 1;
@@ -113,11 +116,13 @@ void RegisterRegion(const char* name, void* regionStart, size_t regionBytes)
 	e.canaryBytes = regionBytes;
 	e.origBase    = regionStart;
 	e.origBytes   = regionBytes;
+	std::lock_guard<std::recursive_mutex> lock(s_entriesMu);
 	s_entries.push_back(std::move(e));
 }
 
 int CheckAll()
 {
+	std::lock_guard<std::recursive_mutex> lock(s_entriesMu);
 	int stomped = 0;
 	for (const Entry& e : s_entries)
 	{
@@ -143,6 +148,7 @@ int CheckAll()
 
 void DumpAll()
 {
+	std::lock_guard<std::recursive_mutex> lock(s_entriesMu);
 	Msg(eDLL_T::ENGINE,
 		"[CANARY] === scanning %zu registered buffers ===\n",
 		s_entries.size());
@@ -709,17 +715,20 @@ void PollTick()
 	if (s_latched) return;
 
 	// 1) Our heap-back / near-alloc buffer tail canaries (one qword per entry).
-	for (const Entry& e : s_entries)
 	{
-		const uint64_t* tail = reinterpret_cast<const uint64_t*>(e.canaryAt);
-		if (*tail != kTailPattern)
+		std::lock_guard<std::recursive_mutex> lock(s_entriesMu);
+		for (const Entry& e : s_entries)
 		{
-			s_latched = true;
-			Warning(eDLL_T::ENGINE,
-				"[CANARY] !!! FIRST STOMP DETECTED @ frame=%llu -- dumping all "
-				"entries !!!\n", (unsigned long long)s_frameCounter);
-			DumpAll();
-			return;
+			const uint64_t* tail = reinterpret_cast<const uint64_t*>(e.canaryAt);
+			if (*tail != kTailPattern)
+			{
+				s_latched = true;
+				Warning(eDLL_T::ENGINE,
+					"[CANARY] !!! FIRST STOMP DETECTED @ frame=%llu -- dumping all "
+					"entries !!!\n", (unsigned long long)s_frameCounter);
+				DumpAll();
+				return;
+			}
 		}
 	}
 

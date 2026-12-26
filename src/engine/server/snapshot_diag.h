@@ -19,6 +19,9 @@ uint64_t Bridge_PakFindAssetVoid(uint64_t hash);
 // 0xFFFFFFFF when the loaded layout does not declare it.
 uint32_t Bridge_LookupPlayerSettingsFieldOffset(const char* pszFieldName);
 
+// Same, and 0xFFFFFFFF unless the field's settings type is nType (0 bool, 2 float).
+uint32_t Bridge_LookupPlayerSettingsFieldOffsetTyped(const char* pszFieldName, uint16_t nType);
+
 // True once settings_player_layout has been resolved from the runtime table.
 bool Bridge_HasPlayerSettingsLayout(void);
 
@@ -41,6 +44,9 @@ int Bridge_GetWireSnapshotTick(void);
 
 void EnsurePlayerSettingsApplied(uint64_t entPtr, const char* siteTag);
 void EnsureObserverModeTrackers(void);
+// Whether the Ensure* calls above still have work to do.
+bool PlayerSettingsApplyDue(uint64_t entPtr);
+bool ObserverModeTrackersDue(void);
 
 uintptr_t SnapshotRing_Mgr(void);
 int SnapshotRing_Depth(void);

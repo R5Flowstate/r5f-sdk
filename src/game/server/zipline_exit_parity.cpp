@@ -20,6 +20,8 @@
 #include "zipline_disconnect.h"
 #include "armored_leap.h"
 #include "akimbo.h"
+#include "skydive.h"
+#include "trigger_updraft.h"
 #include "game/shared/edict_dirty.h"
 #include <cmath>
 #include <cfloat>
@@ -34,6 +36,9 @@ static constexpr ptrdiff_t ZE_PLAYER_OFF_SETTINGS      = 24328; // SettingsBlock
 static constexpr ptrdiff_t ZE_PLAYER_OFF_ZIPLINESTATE  = 26596; // int m_ziplineState
 static constexpr ptrdiff_t ZE_PLAYER_OFF_ZIPUSEPOS     = 26664; // Vector m_ziplineUsePosition
 static constexpr ptrdiff_t ZE_PLAYER_OFF_SLIDINGALPHA  = 26676; // float, ride-integrated alpha
+static constexpr ptrdiff_t ZE_PLAYER_OFF_MOUNTALPHA    = 26616; // float, mount blend 0..1
+static constexpr ptrdiff_t ZE_PLAYER_OFF_MOUNTSRCPOS   = 26628; // Vector, origin at mount start
+static constexpr ptrdiff_t ZE_PLAYER_OFF_MOUNTSRCVEL   = 26640; // Vector, velocity at mount start
 static constexpr ptrdiff_t ZE_PLAYER_OFF_NETSTATECHANGED = 26600; // CNetworkVar change functor
 static constexpr ptrdiff_t ZE_PLAYER_OFF_ZIPREVERSE    = 26692; // bool, riding the rope backwards
 // bit 0x02: impulse applied; bit 0x4000004: duck-detach speed clamp when enabled
@@ -45,6 +50,7 @@ static constexpr ptrdiff_t ZE_PLAYER_OFF_WEAPDISABLED  = 5900;  // byte m_weapon
 static constexpr ptrdiff_t ZE_PLAYER_OFF_CONTEXTACTION = 6140;  // int; 9 = zip
 static constexpr ptrdiff_t ZE_PLAYER_OFF_FORCESTANCE   = 23212; // int; 1 = forced stand
 static constexpr ptrdiff_t ZE_PLAYER_OFF_JUMPOFFDIR    = 26156; // Vector m_jumpOffImpulseDir
+static constexpr ptrdiff_t ZE_PLAYER_OFF_STEPSIZE      = 23296; // float m_flStepSize
 static constexpr ptrdiff_t ZE_PLAYER_OFF_PHASE_START   = 5556;  // float; gravity-bridge verified
 static constexpr ptrdiff_t ZE_PLAYER_OFF_PHASE_END     = 5560;  // float; gravity-bridge verified
 
@@ -102,6 +108,10 @@ static char (*v_Zipline_MoveUpdateSlide)(void* player, float* position, float* v
 static char (*v_Zipline_MoveUpdateMount)(void* player, float* position, float* velocity,
 	const void* pAbsViewAngles, float flForwardMove, float flSideMove) = nullptr;
 
+// CPlayer::Zipline_MoveStartMount -- enters the mount state and seeds the ride alpha
+// from the mount start origin.
+static int64_t (*v_Zipline_MoveStartMount)(void* player, float* position, float* velocity) = nullptr;
+
 // Player collision hull height (maxs.z - mins.z).
 static float (*v_Zipline_GetEntityHullHeight)(void* player) = nullptr;
 
@@ -131,6 +141,14 @@ static bool (*v_Zipline_Find)(uintptr_t player,
 	uintptr_t* outZipline, float* outMountStartPosition,
 	float* outUsePosition, bool* outReverse) = nullptr;
 
+// UTIL_GetPointOnSegmentClosestToViewCenter -- the engine's own crosshair pick.
+static bool (*v_UTIL_GetPointOnSegmentClosestToViewCenter)(const float* viewPos,
+	const float* viewDir, float nearDist, const float* lineA, const float* lineB,
+	float* outClosest, float* outScreenDist) = nullptr;
+
+// Zipline_CanEntityMoveTo -- hull trace the mount must clear.
+static bool (*v_Zipline_CanEntityMoveTo)(void* player, const float* from, const float* to) = nullptr;
+
 // Zipline_JumpOff -- manual detach; returns non-zero when the jump was applied.
 static char (*v_Zipline_JumpOff)(void* zip, void* player, float* velocity,
 	const void* eyeAngles, float flForwardMove, float flSideMove) = nullptr;
@@ -157,7 +175,10 @@ struct ZiplineRideCtx_t
 	bool   bReverse;
 	float  flAlphaMax;
 };
-static ZiplineRideCtx_t s_rideCtx = {};
+// Per thread: rides of different players run concurrently on the movement workers.
+static thread_local ZiplineRideCtx_t s_rideCtx = {};
+
+static bool ZiplineExit_RideAlphaAtPosition(void* zip, const float pos[3], float* outAlpha);
 
 //-----------------------------------------------------------------------------
 // ConVars.
@@ -279,6 +300,8 @@ static uint64_t s_nMountAlphaLogs = 0;
 
 // Z the engine's collector adds to the player origin before searching.
 static constexpr float ZE_MOUNT_SEARCH_EYE_RAISE = 72.0f;
+static constexpr float ZE_MOUNT_USE_RANGE = 120.0f; // zipline_use_range
+static constexpr float ZE_MOUNT_VIEW_NEAR = 7.0f;   // view origin pushed along the eye direction
 
 // Zipline_Find runs about five times a second while a player is alive, so this
 // puts the nearest-rail report a few seconds apart.
@@ -290,7 +313,7 @@ static uint64_t s_nSettingsWarns = 0;
 
 // Armed only across the original Zipline_CheckAutoDetach call, so the eye
 // substitution can never reach an unrelated EyePosition caller.
-static void* s_pDetachRefPlayer = nullptr;
+static thread_local void* s_pDetachRefPlayer = nullptr;
 static uint64_t s_nDetachRefSubst = 0;
 static uint64_t s_nDetachRefLogs = 0;
 static uint64_t s_nDetachRefWarns = 0;
@@ -420,7 +443,7 @@ static bool ZiprailMount_ShouldLog(uint64_t& nCounter)
 }
 
 // Single-call [ZIP-GEOM] line -- hard-bounded, no allocation.
-static char s_geomBuf[8192];
+static thread_local char s_geomBuf[8192];
 
 static bool ZiplineGeom_BufAppend(char* buf, size_t cap, size_t* pUsed, const char* fmt, ...)
 {
@@ -1016,6 +1039,42 @@ static char __fastcall Hook_Zipline_MoveUpdateMount(void* player, float* positio
 	return nResult;
 }
 
+// The engine seeds the ride alpha as a percent along its rest polyline. On a rail
+// the client takes the percent of the nearest point on the curved path instead.
+static int64_t __fastcall Hook_Zipline_MoveStartMount(void* player, float* position, float* velocity)
+{
+	const int64_t nResult = v_Zipline_MoveStartMount(player, position, velocity);
+
+	if (!player || !bridge_zip_rail_ride_parity.GetBool())
+		return nResult;
+
+	uint8_t* const pBytes = reinterpret_cast<uint8_t*>(player);
+	void* const zip = ZiplineExit_ResolveHandle(
+		*reinterpret_cast<const unsigned*>(pBytes + ZE_PLAYER_OFF_ACTIVEZIPLINE));
+	if (!zip)
+		return nResult;
+
+	const float* const pSrc = reinterpret_cast<const float*>(pBytes + ZE_PLAYER_OFF_MOUNTSRCPOS);
+	float flAlpha = 0.0f;
+	if (!ZiprailDedi_PercentAtPosition(reinterpret_cast<uintptr_t>(zip), pSrc, &flAlpha))
+		return nResult;
+
+	// The auto-detach gate compares the alpha to exactly 0.0 / 1.0 before the first
+	// step writes it, so a mount on the very end must not land on either value.
+	static constexpr float kSeedEps = 1.0e-4f;
+	flAlpha = fminf(fmaxf(flAlpha, kSeedEps), 1.0f - kSeedEps);
+
+	float* const pRide = reinterpret_cast<float*>(pBytes + ZE_PLAYER_OFF_SLIDINGALPHA);
+	if (*pRide != flAlpha)
+	{
+		void* const pChange = pBytes + ZE_PLAYER_OFF_NETSTATECHANGED;
+		(**reinterpret_cast<void(__fastcall***)(void*, void*)>(pChange))(pChange, pRide);
+		*pRide = flAlpha;
+	}
+
+	return nResult;
+}
+
 //-----------------------------------------------------------------------------
 // Reproduce the client's ziprail speed step. pDirDot is the along-path direction
 // (negated when alphaIn > alphaCeiling); pDirGrav is the raw path direction
@@ -1405,14 +1464,54 @@ static float* __fastcall Hook_Zipline_MoveAlongRope(char bReverse, char bTypeOne
 	{
 		// Own the whole step: the engine integrated a flat capped speed over its
 		// own polyline length, and both of those differ from what the client did.
+		// On a rail both passes ride the stored alpha and advance it every tick;
+		// the engine's mount pass instead hands in the percent of its lerp target
+		// along the rest polyline and pushes along the anchor-to-anchor chord.
+		float flAlphaBase = flAlphaIn;
+		const float* pRideVel = pPlayerVelocity;
+		float flMountVel[3];
+		float flRailSpeed = flRideSpeed;
+		if (!s_rideCtx.bSlide && player)
+		{
+			const uint8_t* const pBytes = reinterpret_cast<const uint8_t*>(player);
+			// The slide pass already carries the rail's speed scale; the engine's
+			// mount pass does not, the client's does.
+			flRailSpeed *= fmaxf(0.0f, *reinterpret_cast<const float*>(
+				reinterpret_cast<const uint8_t*>(pActive) + ZE_ZIP_OFF_SPEED_SCALE));
+			flAlphaBase = fminf(fmaxf(*reinterpret_cast<const float*>(
+				pBytes + ZE_PLAYER_OFF_SLIDINGALPHA), 0.0f), 1.0f);
+
+			float mountDir[3];
+			if (ZiprailDedi_GetPathDirectionAtArcDistance(
+					reinterpret_cast<uintptr_t>(pActive), flRideLen * flAlphaBase, mountDir))
+			{
+				if (bReverse)
+				{
+					mountDir[0] = -mountDir[0];
+					mountDir[1] = -mountDir[1];
+					mountDir[2] = -mountDir[2];
+				}
+				const float* const pSrcVel = reinterpret_cast<const float*>(
+					pBytes + ZE_PLAYER_OFF_MOUNTSRCVEL);
+				const float flMountFrac = *reinterpret_cast<const float*>(
+					pBytes + ZE_PLAYER_OFF_MOUNTALPHA);
+				const float flPush = fmaxf((flMountFrac * 0.5f) * flRailSpeed,
+					ZiplineExit_Dot3(mountDir, pSrcVel));
+				flMountVel[0] = mountDir[0] * flPush;
+				flMountVel[1] = mountDir[1] * flPush;
+				flMountVel[2] = mountDir[2] * flPush;
+				pRideVel = flMountVel;
+			}
+		}
+
 		int iLo = 0;
 		int iHi = 1;
-		ZiplineRope_Locate(pPoints, pDistances, nCount, flTotal * flAlphaIn,
+		ZiplineRope_Locate(pPoints, pDistances, nCount, flTotal * flAlphaBase,
 			&iLo, &iHi, nullptr);
 
 		float railDir[3];
 		const bool bHavePathDir = ZiprailDedi_GetPathDirectionAtArcDistance(
-			reinterpret_cast<uintptr_t>(pActive), flRideLen * flAlphaIn, railDir);
+			reinterpret_cast<uintptr_t>(pActive), flRideLen * flAlphaBase, railDir);
 
 		float dirDot[3];
 		float dirGrav[3];
@@ -1428,7 +1527,7 @@ static float* __fastcall Hook_Zipline_MoveAlongRope(char bReverse, char bTypeOne
 		}
 
 		// Dot term: negate when running past the alpha ceiling.
-		if (flAlphaIn > flAlphaMax)
+		if (flAlphaBase > flAlphaMax)
 		{
 			dirDot[0] = -dirDot[0];
 			dirDot[1] = -dirDot[1];
@@ -1443,14 +1542,14 @@ static float* __fastcall Hook_Zipline_MoveAlongRope(char bReverse, char bTypeOne
 		}
 
 		const float flFrameTime = TriggerPass_FrameTime();
-		const float flSpeed = ZiplineRail_Speed(dirDot, dirGrav, pPlayerVelocity,
-			flRideSpeed, flFrameTime, flRailSettings[0], flRailSettings[1],
+		const float flSpeed = ZiplineRail_Speed(dirDot, dirGrav, pRideVel,
+			flRailSpeed, flFrameTime, flRailSettings[0], flRailSettings[1],
 			flRailSettings[2], flRailSettings[3]);
 
 		const float flStep = (flFrameTime * flSpeed) / flRideLen;
-		const float flAlphaNew = (flAlphaIn <= flAlphaMax)
-			? fminf(flAlphaMax, flAlphaIn + flStep)
-			: fmaxf(flAlphaMax, flAlphaIn - flStep);
+		const float flAlphaNew = (flAlphaBase <= flAlphaMax)
+			? fminf(flAlphaMax, flAlphaBase + flStep)
+			: fmaxf(flAlphaMax, flAlphaBase - flStep);
 
 		float flPos[3];
 		int nPolyPos = 0;
@@ -1499,9 +1598,9 @@ static float* __fastcall Hook_Zipline_MoveAlongRope(char bReverse, char bTypeOne
 				s_rideCtx.bSlide ? "slide" : "mount",
 				nCount, bReverse ? 1 : 0, flRideLen, flTotal, flRideLen - flTotal,
 				flSpeed, flEntScale, pWire ? pWire->speedScale : -1.0f,
-				ZiplineExit_Dot3(dirDot, pPlayerVelocity), dirDot[2],
+				ZiplineExit_Dot3(dirDot, pRideVel), dirDot[2],
 				dirGrav[2], bHavePathDir ? 1 : 0, nPolyPos,
-				flStep, flAlphaIn, flAlphaOutPre, flAlphaNew, flAlphaMax,
+				flStep, flAlphaBase, flAlphaOutPre, flAlphaNew, flAlphaMax,
 				s_nRailTicks);
 		}
 	}
@@ -2025,6 +2124,49 @@ static char __fastcall Hook_CPlayer_Zipline_CheckAutoDetach(void* player, float*
 	return nResult;
 }
 
+// A rail mount resolved the way the client resolves it: the crosshair point on the
+// baked path, then the hull move to just under it. False = the client finds no mount.
+static bool ZiplineRail_ResolveMount(uintptr_t player, uintptr_t rail,
+	const float* playerPosition, const float* eyeDirection,
+	float* outMountStartPosition, float* outUsePosition, bool* outReverse)
+{
+	const ZiprailWireBlock* const pWire = ZiprailDedi_GetWireBlock(rail);
+	if (!pWire || !v_UTIL_GetPointOnSegmentClosestToViewCenter
+		|| !v_Zipline_CanEntityMoveTo || !v_Zipline_GetEntityHullHeight)
+		return false;
+
+	const float search[3] = {
+		playerPosition[0], playerPosition[1],
+		playerPosition[2] + ZE_MOUNT_SEARCH_EYE_RAISE };
+	const float view[3] = {
+		eyeDirection[0] * ZE_MOUNT_VIEW_NEAR + search[0],
+		eyeDirection[1] * ZE_MOUNT_VIEW_NEAR + search[1],
+		eyeDirection[2] * ZE_MOUNT_VIEW_NEAR + search[2] };
+
+	float use[3];
+	float segDir[3];
+	if (!ZiprailDedi_FindMountPoint(rail, search, view, eyeDirection, ZE_MOUNT_USE_RANGE,
+			v_UTIL_GetPointOnSegmentClosestToViewCenter, use, segDir))
+		return false;
+
+	void* const pPlayer = reinterpret_cast<void*>(player);
+	const float flStep = *reinterpret_cast<const float*>(
+		reinterpret_cast<const uint8_t*>(player) + ZE_PLAYER_OFF_STEPSIZE);
+	const float from[3] = { playerPosition[0], playerPosition[1], playerPosition[2] + flStep };
+	const float to[3] = { use[0], use[1], use[2] - v_Zipline_GetEntityHullHeight(pPlayer) };
+	if (!v_Zipline_CanEntityMoveTo(pPlayer, from, to))
+		return false;
+
+	for (int i = 0; i < 3; ++i)
+	{
+		outMountStartPosition[i] = from[i];
+		outUsePosition[i] = use[i];
+	}
+	*outReverse = ZiplineRail_ShouldReverse(pPlayer, reinterpret_cast<void*>(rail),
+		pWire, segDir, use, eyeDirection);
+	return true;
+}
+
 static bool Hook_Zipline_Find(uintptr_t player,
 	const float* playerPosition, const float* eyeDirection,
 	uintptr_t* outZipline, float* outMountStartPosition,
@@ -2047,33 +2189,20 @@ static bool Hook_Zipline_Find(uintptr_t player,
 		const uintptr_t rail = ZiprailDedi_FindNearestRail(
 			searchAt, bridge_zip_rail_find_range.GetFloat(), &flDist);
 
-		float closest[3] = {};
-		float pathDir[3] = {};
-		float flArc = 0.0f;
-		if (rail && ZiprailDedi_ClosestPointOnPath(rail, searchAt, closest, pathDir, &flArc))
+		if (rail && eyeDirection && v_UTIL_GetPointOnSegmentClosestToViewCenter
+			&& ZiplineRail_ResolveMount(player, rail, playerPosition, eyeDirection,
+				outMountStartPosition, outUsePosition, outReverse))
 		{
-			const ZiprailWireBlock* const pWire = ZiprailDedi_GetWireBlock(rail);
-			if (pWire)
-			{
-				*outZipline = rail;
-				outMountStartPosition[0] = closest[0];
-				outMountStartPosition[1] = closest[1];
-				outMountStartPosition[2] = closest[2];
-				outUsePosition[0] = closest[0];
-				outUsePosition[1] = closest[1];
-				outUsePosition[2] = closest[2];
-				*outReverse = ZiplineRail_ShouldReverse(
-					reinterpret_cast<void*>(player), reinterpret_cast<void*>(rail),
-					pWire, pathDir, closest, eyeDirection);
-				found = true;
+			*outZipline = rail;
+			found = true;
 
-				if (ZiprailMount_ShouldLog(s_nMountInjectLogs))
-				{
-					Msg(eDLL_T::SERVER,
-						"[ZIPRAIL-INJECT] rail=%p dist=%.1f use=(%.2f %.2f %.2f) rev=%d\n",
-						reinterpret_cast<void*>(rail), flDist,
-						closest[0], closest[1], closest[2], *outReverse ? 1 : 0);
-				}
+			if (ZiprailMount_ShouldLog(s_nMountInjectLogs))
+			{
+				Msg(eDLL_T::SERVER,
+					"[ZIPRAIL-INJECT] rail=%p dist=%.1f use=(%.2f %.2f %.2f) rev=%d\n",
+					reinterpret_cast<void*>(rail), flDist,
+					outUsePosition[0], outUsePosition[1], outUsePosition[2],
+					*outReverse ? 1 : 0);
 			}
 		}
 	}
@@ -2103,27 +2232,25 @@ static bool Hook_Zipline_Find(uintptr_t player,
 		&& bridge_zip_rail_mount_parity.GetBool())
 	{
 		const uintptr_t zip = *outZipline;
-		float closest[3] = {};
-		float pathDir[3] = {};
-		float flArc = 0.0f;
-		if (ZiprailDedi_ClosestPointOnPath(zip, playerPosition,
-			closest, pathDir, &flArc))
+		if (ZiprailDedi_GetWireBlock(zip) && outMountStartPosition
+			&& v_UTIL_GetPointOnSegmentClosestToViewCenter)
 		{
-			const ZiprailWireBlock* const pWire = ZiprailDedi_GetWireBlock(zip);
-			if (pWire)
+			// The engine searched the rest polyline; the client searches the curve
+			// and refuses when nothing on it is in reach of the crosshair.
+			if (ZiplineRail_ResolveMount(player, zip, playerPosition, eyeDirection,
+					outMountStartPosition, outUsePosition, outReverse))
 			{
-				outUsePosition[0] = closest[0];
-				outUsePosition[1] = closest[1];
-				outUsePosition[2] = closest[2];
-				*outReverse = ZiplineRail_ShouldReverse(
-					reinterpret_cast<void*>(player),
-					reinterpret_cast<void*>(zip),
-					pWire, pathDir, closest, eyeDirection);
-				useRail[0] = closest[0];
-				useRail[1] = closest[1];
-				useRail[2] = closest[2];
+				useRail[0] = outUsePosition[0];
+				useRail[1] = outUsePosition[1];
+				useRail[2] = outUsePosition[2];
 				revRail = (*outReverse) ? 1 : 0;
 				railParity = 1;
+			}
+			else
+			{
+				*outZipline = 0;
+				found = false;
+				railParity = -1;
 			}
 		}
 	}
@@ -2530,6 +2657,11 @@ static bool Hook_Zipline_Use(uintptr_t player, bool forGrappleZipline)
 	if (ArmoredLeap_IsActive(reinterpret_cast<void*>(player)))
 		return false;
 
+	void* const pUsePlayer = reinterpret_cast<void*>(player);
+	if (SkydiveBridge_GetFreefallState(pUsePlayer) == PLAYER_FREEFALL_STATE_ANTICIPATING
+		&& UpdraftBridge_IsSkydiveFromUpdraft(pUsePlayer))
+		SkydiveBridge_EndFreefall(pUsePlayer);
+
 	uint32_t activeBefore = 0xFFFFFFFFu;
 	int stateBefore = 0;
 	if (player)
@@ -2757,9 +2889,9 @@ static void Hook_Zipline_MoveStop(void* player)
 	bool bDirty = false;
 	if (nState == 0)
 	{
-		if ((nWdf & 3) != 0)
+		if ((nWdf & 7) != 0)
 		{
-			p[ZE_PLAYER_OFF_WEAPDISABLED] = static_cast<uint8_t>(nWdf & ~3);
+			p[ZE_PLAYER_OFF_WEAPDISABLED] = static_cast<uint8_t>(nWdf & ~7);
 			nWdf = static_cast<int>(p[ZE_PLAYER_OFF_WEAPDISABLED]);
 			bDirty = true;
 		}
@@ -2801,6 +2933,7 @@ void VZiplineExitParity::GetAdr(void) const
 	LogFunAdr("CPlayer::Zipline_MoveAlongRope", v_Zipline_MoveAlongRope);
 	LogFunAdr("CPlayer::Zipline_MoveUpdateSlide", v_Zipline_MoveUpdateSlide);
 	LogFunAdr("CPlayer::Zipline_MoveUpdateMount", v_Zipline_MoveUpdateMount);
+	LogFunAdr("CPlayer::Zipline_MoveStartMount", v_Zipline_MoveStartMount);
 	LogFunAdr("Zipline_GetEntityHullHeight", v_Zipline_GetEntityHullHeight);
 	LogFunAdr("Zipline_GetAutoDetachDistanceForEntity", v_Zipline_GetAutoDetachDistanceForEntity);
 	LogFunAdr("Zipline_GetNextEntity", v_Zipline_GetNextEntity);
@@ -2809,6 +2942,8 @@ void VZiplineExitParity::GetAdr(void) const
 	LogFunAdr("CPlayer::EyePosition", v_CPlayer__EyePositionCore);
 	LogFunAdr("CPlayer::Zipline_Use", v_Zipline_Use);
 	LogFunAdr("Zipline_Find", v_Zipline_Find);
+	LogFunAdr("UTIL_GetPointOnSegmentClosestToViewCenter", v_UTIL_GetPointOnSegmentClosestToViewCenter);
+	LogFunAdr("Zipline_CanEntityMoveTo", v_Zipline_CanEntityMoveTo);
 	LogFunAdr("Zipline_JumpOff", v_Zipline_JumpOff);
 	LogFunAdr("CPlayer::Zipline_MoveStop", v_Zipline_MoveStop);
 	LogFunAdr("CZipline_HandleUse", v_CZipline_HandleUse);
@@ -2848,6 +2983,12 @@ void VZiplineExitParity::GetFun(void) const
 	Module_FindPattern(g_GameDll,
 		"48 89 54 24 ?? 55 53 56 57 41 54 48 8D AC 24 ?? ?? ?? ?? 48 81 EC ?? ?? ?? ?? 48 8B F9")
 		.GetPtr(v_Zipline_MoveUpdateMount);
+
+	// [rcx+67D4h] is m_activeZipline on the server half; single hit.
+	Module_FindPattern(g_GameDll,
+		"48 8B C4 48 89 58 10 48 89 68 18 48 89 70 20 57 41 54 41 55 41 56 41 57 "
+		"48 81 EC A0 01 00 00 44 8B 89 D4 67 00 00 4C 8D 2D")
+		.GetPtr(v_Zipline_MoveStartMount);
 
 	Module_FindPattern(g_GameDll,
 		"48 89 5C 24 08 57 48 83 EC 40 48 8B 01 48 8B D9 33 FF FF 90 E8 02 00 00 84 C0 "
@@ -2891,6 +3032,17 @@ void VZiplineExitParity::GetFun(void) const
 	Module_FindPattern(g_GameDll,
 		"40 55 53 57 48 8D 6C 24 B9 48 81 EC F0 00 00 00 0F B6 DA 48 8B F9 E8 ?? ?? ?? ?? 84 C0")
 		.GetPtr(v_Zipline_Use);
+
+	// UTIL_GetPointOnSegmentClosestToViewCenter. Single hit.
+	Module_FindPattern(g_GameDll,
+		"48 8B C4 55 53 57 48 8D 68 ?? 48 81 EC ?? ?? ?? ?? F2 41 0F 10 01")
+		.GetPtr(v_UTIL_GetPointOnSegmentClosestToViewCenter);
+
+	// Zipline_CanEntityMoveTo, through the grapple-mount call in Zipline_Use; its own
+	// prologue is shared with the client twin.
+	v_Zipline_CanEntityMoveTo = Module_FindPattern(g_GameDll,
+		"F3 0F 11 4D CF E8 ?? ?? ?? ?? 48 8B D0 4C 8D 45 C7 48 8B CF E8")
+		.Offset(0x14).FollowNearCallSelf().RCast<bool (*)(void*, const float*, const float*)>();
 
 	// Zipline_Find -- stack probe B8 48 10 00 00 (0x1048) is the uniqueness anchor.
 	Module_FindPattern(g_GameDll,
@@ -2941,6 +3093,11 @@ void VZiplineExitParity::GetFun(void) const
 		Warning(eDLL_T::SERVER,
 			"[ZIP-ALPHA] CPlayer::Zipline_MoveUpdateMount pattern unresolved -- alpha-ceiling parity disabled\n");
 
+	if (!v_Zipline_MoveStartMount)
+		Warning(eDLL_T::SERVER,
+			"[ZIP-STARTMOUNT] CPlayer::Zipline_MoveStartMount pattern unresolved -- rail mounts "
+			"start from the rest-polyline percent and snap toward the client's curve\n");
+
 	if (!v_Zipline_GetEntityHullHeight)
 		Warning(eDLL_T::SERVER,
 			"[ZIP-ALPHA] Zipline_GetEntityHullHeight pattern unresolved -- alpha-ceiling parity disabled\n");
@@ -2969,6 +3126,11 @@ void VZiplineExitParity::GetFun(void) const
 	if (!v_Zipline_Find)
 		Warning(eDLL_T::SERVER,
 			"[ZIPRAIL-FIND] Zipline_Find pattern unresolved -- mount search probe disabled\n");
+
+	if (!v_UTIL_GetPointOnSegmentClosestToViewCenter || !v_Zipline_CanEntityMoveTo)
+		Warning(eDLL_T::SERVER,
+			"[ZIPRAIL-FIND] view-center / move-to pattern unresolved -- rail mounts keep the "
+			"engine's rest-polyline pick\n");
 
 	if (!v_Zipline_JumpOff)
 		Warning(eDLL_T::SERVER,
@@ -3064,6 +3226,9 @@ void VZiplineExitParity::Detour(const bool bAttach) const
 
 	if (v_Zipline_MoveUpdateMount)
 		DetourSetup(&v_Zipline_MoveUpdateMount, &Hook_Zipline_MoveUpdateMount, bAttach);
+
+	if (v_Zipline_MoveStartMount)
+		DetourSetup(&v_Zipline_MoveStartMount, &Hook_Zipline_MoveStartMount, bAttach);
 
 	if (v_Zipline_Use)
 		DetourSetup(&v_Zipline_Use, &Hook_Zipline_Use, bAttach);

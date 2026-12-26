@@ -1,0 +1,1 @@
+{"id":"chatfilter","version":"1.0.0","tier":"wasm","realm":"server","api":1,"caps":["log","convars","script","events","storage"]}

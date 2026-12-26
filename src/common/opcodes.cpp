@@ -44,6 +44,39 @@ static bool TryPatchSQVMCompileErrorSeverity()
 	return Mem_PatchCode(reinterpret_cast<void*>(site), patch, sizeof(patch));
 }
 
+// The per-frame world-mesh draw list shares one 16-bit index buffer; the batch
+// builder stops at the first mesh that does not fit, so a map whose world
+// triangles exceed the stock 0x900000 indices loses every mesh past the cut.
+// Raise the buffer and the cap together to the engine's large-index size.
+static constexpr uint32_t WORLD_INDEX_LIMIT_STOCK = 0x900000;
+static constexpr uint32_t WORLD_INDEX_LIMIT = 0x1B00000;
+
+static void PatchWorldMeshIndexLimit()
+{
+	CMemory alloc = Module_FindPattern(g_GameDll,
+		"BA 01 00 00 00 48 89 74 24 ?? 8B CA 41 B9 00 00 20 01 45 33 C0 E8");
+	CMemory cap = Module_FindPattern(g_GameDll,
+		"0F B7 46 08 8D 04 40 89 44 24 ?? 03 C2 89 44 24 ?? 3D 00 00 90 00 0F 87");
+	if (!alloc.GetPtr() || !cap.GetPtr())
+	{
+		Warning(eDLL_T::ENGINE, "[WORLD-INDEX] limit sites not found (alloc %p, cap %p); world meshes stay capped at %u indices\n",
+			(void*)alloc.GetPtr(), (void*)cap.GetPtr(), WORLD_INDEX_LIMIT_STOCK);
+		return;
+	}
+
+	const uint32_t bytes = WORLD_INDEX_LIMIT * sizeof(uint16_t);
+	const uint32_t indices = WORLD_INDEX_LIMIT;
+	const bool ok = Mem_PatchCode(reinterpret_cast<void*>(alloc.Offset(14).GetPtr()), &bytes, sizeof(bytes))
+		&& Mem_PatchCode(reinterpret_cast<void*>(cap.Offset(18).GetPtr()), &indices, sizeof(indices));
+	if (!ok)
+	{
+		Warning(eDLL_T::ENGINE, "[WORLD-INDEX] patch write failed at %p / %p\n",
+			(void*)alloc.GetPtr(), (void*)cap.GetPtr());
+		return;
+	}
+	DevMsg(eDLL_T::ENGINE, "[WORLD-INDEX] world mesh index limit %u -> %u\n", WORLD_INDEX_LIMIT_STOCK, WORLD_INDEX_LIMIT);
+}
+
 
 void RuntimePtc_Init()
 {
@@ -158,41 +191,6 @@ void RuntimePtc_Init()
 	{
 		SDK_LogDevFile("[BRIDGE-FIX] WARNING: only %d/3 vtable redirects applied. "
 			"The bridge will partially park UI gates.\n", redirectsApplied);
-	}
-
-	// FilterTime: fps_max<=0 becomes fps_absolute_max (300), then min-clamps
-	// to it. jb->jmp keeps 0 as unlimited; jbe->jmp skips the min.
-	{
-		CMemory hit = Module_FindPattern(g_GameDll,
-			"44 0F 2F CE 48 8B 05 ?? ?? ?? ?? 72 05 F3 0F 10 70 60 "
-			"41 0F 2F F1 F3 44 0F 10 15 ?? ?? ?? ?? 0F 86 ?? ?? ?? ?? "
-			"F3 0F 10 40 60 0F 2F F0 76 03 0F 28 F0");
-		if (!hit.GetPtr())
-		{
-			SDK_LogDevFile("[FPS-CAP] FilterTime fps_absolute_max clamp NOT FOUND\n");
-		}
-		else
-		{
-			const uint8_t jb = hit.Offset(11).GetValue<uint8_t>();
-			const uint8_t jbe = hit.Offset(45).GetValue<uint8_t>();
-			if (jb == 0xEB && jbe == 0xEB)
-			{
-				SDK_LogDevFile("[FPS-CAP] FilterTime fps_absolute_max clamp already patched at %p\n",
-					(void*)hit.GetPtr());
-			}
-			else if (jb == 0x72 && jbe == 0x76)
-			{
-				hit.Offset(11).Patch({ 0xEB });
-				hit.Offset(45).Patch({ 0xEB });
-				SDK_LogDevFile("[FPS-CAP] FilterTime fps_absolute_max clamp nuked at %p\n",
-					(void*)hit.GetPtr());
-			}
-			else
-			{
-				SDK_LogDevFile("[FPS-CAP] FilterTime clamp bytes unexpected at %p (jb=%02X jbe=%02X)\n",
-					(void*)hit.GetPtr(), jb, jbe);
-			}
-		}
 	}
 
 	// Letterbox: the letterbox rect writer zeroes the rect, then bars the frame
@@ -384,6 +382,8 @@ void RuntimePtc_Init()
 					(void*)floor.GetPtr(), imm);
 		}
 	}
+
+	PatchWorldMeshIndexLimit();
 }
 
 #else // !CLIENT_DLL

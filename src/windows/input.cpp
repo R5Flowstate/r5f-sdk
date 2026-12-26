@@ -6,14 +6,14 @@
  *
  * user32 cursor detours for modal ImGui (console / browser / dev menu).
  *
- * ClipCursor(nullptr) is the full virtual desktop. One call lets the
- * cursor walk onto every monitor; do not issue it while our window is
- * foreground. Modal UI only needs the clip expanded to the window rect.
+ * The cursor is confined to the game window only while it is hidden
+ * (mouse look). A visible cursor (menus, Esc, modal UI) may leave the
+ * window, e.g. onto a second monitor.
  *
  * While g_bBlockInput is true:
  * - SetCursorPos is swallowed so the engine cannot recenter under the UI
- * - ClipCursor from the engine is ignored (keeps the window confine;
- *   a 1x1 look-clip or a nullptr would either trap or free the cursor)
+ * - ClipCursor from the engine is ignored (a 1x1 look-clip would trap
+ *   the modal UI cursor)
  * - ShowCursor from the engine is swallowed (visibility is owned by
  *   Input_EnsureCursorVisible/Hidden on enter/leave)
  *-----------------------------------------------------------------------------*/
@@ -36,6 +36,8 @@ static POINT                    g_pLastCursorPos              { 0 };
 // Last known OS display counter from a real ShowCursor call (0 = just visible).
 static int                      g_nShowCursorCount            = 0;
 static HWND                     s_hClipWnd                    = nullptr;
+// True while the OS clip is the window confine we applied ourselves.
+static bool                     s_bOwnConfine                 = false;
 static bool                     s_bLookCursorHiddenAtBlock    = false;
 extern std::atomic_bool         g_bBlockInput               = false;
 
@@ -80,18 +82,28 @@ BOOL WINAPI HSetCursorPos(int X, int Y)
 	return g_oSetCursorPos(X, Y);
 }
 
+static bool Input_CursorDrawn(void)
+{
+	CURSORINFO ci{};
+	ci.cbSize = sizeof(ci);
+	if (!GetCursorInfo(&ci))
+		return g_nShowCursorCount >= 0;
+	// Look hides with SetCursor(NULL), which leaves CURSOR_SHOWING set.
+	return (ci.flags & CURSOR_SHOWING) && ci.hCursor;
+}
+
 BOOL WINAPI HClipCursor(const RECT* lpRect)
 {
 	if (g_bBlockInput)
 	{
-		// Keep the window confine. Engine look-clip is often a 1x1 at
-		// center; nullptr is the full virtual desktop. Neither is usable
-		// for in-window ImGui, and nullptr is the multi-monitor leak.
+		// Engine look-clip is often a 1x1 at center; it would trap the
+		// modal UI cursor.
 		(void)lpRect;
 		return TRUE;
 	}
 
-	if (!lpRect)
+	// An unclip during look lets a click land on another monitor.
+	if (!lpRect && !Input_CursorDrawn())
 	{
 		const HWND hWnd = (s_hClipWnd && IsWindow(s_hClipWnd)) ? s_hClipWnd : nullptr;
 		if (hWnd && GetForegroundWindow() == hWnd)
@@ -101,6 +113,7 @@ BOOL WINAPI HClipCursor(const RECT* lpRect)
 		}
 	}
 
+	s_bOwnConfine = false;
 	return g_oClipCursor(lpRect);
 }
 
@@ -181,6 +194,8 @@ void Input_ConfineCursorToWindow(HWND hWnd)
 		return;
 
 	s_hClipWnd = hWnd;
+	if (GetForegroundWindow() != hWnd)
+		return;
 
 	RECT rc = {};
 	if (!GetWindowRect(hWnd, &rc))
@@ -188,7 +203,8 @@ void Input_ConfineCursorToWindow(HWND hWnd)
 	if (rc.right <= rc.left || rc.bottom <= rc.top)
 		return;
 
-	g_oClipCursor(&rc);
+	if (g_oClipCursor(&rc))
+		s_bOwnConfine = true;
 }
 
 static bool Input_ClipIsUnconstrained(void)
@@ -208,6 +224,24 @@ static bool Input_ClipIsUnconstrained(void)
 		clip.right >= vx + vw && clip.bottom >= vy + vh;
 }
 
+void Input_ReleaseWindowClip(HWND hWnd)
+{
+	if (!hWnd || !IsWindow(hWnd))
+		hWnd = s_hClipWnd;
+	if (!g_oClipCursor || !hWnd || !IsWindow(hWnd))
+		return;
+
+	RECT clip = {};
+	RECT wnd = {};
+	if (!GetClipCursor(&clip) || !GetWindowRect(hWnd, &wnd))
+		return;
+
+	if (clip.left >= wnd.left && clip.top >= wnd.top &&
+		clip.right <= wnd.right && clip.bottom <= wnd.bottom)
+		g_oClipCursor(nullptr);
+	s_bOwnConfine = false;
+}
+
 void Input_MaintainCursorClip(HWND hWnd)
 {
 	if (!hWnd || !IsWindow(hWnd))
@@ -215,17 +249,28 @@ void Input_MaintainCursorClip(HWND hWnd)
 	if (!hWnd || !IsWindow(hWnd))
 		return;
 	if (GetForegroundWindow() != hWnd)
+	{
+		Input_ReleaseWindowClip(hWnd);
 		return;
+	}
 
 	s_hClipWnd = hWnd;
 
-	if (g_bBlockInput || Input_ClipIsUnconstrained())
+	if (g_bBlockInput || Input_CursorDrawn())
+	{
+		if (s_bOwnConfine)
+		{
+			Input_ReleaseWindowClip(hWnd);
+			DevMsg(eDLL_T::COMMON, "[CURSOR] cursor visible, released window confine\n");
+		}
+	}
+	else if (Input_ClipIsUnconstrained())
 	{
 		static bool s_bLoggedUnconstrained = false;
-		if (!g_bBlockInput && !s_bLoggedUnconstrained)
+		if (!s_bLoggedUnconstrained)
 		{
 			s_bLoggedUnconstrained = true;
-			Warning(eDLL_T::COMMON, "[CURSOR] clip was unconstrained, confined to hwnd=%p\n",
+			Warning(eDLL_T::COMMON, "[CURSOR] clip was unconstrained during look, confined to hwnd=%p\n",
 				reinterpret_cast<void*>(hWnd));
 		}
 		Input_ConfineCursorToWindow(hWnd);
@@ -244,8 +289,8 @@ void Input_MaintainCursorClip(HWND hWnd)
 
 void Input_ReleaseCursorClip(HWND hWnd)
 {
-	s_bLookCursorHiddenAtBlock = Input_OsCursorHidden();
-	Input_ConfineCursorToWindow(hWnd);
+	s_bLookCursorHiddenAtBlock = Input_OsCursorHidden() || !Input_CursorDrawn();
+	Input_ReleaseWindowClip(hWnd);
 	Input_EnsureCursorVisible();
 }
 

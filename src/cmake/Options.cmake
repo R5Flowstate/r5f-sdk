@@ -68,14 +68,17 @@ macro( apply_project_settings )
     )
     endif()
 
-    # Unfinished features (portal gun, scene views, cubemap capture). A certain
-    # build leaves them out unless OPTION_WIP is set explicitly.
+    # S30 portal/scene view/cubemap capture are released S30 features and are
+    # always built by the client_s30 target. The OPTION_WIP gate below covers
+    # only the S21 client's unfinished portal gun, scene views and cubemap
+    # capture: a certain build leaves them out unless OPTION_WIP is set
+    # explicitly.
     if( ${OPTION_CERTAIN} )
         set( WIP_DEFAULT OFF )
     else()
         set( WIP_DEFAULT ON )
     endif()
-    option( OPTION_WIP "Build unfinished features (portal gun, scene views, cubemap capture)" ${WIP_DEFAULT} )
+    option( OPTION_WIP "Build S21 WIP features (portal gun, scene views, cubemap capture)" ${WIP_DEFAULT} )
 
     if( ${OPTION_WIP} )
     add_compile_definitions(
@@ -107,9 +110,9 @@ macro( apply_project_settings )
     set( CMAKE_EXE_LINKER_FLAGS_PROFILE "${CMAKE_EXE_LINKER_FLAGS_PROFILE} /PROFILE" )
 
     # Set settings for Release configuration
-    # Default /EHsc (server/dedicated). Client inject uses /EHa via
+    # Default /EHsc (server and S30 client). S21 client inject uses /EHa via
     # apply_client_seh_options so catch(...) can also catch SEH; apply that
-    # macro to the client product and every client-only *_cl lib it links.
+    # macro to the S21 client product and every client-only *_cl lib it links.
     add_compile_options(
         $<$<AND:$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Release>>:/GF>
         $<$<AND:$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Release>>:/MT>

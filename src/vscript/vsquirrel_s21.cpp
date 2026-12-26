@@ -6,6 +6,7 @@
 #include "tier0/platform_internal.h"
 #include "vscript/vsquirrel_s21.h"
 #include "vscript/languages/squirrel_re/vsquirrel.h"
+#include "vscript/languages/squirrel_re/include/script_dev_error.h"
 #include "vscript/languages/squirrel_re/include/sqstdstring.h"
 #include "vscript/languages/squirrel_re/include/sqstdaux.h"
 #include "tier1/cvar.h"
@@ -13,6 +14,8 @@
 #include "game/client/scriptnetdata_client.h"
 #include "vscript/vscript_s21_override.h"
 #include "vscript/script_wraps.h"
+#include "pluginsystem/modsystem.h"
+#include <cctype>
 
 extern void Cvar_ForceCommandLineDevModeForScripts();
 
@@ -134,6 +137,26 @@ SQRESULT Script_PrintFunc_S21(HSQUIRRELVM v, SQChar* fmt, ...)
 	if (strstr(payload, "wrong number of parameters"))
 		Script_LogArityNativeCallers();
 
+	if (ModSystem_DevMode() && (g_bSQAuxError || strstr(payload, "SCRIPT ERROR") != nullptr))
+	{
+		char szPath[MAX_PATH];
+		unsigned long long nLine = 0;
+		ScriptDev_ExtractErrorSite(payload, szPath, sizeof(szPath), nLine);
+		if (szPath[0])
+		{
+			char szMod[64];
+			if (!ModSystem_ModIdForPath(szPath, szMod, sizeof(szMod)))
+				szMod[0] = '\0';
+			char szLine[32];
+			if (nLine)
+				snprintf(szLine, sizeof(szLine), "%llu", nLine);
+			else
+				snprintf(szLine, sizeof(szLine), "unknown");
+			Msg(eDLL_T::MODSYSTEM, "[MODDEV] runtime error path=%s line=%s mod=%s\n",
+				szPath, szLine, szMod[0] ? szMod : "(none)");
+		}
+	}
+
 	return SQ_OK;
 }
 
@@ -151,16 +174,18 @@ SQBool Script_WarningFunc_S21(HSQUIRRELVM v, SQInteger nformatstringidx)
 		return SQTrue;
 	}
 
+	// The output is the VM's shared scratchpad (engine allocator); never free it.
 	SQInteger strLen = 0;
 	SQChar* str = nullptr;
 	const SQRESULT result = v_sqstd_format(v, nformatstringidx, SQTrue, &strLen, &str);
 
 	const eDLL_T remoteContext = SQVM_GetVMType_S21(v);
+	const bool bHaveStr = SQ_SUCCEEDED(result) && str && strLen >= 0;
 
 	CoreMsg(LogType_t::SQ_WARNING,
 			static_cast<LogLevel_t>(script_show_warning_s21.GetInt()),
 			remoteContext, NO_ERROR, "squirrel_re(warning)",
-			"%s", str ? str : "(null)");
+			"%.*s", bHaveStr ? static_cast<int>(strLen) : 6, bHaveStr ? str : "(null)");
 
 	return SQ_SUCCEEDED(result);
 }
@@ -199,6 +224,16 @@ void SQVM_CompileError_S21(
 	Error(context, NO_ERROR, "%s line [%llu] column [%lld]\n",
 		  pszFile ? pszFile : "(unknown)",
 		  (unsigned long long)nLine, (long long)nColumn);
+
+	if (ModSystem_DevMode())
+	{
+		char szMod[64];
+		if (!ModSystem_ModIdForPath(pszFile, szMod, sizeof(szMod)))
+			szMod[0] = '\0';
+		Msg(eDLL_T::MODSYSTEM, "[MODDEV] compile error path=%s line=%llu mod=%s\n",
+			pszFile ? pszFile : "(unknown)", (unsigned long long)nLine,
+			szMod[0] ? szMod : "(none)");
+	}
 }
 
 //-----------------------------------------------------------------------------

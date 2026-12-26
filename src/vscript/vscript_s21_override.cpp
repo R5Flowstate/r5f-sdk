@@ -15,18 +15,30 @@
 #include "game/client/scriptnetdata_client.h"
 #include "game/client/vscript_client.h"
 #include "game/client/classvar_natives.h"
-#include "rtech/pak/mapedit_paks_cl.h"
+#include "slop/mapedit/client/mapedit_paks_cl.h"
 #include "game/client/mantle_boost_rui.h"
+#include "slop/aimtrainer/client/recoil_practice.h"
+#include "slop/aimtrainer/client/aimtrainer_online.h"
 #include "game/client/wall_launch.h"
 #include "game/client/source_push.h"
 #include "game/client/double_jump_power.h"
 #include "game/client/demo_natives.h"
+#include "game/client/map_bloom_settings.h"
+#include "engine/client/local_lobby.h"
+#include "engine/client/lobby_modes.h"
+#include "engine/client/local_store.h"
+#include "engine/client/mod_manager.h"
+#include "engine/client/update_check.h"
+#include "rtech/rui/rui_stretch.h"
 #if defined(SDK_WIP)
-#include "game/client/portal/c_prop_portal.h"
+#include "slop/portal/client/c_prop_portal.h"
 #endif // SDK_WIP
 #include "vscript/languages/squirrel_re/vsquirrel.h"
 #include "vscript/ivscript.h"
+#include "vscript/vscript.h"
 #include "pluginsystem/modsystem.h"
+#include "pluginsystem/pluginhost.h"
+#include "vscript/plugin_natives.h"
 #include "game/shared/pluginsystem/modsystem.h"
 #include "engine/host_state.h"
 #include "engine/cmd.h"
@@ -60,8 +72,15 @@ void ResetLateNativeRegistration_S21(uint8_t vmType)
 {
 	switch (vmType)
 	{
-	case 1: InterlockedExchange(&s_lateRegClient, 0); break;
-	case 2: InterlockedExchange(&s_lateRegUI, 0);     break;
+	case 1:
+		InterlockedExchange(&s_lateRegClient, 0);
+		PluginNatives_Invalidate(CAFE_VM_CLIENT);
+		PluginHost_OnLevelShutdown();
+		break;
+	case 2:
+		InterlockedExchange(&s_lateRegUI, 0);
+		PluginNatives_Invalidate(CAFE_VM_UI);
+		break;
 	}
 }
 
@@ -78,17 +97,23 @@ static void EnsureLateNativeRegistration(uint8_t vmType, CSquirrelVM* s)
 				ScriptNetData_RegisterClientFunctions(vm);
 				Script_RegisterModSystemFunctions(vm);
 				Script_RegisterChatMuteClient(vm);
+				Script_RegisterNetInfoClient(vm);
 				ClassVar_RegisterClientFunctions(vm);
 				MantleBoostRui_RegisterClientFunctions(vm);
+				RecoilPractice_RegisterClientFunctions(vm);
 				WallLaunchClient_RegisterClientFunctions(vm);
 				SourcePushClient_RegisterClientFunctions(vm);
 				DoubleJumpPowerClient_RegisterClientFunctions(vm);
 				MapEditPaks_RegisterClientFunctions(vm);
 				Demo_RegisterClientFunctions(vm);
+				MapBloomSettings_RegisterClientFunctions(vm);
+				RuiStretch_RegisterClientFunctions(vm);
 				AgentLink_RegisterScriptFunctions(vm);
 #if defined(SDK_WIP)
 				Portal_RegisterClientNatives(vm);
 #endif // SDK_WIP
+				PluginNatives_Replay(vm, CAFE_VM_CLIENT);
+				PluginHost_OnLevelInit();
 			}
 		}
 		break;
@@ -111,6 +136,14 @@ static void EnsureLateNativeRegistration(uint8_t vmType, CSquirrelVM* s)
 				// platform has issued the identity a connect will be verified on.
 				Script_RegisterPlatformIdentityUI(vm);
 				Demo_RegisterUIFunctions(vm);
+				LocalLobby_RegisterUIFunctions(vm);
+				LobbyModes_RegisterUIFunctions(vm);
+				LocalStore_RegisterUIFunctions(vm);
+				ModManager_RegisterUIFunctions(vm);
+				Update_RegisterUIFunctions(vm);
+				AimTOnline_RegisterUIFunctions(vm);
+				RuiStretch_RegisterUIFunctions(vm);
+				PluginNatives_Replay(vm, CAFE_VM_UI);
 			}
 		}
 		break;
@@ -464,6 +497,101 @@ static bool ModScript_SplicedHasOverlongName(const char* buf, const size_t used)
 	return false;
 }
 
+// A mod's compile list checked as text: When expressions use only the known context names
+// and operators, script names are short relative paths. The RSON-tree check is unusable here
+// because the S21 parser tags arrays with different type bits than the dedi's.
+static bool ModScript_ListTextIsSafe(const char* const text, const size_t len)
+{
+	static const char* const kNames[] = { "SERVER", "CLIENT", "UI", "SP", "MP", "DEV" };
+	const char* p = text;
+	const char* const end = text + len;
+	int scripts = 0;
+
+	while (p < end)
+	{
+		if (p + 1 < end && p[0] == '/' && p[1] == '/')
+		{
+			while (p < end && *p != '\n')
+				++p;
+			continue;
+		}
+		if (end - p >= 4 && !_strnicmp(p, "When", 4))
+		{
+			p += 4;
+			while (p < end && *p != '"' && *p != '\n')
+				++p;
+			if (p >= end || *p != '"')
+				return false;
+			const char* const e = ++p;
+			while (p < end && *p != '"' && *p != '\n')
+				++p;
+			if (p >= end || *p != '"' || p - e > 256)
+				return false;
+			for (const char* q = e; q < p;)
+			{
+				if (isalpha(static_cast<unsigned char>(*q)) || *q == '_')
+				{
+					const char* const w = q;
+					while (q < p && (isalnum(static_cast<unsigned char>(*q)) || *q == '_'))
+						++q;
+					bool known = false;
+					for (const char* const n : kNames)
+						known |= (strlen(n) == static_cast<size_t>(q - w) && !strncmp(n, w, q - w));
+					if (!known)
+						return false;
+					continue;
+				}
+				if (!strchr(" \t!&|()", *q))
+					return false;
+				++q;
+			}
+			++p;
+			continue;
+		}
+		if (end - p >= 7 && !_strnicmp(p, "Scripts", 7))
+		{
+			p += 7;
+			while (p < end && *p != '[')
+				++p;
+			if (p >= end)
+				return false;
+			++p;
+			for (;;)
+			{
+				while (p < end && (isspace(static_cast<unsigned char>(*p)) || *p == ','))
+					++p;
+				if (p >= end)
+					return false;
+				if (*p == ']')
+				{
+					++p;
+					break;
+				}
+				if (p + 1 < end && p[0] == '/' && p[1] == '/')
+				{
+					while (p < end && *p != '\n')
+						++p;
+					continue;
+				}
+				const char* const s = p;
+				while (p < end && !isspace(static_cast<unsigned char>(*p)) && *p != ',' && *p != ']')
+					++p;
+				const size_t n = static_cast<size_t>(p - s);
+				char name[160];
+				if (n == 0 || n > 128 || ++scripts > MAX_SCRIPT_FILES_TO_LOAD)
+					return false;
+				memcpy(name, s, n);
+				name[n] = '\0';
+				if (!ModSystem_IsSafeRelativePath(name) || strpbrk(name, "\"{}[]"))
+					return false;
+			}
+			continue;
+		}
+		++p;
+	}
+	return true;
+}
+
 static char* ModScript_BuildSpliced(const char* requestPath, size_t* outSize)
 {
 	if (outSize)
@@ -524,6 +652,7 @@ static char* ModScript_BuildSpliced(const char* requestPath, size_t* outSize)
 				continue;
 
 			const CUtlString compilePath = mod->GetScriptCompileListPath();
+			const size_t before = used;
 			size_t added = 0;
 			if (!ModScript_AppendDiskFile(buf, &used, kModScriptSpliceCap,
 				compilePath.String(), mod->id.String(), &added))
@@ -534,6 +663,17 @@ static char* ModScript_BuildSpliced(const char* requestPath, size_t* outSize)
 					mod->id.String());
 				free(buf);
 				return nullptr;
+			}
+			// Only the mod's own list is untrusted: the base list legitimately uses
+			// backslash paths that the mod path rules refuse.
+			if (added > 0 && !ModScript_ListTextIsSafe(buf + before, used - before))
+			{
+				Warning(eDLL_T::MODSYSTEM,
+					"[MOD-SCRIPT] '%s' compile list failed When/path checks -- its scripts are skipped\n",
+					mod->id.String());
+				used = before;
+				buf[used] = '\0';
+				continue;
 			}
 			if (added > 0)
 			{
@@ -1505,7 +1645,9 @@ static void ModSystem_EnsureClientInit(void)
 	if (InterlockedCompareExchange(&s_modSystemInited, 1, 0) != 0)
 		return;
 
+	ModManager_ApplyAtBoot();
 	ModSystem()->Init();
+	PluginHost_Init(CAFE_REALM_CLIENT);
 
 	int nMods = 0;
 	int nEnabled = 0;

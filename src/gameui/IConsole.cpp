@@ -1447,36 +1447,20 @@ void CConsole::RemoveLog(int nStart, int nEnd)
     AUTO_LOCK(m_colorTextLoggerMutex);
 
     const int numLines = m_colorTextLogger.GetTotalLines();
-
-    if (nEnd >= numLines)
-    {
-        // Sanitize for last array elem.
-        nEnd = (numLines - 1);
-    }
-
-    if (nStart >= nEnd)
-    {
-        if (nEnd > 0)
-        {
-            nStart = (nEnd - 1);
-        }
-        else
-        {
-            // First elem cannot be removed!
-            return;
-        }
-    }
-    else if (nStart < 0)
-    {
-        nStart = 0;
-    }
-
-    // User wants to remove everything.
-    if (numLines <= (nStart - nEnd))
-    {
-        ClearLog();
+    if (numLines <= 1)
         return;
-    }
+    if (nStart < 0)
+        nStart = 0;
+    if (nEnd < 0)
+        nEnd = 0;
+    if (nStart > numLines)
+        nStart = numLines;
+    if (nEnd > numLines)
+        nEnd = numLines;
+    if (nEnd >= numLines)
+        nEnd = numLines - 1;
+    if (nStart >= nEnd)
+        return;
 
     m_colorTextLogger.RemoveLine(nStart, nEnd);
 }

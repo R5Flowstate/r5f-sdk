@@ -16,6 +16,7 @@
 #include "vscript/languages/squirrel_re/include/squirrel.h"
 #include "game/shared/vscript_gamedll_defs.h"
 #include "game/shared/sdk_entity_state.h"
+#include "game/shared/activity_s3_to_s21.h" // Bridge_ClientIsS30
 #include "highlight_context.h"
 
 #include <unordered_map>
@@ -165,13 +166,107 @@ static const char* const kS21HighlightIds[] = {
 	"deployable_model_newcastle",
 	"ping_view_model",
 };
-static constexpr int kS21HighlightIdCount =
-	static_cast<int>(sizeof(kS21HighlightIds) / sizeof(kS21HighlightIds[0]));
+
+// S30 client hcxt load order: 12 new contexts, rev_army_enemy and
+// enemy_nightmap removed.
+static const char* const kS30HighlightIds[] = {
+	"vehicle_enemy_los_highlight",
+	"pure_observer_highlight",
+	"caustic_gas_canister",
+	"dropship_friendly",
+	"survival_item_rare_no_los_check",
+	"shadow_friendly",
+	"enemy_los_highlight",
+	"enemy_ai",
+	"survival",
+	"survival_item_weapon",
+	"fuse_bunkerbuster_bombs",
+	"hover_vehicle_highlight",
+	"sp_objective_entity",
+	"castle_wall_focus",
+	"sp_interact_object",
+	"killer_outline",
+	"survival_item_legendary",
+	"crypto_camera_friendly",
+	"survival_item_legendary_longerHighlightDist",
+	"dev_emote_hostile",
+	"always_on_enemy_assist_Mid",
+	"firingrange_supplybox",
+	"survival_item_gh_longerHighlightDist",
+	"test",
+	"sp_objective_outline",
+	"survival_item_gh",
+	"vehicle_friendly_los_highlight",
+	"revealed_friendly",
+	"sp_friendly_hero",
+	"revenant_assassins_instinct_passive",
+	"enemy_player_decoy",
+	"always_on_enemy_assist",
+	"survival_item_legendary_no_los_check",
+	"sp_friendly_hero_force_on",
+	"friendly_ai",
+	"enemy_sonar",
+	"sp_friendly_pilot",
+	"survival_item_common_no_los_check",
+	"survival_item_epic_longerHighlightDist",
+	"void_vision_self",
+	"disrupting_hack_vision",
+	"nova_blackhole_threat",
+	"survival_item_common_longerHighlightDist",
+	"armored_leap_threat",
+	"survival_item_heirloom",
+	"bloodhound_sonar_blockscan",
+	"decoy_prop",
+	"dropship_enemy",
+	"survival_friendly_skydiving",
+	"deathbox_respawn_holograph",
+	"survival_item_epic",
+	"void_vision_structure",
+	"bloodhound_sonar",
+	"survival_item_gh_no_los_check",
+	"friendly_player_decoy",
+	"survival_item_epic_no_los_check",
+	"survival_item_rare_longerHighlightDist",
+	"survival_item_rare",
+	"dev_emote_friendly",
+	"ability_reveal",
+	"always_on_enemy_assist_Far",
+	"survival_item_ammo_a",
+	"nova_blackhole_newt",
+	"caustic_gas_threat",
+	"caustic_gas_enemy_barrel",
+	"thermal_denial_ghost",
+	"staging_gun_range_target_appear",
+	"survival_item_heirloom_no_los_check",
+	"ability_reveal_blockscan",
+	"survival_item_common",
+	"fire_range_dummie_high_light",
+	"smoke_highlight_blockscan",
+	"always_on_enemy_assist_Close",
+	"survival_item_heirloom_longerHighlightDist",
+	"endorsement_crafter",
+	"survival_enemy_skydiving",
+	"spot_view_model",
+	"sonar_player_clone",
+	"sonar_view_model",
+	"weapon_evolve_highlight",
+	"firing_range_supply_box",
+	"deployable_model_invalid",
+	"haunt_trap_view_model",
+	"deployable_model",
+	"menu_scene",
+	"menu_model_in_match",
+	"skydive_highlight",
+	"mythic_model_fade",
+	"flash_menu_model",
+	"deployable_model_newcastle",
+	"ping_view_model",
+};
 
 static HighlightContextData_t s_contexts[MAX_HIGHLIGHT_CONTEXTS];
 static std::unordered_map<std::string, int> s_nameToId;
 static int s_nextId = 0;
-static bool s_s21IdsReady = false;
+static bool s_clientIdsReady = false;
 
 static const HighlightDefault_t* FindDefault(const char* name)
 {
@@ -216,15 +311,20 @@ static void ApplyHighlightDefault(HighlightContextData_t& ctx, const char* name)
 	for (int k = 0; k < 3; ++k) ctx.params[1][k] = def->param1[k];
 }
 
-static void EnsureS21HighlightIds(void)
+static void EnsureClientHighlightIds(void)
 {
-	if (s_s21IdsReady)
+	if (s_clientIdsReady)
 		return;
-	s_s21IdsReady = true;
+	s_clientIdsReady = true;
 
-	for (int id = 0; id < kS21HighlightIdCount; ++id)
+	const bool bS30 = Bridge_ClientIsS30();
+	const char* const* const ppIds = bS30 ? kS30HighlightIds : kS21HighlightIds;
+	const int nIds = bS30 ? static_cast<int>(sizeof(kS30HighlightIds) / sizeof(kS30HighlightIds[0]))
+		: static_cast<int>(sizeof(kS21HighlightIds) / sizeof(kS21HighlightIds[0]));
+
+	for (int id = 0; id < nIds; ++id)
 	{
-		const char* name = kS21HighlightIds[id];
+		const char* name = ppIds[id];
 		if (!name || !*name)
 			continue;
 		if (s_nameToId.find(name) != s_nameToId.end())
@@ -239,11 +339,11 @@ static void EnsureS21HighlightIds(void)
 		s_nameToId[name] = id;
 	}
 
-	if (s_nextId < kS21HighlightIdCount)
-		s_nextId = kS21HighlightIdCount;
+	if (s_nextId < nIds)
+		s_nextId = nIds;
 
-	Msg(eDLL_T::SERVER, "[HL-ID] baked %d S21 hcxt ids (id0='%s')\n",
-		kS21HighlightIdCount, kS21HighlightIds[0]);
+	Msg(eDLL_T::SERVER, "[HL-ID] baked %d %s hcxt ids (id0='%s')\n",
+		nIds, bS30 ? "S30" : "S21", ppIds[0]);
 }
 
 static int FindOrCreateContext(const char* name)
@@ -251,7 +351,7 @@ static int FindOrCreateContext(const char* name)
 	if (!name || !*name)
 		return INVALID_HIGHLIGHT_ID;
 
-	EnsureS21HighlightIds();
+	EnsureClientHighlightIds();
 
 	auto it = s_nameToId.find(name);
 	if (it != s_nameToId.end())
@@ -1077,7 +1177,7 @@ void HighlightContext_LevelShutdown()
 
 	s_nameToId.clear();
 	s_nextId = 0;
-	s_s21IdsReady = false;
+	s_clientIdsReady = false;
 	s_entityActiveVirtualContext.Clear();
 	s_entityGenericCtx.Clear();
 }

@@ -10,6 +10,9 @@
 #ifndef CLIENT_DLL
 #include "game/shared/edict_dirty.h"
 #include "game/server/offhand_jump_toggle.h"
+#include "game/server/weapon_anim_event_ext.h"
+#include "game/server/toss_post_loop.h"
+#include "game/server/akimbo.h"
 #endif
 #include "public/tier0/memaddr.h"
 #include "public/tier0/module.h"
@@ -259,6 +262,9 @@ static char Hook_WeaponAnimEvent(void* pWeapon, int animEventId,
 		}
 	}
 
+	if (WeaponAnimEventExt_Handle(pWeapon, animEventId))
+		return 0;
+
 	// ThrowDeployable(clientPredicted=true) is legal only while this is set.
 	void* savedPred = nullptr;
 	bool predArmed = false;
@@ -274,6 +280,11 @@ static char Hook_WeaponAnimEvent(void* pWeapon, int animEventId,
 
 	if (predArmed && g_pPredictablePlayer)
 		*g_pPredictablePlayer = savedPred;
+
+	if (animEventId == 81) // AE_WPN_TOSS_RELEASE
+		TossPostLoop_OnTossRelease(pWeapon);
+	else if (animEventId >= 82 && animEventId <= 86) // reload milestones 1..5
+		AkimboBridge_OnReloadMilestone(pWeapon);
 
 	if (isExt && animEventId == 81 && owner)
 	{

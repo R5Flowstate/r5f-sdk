@@ -1,7 +1,7 @@
 //=============================================================================//
 //
 // Purpose: PrecacheSkinName / PrecacheOnDemandLoadModel natives.
-// SkinNames table: maxEntries=1024, userDataMaxSize=0, allowClientSideAddString=1.
+// SkinNames table: maxEntries=4096, userDataMaxSize=0, allowClientSideAddString=1.
 //
 //=============================================================================//
 #ifndef PRECACHE_NATIVES_DEDI_H
@@ -27,6 +27,8 @@ SQRESULT Script_Zipline_GetRopeColorModulation(HSQUIRRELVM v);
 // Class-gated to info_loot_ceremony_harvester; slot [0, 128); field +0x15E0.
 SQRESULT Script_GetUseStateByIndex(HSQUIRRELVM v);
 SQRESULT Script_SetUseStateByIndex(HSQUIRRELVM v);
+SQRESULT Script_GetCooldownTimeByIndex(HSQUIRRELVM v);
+SQRESULT Script_SetCooldownTimeByIndex(HSQUIRRELVM v);
 
 SQRESULT Script_GetTriggersByClassesInRealms(HSQUIRRELVM v);
 SQRESULT Script_GetTriggersByClassesInRealms_HullSize(HSQUIRRELVM v);

@@ -153,8 +153,8 @@ bool CRConClient::ProcessMessage(ConnectedNetConsoleData_s& data, const u32 nMax
 		{
 			const int i = atoi(response.responseval().c_str());
 
-			// AUTH sendlogs 0/1 in responseval. Hosted Play Local must not
-			// subscribe: changelevel spew stalls the game thread in ImGui AddLog.
+			// AUTH sendlogs 0/1 in responseval. A hosted session subscribes
+			// from its own policy in cl_rcon_launcher instead.
 			if (i && ShouldReceive() && !RCON_LauncherClient_Active())
 			{
 				RequestConsoleLog(true);
@@ -166,8 +166,13 @@ bool CRConClient::ProcessMessage(ConnectedNetConsoleData_s& data, const u32 nMax
 	}
 	case netcon::response_e::SERVERDATA_RESPONSE_CONSOLE_LOG:
 	{
-		if (RCON_LauncherClient_Active() && !RCON_LauncherClient_WantSendLogs())
+		if (RCON_LauncherClient_Active())
+		{
+			if (RCON_LauncherClient_WantSendLogs())
+				RCON_LauncherClient_QueueLog(response.messagetype(), response.messageid(),
+					response.responseval().c_str(), response.responsemsg().c_str());
 			break;
+		}
 		NetMsg(static_cast<LogType_t>(response.messagetype()), 
 			static_cast<eDLL_T>(response.messageid()),
 			response.responseval().c_str(), "%s", response.responsemsg().c_str());

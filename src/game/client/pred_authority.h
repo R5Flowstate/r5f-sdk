@@ -18,6 +18,11 @@
 #define ENT_ENTINDEX           0x38   // C_BaseEntity::m_entIndex
 #define STATE_SERIALIZED_DATA  0x08   // PredictedEntityState::serializedData
 #define STATES_ORIGINALDATA    0x2EE0 // PredictedEntityStates::originalData (server baseline)
+#define STATES_RING_START      0x2EF0 // first live record index in the 750-slot ring
+#define STATES_RING_COUNT      0x2EF4 // live record count, ascending command order from START
+#define STATES_RING_CAP        750
+#define STATE_STRIDE           0x10
+#define STATE_COMMAND          0x04   // PredictedEntityState::commandNumber
 
 #define VIDX_GetPredDescMap    14     // C_BaseEntity vtable slot (+0x70)
 #define DMAP_OPTIMIZED         0x38   // datamap_t::m_pOptimizedDataMap
@@ -105,6 +110,7 @@ enum class PredAuthClass_t
 	SATURATING,
 	NO_ERRORCHECK,
 	FORCE_ERRORCHECK,
+	SERVER_ADOPT,
 };
 
 //-----------------------------------------------------------------------------

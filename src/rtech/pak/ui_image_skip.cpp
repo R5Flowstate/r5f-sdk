@@ -18,6 +18,8 @@
 #include "tier0/module.h"
 #include "tier0/threadtools.h"
 #include "rpak_observe.h"
+#include "pakparse.h"
+#include "tier0/memvalidate.h"
 #include "tier1/convar.h"
 #include "ui_image_skip.h"
 #include <unordered_set>
@@ -102,30 +104,153 @@ static const char* UIImageSkip_PakName(int pakHandle)
 	return *reinterpret_cast<const char**>(slot + kS21_PakSlot_Name);
 }
 
+static const void* UIImage_PakCandidate(const uintptr_t candidate, const int pakHandle)
+{
+	if (candidate < 0x10000ull || (candidate & 7ull) != 0)
+		return nullptr;
+	if (candidate >= 0x0000800000000000ull)
+		return nullptr;
+
+	const uint8_t* const bytes = reinterpret_cast<const uint8_t*>(candidate);
+	if (!Mem_IsReadable(bytes + kS21Pak_PakIdOffset, sizeof(int)))
+		return nullptr;
+
+	const int id = *reinterpret_cast<const int*>(bytes + kS21Pak_PakIdOffset);
+	if ((id & 0x1FF) != (pakHandle & 0x1FF))
+		return nullptr;
+
+	return reinterpret_cast<const void*>(candidate);
+}
+
+static bool UIImage_PageHolds(const void* const pak, const uint8_t* const data, const size_t nNeed)
+{
+	if (!pak || !data || !nNeed)
+		return false;
+
+	const uint8_t* const pakBytes = reinterpret_cast<const uint8_t*>(pak);
+	if (!Mem_IsReadable(pakBytes + kS21Pak_HeaderOffset + 0x4E, sizeof(uint16_t))
+		|| !Mem_IsReadable(pakBytes + kS21Pak_MemPageBuffersOffset, sizeof(void*))
+		|| !Mem_IsReadable(pakBytes + kS21Pak_PageHeadersOffset, sizeof(void*)))
+		return false;
+
+	const uint32_t nPages = Pak_S21GetPageCount(pak);
+	if (!nPages)
+		return false;
+
+	const uint8_t* const* const pages = *reinterpret_cast<const uint8_t* const* const*>(
+		pakBytes + kS21Pak_MemPageBuffersOffset);
+	const PakPageHeader_s* const headers = *reinterpret_cast<const PakPageHeader_s* const*>(
+		pakBytes + kS21Pak_PageHeadersOffset);
+	if (!pages || !headers)
+		return false;
+	if (!Mem_IsReadable(pages, sizeof(void*) * nPages)
+		|| !Mem_IsReadable(headers, sizeof(PakPageHeader_s) * nPages))
+		return false;
+
+	const uintptr_t addr = reinterpret_cast<uintptr_t>(data);
+	for (uint32_t i = 0; i < nPages; ++i)
+	{
+		const uint8_t* const page = pages[i];
+		if (!page)
+			continue;
+
+		const uintptr_t base = reinterpret_cast<uintptr_t>(page);
+		if (addr < base)
+			continue;
+
+		const uint64_t off = static_cast<uint64_t>(addr - base);
+		const uint64_t nSize = headers[i].dataSize;
+		if (off > nSize || nSize - off < nNeed)
+			continue;
+
+		return true;
+	}
+
+	return false;
+}
+
+static const void* s_uiPak = nullptr;
+static int s_uiPakHandle = 0;
+
+static bool UIImage_DataCovered(const int pakHandle, const uint8_t* const data, const void* const asset)
+{
+	if (s_uiPak && s_uiPakHandle == pakHandle && UIImage_PageHolds(s_uiPak, data, 40))
+		return true;
+
+	const void* const noted = Pak_S21PakForHandle(pakHandle);
+	if (noted && UIImage_PageHolds(noted, data, 40))
+	{
+		s_uiPak = noted;
+		s_uiPakHandle = pakHandle;
+		return true;
+	}
+
+	const void* const direct = UIImage_PakCandidate(reinterpret_cast<uintptr_t>(asset), pakHandle);
+	if (direct && UIImage_PageHolds(direct, data, 40))
+	{
+		s_uiPak = direct;
+		s_uiPakHandle = pakHandle;
+		return true;
+	}
+
+	const uintptr_t table = Pak_GetSlotBase_S21();
+	if (!table)
+		return false;
+
+	const uintptr_t slot = table + static_cast<uintptr_t>(pakHandle & 0x1FF) * kS21_PakSlotStride;
+	for (size_t off = 0; off + sizeof(uintptr_t) <= kS21_PakSlotStride; off += sizeof(uintptr_t))
+	{
+		const void* const cand = UIImage_PakCandidate(
+			*reinterpret_cast<const uintptr_t*>(slot + off), pakHandle);
+		if (!cand || !UIImage_PageHolds(cand, data, 40))
+			continue;
+
+		s_uiPak = cand;
+		s_uiPakHandle = pakHandle;
+		return true;
+	}
+
+	return false;
+}
+
 static void Hook_UIImage_Load(unsigned char* hdr, unsigned char* data, int pakHandle, void* asset)
 {
 	const char* const pszPak = UIImageSkip_PakName(pakHandle);
 	if (hdr && data && UIImageSkip_IsMarked(pszPak))
 	{
-		// Header dims are the layout rect; data +32..+38 are hi/lo stored dims,
-		// which set the tile grid the handler allocates and uploads. A mixed
-		// (class 3) image indexes a per-tile table whose first entry need not
-		// be a data tile, so the stub is always read as one plain BC1 tile.
-		uint16_t* const pFlags = reinterpret_cast<uint16_t*>(hdr + 18);
-		const uint16_t nFlags = *pFlags;
-		const uint16_t nW = *reinterpret_cast<uint16_t*>(data + 32);
-		const uint16_t nH = *reinterpret_cast<uint16_t*>(data + 34);
-		*pFlags = (nFlags & ~3) | 1;
-		*reinterpret_cast<uint16_t*>(hdr + 24) = 1;
-		*reinterpret_cast<uint16_t*>(hdr + 26) = 1;
-		for (int off = 32; off <= 38; off += 2)
-			*reinterpret_cast<uint16_t*>(data + off) = 1;
-
-		const LONG n = InterlockedIncrement(&s_nStubbed);
-		if (n <= 32)
+		if (!UIImage_DataCovered(pakHandle, data, asset))
 		{
-			Msg(eDLL_T::RTECH, "[UI-SKIP] '%s': uiia %ux%u flags 0x%X -> 1x1 BC1 stub\n",
-				pszPak, nW, nH, nFlags);
+			static bool s_bLoggedShort = false;
+			if (!s_bLoggedShort)
+			{
+				s_bLoggedShort = true;
+				Warning(eDLL_T::RTECH,
+					"[UI-SKIP] '%s': uiia data page does not hold the dim fields; left unstubbed\n",
+					pszPak ? pszPak : "?");
+			}
+		}
+		else
+		{
+			// Header dims are the layout rect; data +32..+38 are hi/lo stored dims,
+			// which set the tile grid the handler allocates and uploads. A mixed
+			// (class 3) image indexes a per-tile table whose first entry need not
+			// be a data tile, so the stub is always read as one plain BC1 tile.
+			uint16_t* const pFlags = reinterpret_cast<uint16_t*>(hdr + 18);
+			const uint16_t nFlags = *pFlags;
+			const uint16_t nW = *reinterpret_cast<uint16_t*>(data + 32);
+			const uint16_t nH = *reinterpret_cast<uint16_t*>(data + 34);
+			*pFlags = (nFlags & ~3) | 1;
+			*reinterpret_cast<uint16_t*>(hdr + 24) = 1;
+			*reinterpret_cast<uint16_t*>(hdr + 26) = 1;
+			for (int off = 32; off <= 38; off += 2)
+				*reinterpret_cast<uint16_t*>(data + off) = 1;
+
+			const LONG n = InterlockedIncrement(&s_nStubbed);
+			if (n <= 32)
+			{
+				Msg(eDLL_T::RTECH, "[UI-SKIP] '%s': uiia %ux%u flags 0x%X -> 1x1 BC1 stub\n",
+					pszPak, nW, nH, nFlags);
+			}
 		}
 	}
 	v_UIImage_Load_S21(hdr, data, pakHandle, asset);

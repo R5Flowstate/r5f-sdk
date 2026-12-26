@@ -144,7 +144,8 @@ SQRESULT Script_Remote_RegisterServerFunction_Impl(HSQUIRRELVM v)
 	}
 
 	const SQChar* pszFuncName = nullptr;
-	if (SQ_FAILED(sq_getstring(v, 2, &pszFuncName)) || !pszFuncName || !*pszFuncName)
+	if (SQ_FAILED(sq_getstring(v, 2, &pszFuncName)) || !pszFuncName || !*pszFuncName
+		|| strlen(pszFuncName) > BRIDGE_S2C_SCRIPTREMOTE_MAX_NAME_LEN)
 	{
 		RemoteFunc_RaiseError(v, "Remote_RegisterServerFunction: invalid function name\n");
 		SCRIPT_CHECK_AND_RETURN(v, SQ_ERROR);

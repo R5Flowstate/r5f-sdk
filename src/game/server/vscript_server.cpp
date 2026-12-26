@@ -15,13 +15,17 @@
 
 #include "core/stdafx.h"
 #include "engine/agent_link.h"
+#include "engine/world_extent.h"
 #include "common/callback.h"
+#include "classvar_natives.h"
 #include "game/shared/scriptnetdata_limits.h"
 #include "engine/server/server.h"
 #include "engine/server/sv_main.h"
 #include "engine/host_state.h"
 #include "engine/debugoverlay.h"
-#include "pluginsystem/pluginsystem.h"
+#include "vscript/plugin_natives.h"
+#include "vscript/mod_script_natives.h"
+#include "pluginsystem/engine_mod_host.h"
 #include "vscript/vscript.h"
 #include "vscript/languages/squirrel_re/include/sqvm.h"
 
@@ -29,10 +33,11 @@
 #include "game/shared/globalnonrewind_vars.h"
 #include "game/shared/weapon_heat.h"
 #if defined(SDK_WIP)
-#include "game/server/portal/weapon_portalgun.h"
+#include "slop/portal/server/weapon_portalgun.h"
 #endif // SDK_WIP
 #include "game/server/energize.h"
 #include "game/server/akimbo.h"
+#include "game/server/consumable_inv.h"
 #include "game/shared/deathfield_system.h"
 #include "game/shared/alliance_compat.h"
 #include "game/shared/highlight_context.h"
@@ -65,16 +70,22 @@
 #include "game/server/armored_leap.h"
 #include "game/server/slide_gate_launch.h"
 #include "game/server/drag_revive.h"
+#include "slop/aimtrainer/server/recoil_practice.h"
 #include "game/server/entity_script_ext.h"
 #include "game/server/base_push.h"
 #include "game/server/skyward.h"
 #include "game/server/missile_expand_contract.h"
 #include "game/server/cmd_recorder.h"
 #include "game/server/demo_natives_sv.h"
-#include "game/server/mapedit_paks.h"
+#include "slop/mapedit/server/mapedit_paks.h"
 #include "game/server/source_push.h"
-#include "game/server/mapedit_models.h"
+#include "slop/mapedit/server/mapedit_models.h"
+#include "slop/aimtrainer/server/aimtrainer_store.h"
+#include "slop/aimtrainer/server/aimtrainer_record.h"
+#include "slop/aimtrainer/server/aimtrainer_strafe.h"
 #include "game/server/bot_cmd.h"
+#include "game/server/bots/bot_natives.h"
+#include "game/server/bots/bot_nav.h"
 #include "game/server/player_overheat.h"
 #include "game/server/context_action.h"
 #include "game/server/translocation.h"
@@ -94,6 +105,8 @@
 #include "ebisusdk/EbisuSDK.h"
 #include "game/server/sound.h"
 #include "vscript/languages/squirrel_re/include/sqarray.h"
+#include "game/server/breachable_glass.h"
+#include "game/server/noclip_cmd.h"
 
 #include <atomic>
 #include <cfloat>
@@ -111,13 +124,40 @@ SQVM_ServerScript_f
  VM in SERVER context.
 =====================
 */
+// A connected client may run console script only when it is the local host
+// (Play Local): the server's own machine, proven by host key and loopback.
+static bool ScriptConsole_FromNetClient(void)
+{
+    if (g_nCommandClientIndex == nullptr || *g_nCommandClientIndex < 0)
+        return false;
+
+    if (ServerNatives_IsLocalHostAdminClient(*g_nCommandClientIndex))
+    {
+        static bool s_bAnnounced = false;
+        if (!s_bAnnounced)
+        {
+            s_bAnnounced = true;
+            Msg(eDLL_T::SERVER, "[SCRIPT-HOST] console script allowed for the local host client (slot %d)\n",
+                *g_nCommandClientIndex);
+        }
+        return false;
+    }
+    return true;
+}
+
 static void SQVM_ServerScript_f(const CCommand& args)
 {
+    if (ScriptConsole_FromNetClient())
+    {
+        Warning(eDLL_T::SERVER, "script: refused from a connected client\n");
+        return;
+    }
     if (args.ArgC() < 2)
     {
         Warning(eDLL_T::SERVER, "script: missing code (example: script SpawnBots(60))\n");
         return;
     }
+    AimTRecord_NoteScriptCommand();
     Script_Execute(args.ArgS(), SQCONTEXT::SERVER);
     ScriptRemoteC2S_DropFnCache();
 }
@@ -128,6 +168,11 @@ static ConCommand script("script", SQVM_ServerScript_f, "Run input code as SERVE
 // exported as script lines go through here instead of 'exec'.
 static void SQVM_RemapBuild_f(const CCommand& args)
 {
+    if (ScriptConsole_FromNetClient())
+    {
+        Warning(eDLL_T::SERVER, "remap_build: refused from a connected client\n");
+        return;
+    }
     if (args.ArgC() < 2)
     {
         Warning(eDLL_T::SERVER, "remap_build: missing name (cfg/<name>.cfg)\n");
@@ -479,6 +524,37 @@ static SQRESULT ServerScript_BroadcastServerTextMessage(HSQUIRRELVM v)
     SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 }
 
+// CPlayer::m_playerFlags. The S30 client skips mouse/stick look while PLAYER_FLAG_HUD_CONTROLS_FROZEN is set;
+// FreezeControlsOnServer (bit 0x1) only stops buttons and movement.
+static constexpr ptrdiff_t kPlayerFlagsOffset = 0x6128;
+static constexpr int kPlayerFlagHudControlsFrozen = 0x20000;
+
+static SQRESULT ServerScript_SetHudControlsFrozen(HSQUIRRELVM v, const bool bFrozen)
+{
+    CPlayer* pPlayer = nullptr;
+    if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)) || !pPlayer)
+        return SQ_ERROR;
+
+    int* const pFlags = reinterpret_cast<int*>(reinterpret_cast<uint8_t*>(pPlayer) + kPlayerFlagsOffset);
+    const int next = bFrozen ? (*pFlags | kPlayerFlagHudControlsFrozen) : (*pFlags & ~kPlayerFlagHudControlsFrozen);
+    if (next != *pFlags)
+    {
+        *pFlags = next;
+        MarkEntityEdictDirty(pPlayer);
+    }
+    SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+}
+
+static SQRESULT ServerScript_FreezeHudControlsOnServer(HSQUIRRELVM v)
+{
+    return ServerScript_SetHudControlsFrozen(v, true);
+}
+
+static SQRESULT ServerScript_UnfreezeHudControlsOnServer(HSQUIRRELVM v)
+{
+    return ServerScript_SetHudControlsFrozen(v, false);
+}
+
 static CClient* ServerScript_ClientForPlayer(CPlayer* pPlayer)
 {
     if (!pPlayer || !g_pServer)
@@ -706,10 +782,10 @@ static SQRESULT ServerScript_CreateFakePlayer(HSQUIRRELVM v)
     // Thread synchronization required
     ThreadJoinServerJob();
 
-    // Create the fake client
+    // Create the fake client. Failure is 0xFFFF; edict_t is unsigned so `< 0` never matches.
     const edict_t nHandle = g_pEngineServer->CreateFakeClient(playerName, static_cast<int>(teamNum));
 
-    if (nHandle < 0)
+    if (nHandle == FL_EDICT_INVALID)
     {
         sq_pushinteger(v, -1);
         SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
@@ -749,6 +825,12 @@ static SQRESULT ServerScript_ScriptSetClassVar(HSQUIRRELVM v)
     {
         v_SQVM_ScriptError("Empty or null class value");
         SCRIPT_CHECK_AND_RETURN(v, SQ_ERROR);
+    }
+
+    if (!ClassVar_AllowScriptSet(key, val))
+    {
+        sq_pushbool(v, false);
+        SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
     }
 
     CClient* const client = ServerScript_ClientForPlayer(player);
@@ -797,8 +879,6 @@ static bool Internal_ServerScript_ValidateHull(const SQInteger hull)
     return true;
 }
 
-// Engine map-coord ceiling used by stock NavMesh natives before querying.
-static constexpr float s_navMeshMapCoordLimit = 131072.0f;
 
 //-----------------------------------------------------------------------------
 // Purpose: reject non-finite coords and values outside engine map bounds
@@ -818,12 +898,14 @@ static bool Internal_ServerScript_ValidateMapPoint(HSQUIRRELVM v, const SQVector
         return false;
     }
 
-    if (fabsf(point->x) > s_navMeshMapCoordLimit
-        || fabsf(point->y) > s_navMeshMapCoordLimit
-        || fabsf(point->z) > s_navMeshMapCoordLimit)
+    // The ceiling the stock NavMesh natives check before querying.
+    const float flLimit = 2.0f * WorldExtent_MaxCoord();
+    if (fabsf(point->x) > flLimit
+        || fabsf(point->y) > flLimit
+        || fabsf(point->z) > flLimit)
     {
         v_SQVM_ScriptError("Point (%f, %f, %f) is outside map bounds (+/-%f)",
-            point->x, point->y, point->z, s_navMeshMapCoordLimit);
+            point->x, point->y, point->z, flLimit);
         return false;
     }
 
@@ -1428,35 +1510,25 @@ static SQRESULT ServerScript_NavMesh_SearchForOpenAreas(HSQUIRRELVM v)
         SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 
     const int minNumAdjacentTiles = static_cast<int>(minNumAdjacentTilesArg);
-    const float minPolyArea = static_cast<float>(minTileSize) * static_cast<float>(minTileSize);
+    // minTileSize is an area like the other terms: squared, the stock harvester tunings
+    // (800 vs surroundings <= 35000) can never match.
+    const float minPolyArea = static_cast<float>(minTileSize);
     const float minSurr = static_cast<float>(minSurroundingArea);
     const float maxSurr = static_cast<float>(maxSurroundingArea);
     const float idealArea = static_cast<float>(idealTileArea);
 
-    constexpr int kMaxKeepers = 64;
-    constexpr int kMaxPolysExamined = 200000;
-
-    struct OpenAreaEntry_t
-    {
-        float score;
-        rdVec3D center;
-    };
-
-    OpenAreaEntry_t keepers[kMaxKeepers];
-    int keeperCount = 0;
+    // Best poly per tile, so the result spans the whole mesh; callers bucket it by map sector.
+    std::vector<rdVec3D> keepers;
     int polysExamined = 0;
-    bool hitPolyCap = false;
-    bool hitKeeperCap = false;
 
     CFastTimer timer;
     timer.Start();
 
     const int maxTiles = nav->getMaxTiles();
+    keepers.reserve(static_cast<size_t>(maxTiles > 0 ? maxTiles : 0));
+
     for (int ti = 0; ti < maxTiles; ++ti)
     {
-        if (hitPolyCap || hitKeeperCap)
-            break;
-
         const dtMeshTile* const tile = nav->getTile(ti);
         if (!tile || !tile->header)
             continue;
@@ -1465,20 +1537,12 @@ static SQRESULT ServerScript_NavMesh_SearchForOpenAreas(HSQUIRRELVM v)
         const int polyCount = header->polyCount;
         const int maxLinkCount = header->maxLinkCount;
 
+        float bestScore = FLT_MAX;
+        const dtPoly* bestPoly = nullptr;
+
         for (int pi = 0; pi < polyCount; ++pi)
         {
-            if (polysExamined >= kMaxPolysExamined)
-            {
-                hitPolyCap = true;
-                break;
-            }
             ++polysExamined;
-
-            if (keeperCount >= kMaxKeepers)
-            {
-                hitKeeperCap = true;
-                break;
-            }
 
             const dtPoly* const poly = &tile->polys[pi];
             const float area = dtCalcPolySurfaceArea(poly, tile->verts);
@@ -1516,52 +1580,27 @@ static SQRESULT ServerScript_NavMesh_SearchForOpenAreas(HSQUIRRELVM v)
             if (surroundingArea < minSurr || surroundingArea > maxSurr)
                 continue;
 
-            if (keeperCount >= kMaxKeepers)
+            const float score = fabsf(area - idealArea);
+            if (score < bestScore)
             {
-                hitKeeperCap = true;
-                break;
+                bestScore = score;
+                bestPoly = poly;
             }
-
-            keepers[keeperCount].score = fabsf(area - idealArea);
-            keepers[keeperCount].center = poly->center;
-            ++keeperCount;
         }
+
+        if (bestPoly)
+            keepers.push_back(bestPoly->center);
     }
 
     timer.End();
 
-    if (hitPolyCap)
-    {
-        DevMsg(eDLL_T::SERVER,
-            "[NAVMESH] NavMesh_SearchForOpenAreas: stopped after examining %d polys\n",
-            kMaxPolysExamined);
-    }
-    else if (hitKeeperCap)
-    {
-        DevMsg(eDLL_T::SERVER,
-            "[NAVMESH] NavMesh_SearchForOpenAreas: stopped after collecting %d keepers\n",
-            kMaxKeepers);
-    }
-
     DevMsg(eDLL_T::SERVER,
-        "[NAVMESH] NavMesh_SearchForOpenAreas: examined %d polys, kept %d in %lf seconds\n",
-        polysExamined, keeperCount, timer.GetDuration().GetSeconds());
+        "[NAVMESH] NavMesh_SearchForOpenAreas: examined %d polys in %d tiles, kept %d in %lf seconds\n",
+        polysExamined, maxTiles, static_cast<int>(keepers.size()), timer.GetDuration().GetSeconds());
 
-    for (int i = 1; i < keeperCount; ++i)
+    for (const rdVec3D& center : keepers)
     {
-        OpenAreaEntry_t key = keepers[i];
-        int j = i - 1;
-        while (j >= 0 && keepers[j].score > key.score)
-        {
-            keepers[j + 1] = keepers[j];
-            --j;
-        }
-        keepers[j + 1] = key;
-    }
-
-    for (int i = 0; i < keeperCount; ++i)
-    {
-        const SQVector3D result(keepers[i].center.x, keepers[i].center.y, keepers[i].center.z);
+        const SQVector3D result(center.x, center.y, center.z);
         sq_pushvector(v, &result);
         sq_arrayappend(v, -2);
     }
@@ -1599,73 +1638,14 @@ static SQRESULT ServerScript_NavMesh_FindUnboundPath(HSQUIRRELVM v)
     // Every failure below degrades to an empty waypoint list, never an error.
     sq_newarray(v, 0);
 
-    const dtNavMesh* const nav = Detour_GetNavMeshByType(NAI_Hull::NavMeshType(HULL_HUMAN));
-    if (!nav)
+    const Vector3D start(startArg->x, startArg->y, startArg->z);
+    const Vector3D goal(endArg->x, endArg->y, endArg->z);
+    Vector3D pts[128];
+    unsigned char jumps[128];
+    const int n = BotNav_FindPath(start, goal, pts, jumps, 128, nullptr);
+    for (int i = 0; i < n; ++i)
     {
-        DevWarning(eDLL_T::SERVER, "[NAVMESH] NavMesh_FindUnboundPath: no mesh loaded for hull \"%s\"\n",
-            g_aiHullNames[HULL_HUMAN]);
-        SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
-    }
-
-    dtNavMeshQuery query;
-    query.attachNavMeshUnsafe(nav);
-
-    dtQueryFilter filter;
-    filter.setIncludeFlags(DT_POLYFLAGS_ALL);
-    filter.setExcludeFlags(DT_POLYFLAGS_DISABLED);
-
-    const Vector3D& maxs = NAI_Hull::Maxs(HULL_HUMAN);
-    const rdVec3D halfExtents(maxs.x, maxs.y, maxs.z);
-
-    const rdVec3D startPos(startArg->x, startArg->y, startArg->z);
-    const rdVec3D endPos(endArg->x, endArg->y, endArg->z);
-
-    dtPolyRef startRef = 0;
-    dtPolyRef endRef = 0;
-    rdVec3D startPt;
-    rdVec3D endPt;
-
-    if (dtStatusFailed(query.findNearestPoly(&startPos, &halfExtents, &filter, &startRef, &startPt)) || !startRef)
-        SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
-
-    if (dtStatusFailed(query.findNearestPoly(&endPos, &halfExtents, &filter, &endRef, &endPt)) || !endRef)
-        SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
-
-    constexpr int kMaxPolys = 256;
-    dtPolyRef polys[kMaxPolys];
-    unsigned char jumpTypes[kMaxPolys];
-    int polyCount = 0;
-
-    if (dtStatusFailed(query.findPath(startRef, endRef, &startPt, &endPt, &filter,
-        polys, jumpTypes, &polyCount, kMaxPolys)) || polyCount <= 0)
-        SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
-
-    // findPath returns a partial corridor when the goal is unreachable; clamp
-    // the end to the last poly we did reach so the string-pull stays on mesh.
-    rdVec3D targetPt = endPt;
-    if (polys[polyCount - 1] != endRef)
-        query.closestPointOnPoly(polys[polyCount - 1], &endPt, &targetPt, nullptr);
-
-    constexpr int kMaxWaypoints = 128;
-    rdVec3D straightPath[kMaxWaypoints];
-    unsigned char straightFlags[kMaxWaypoints];
-    dtPolyRef straightRefs[kMaxWaypoints];
-    unsigned char straightJumps[kMaxWaypoints];
-    int waypointCount = 0;
-
-    // 0xffffffff admits every traverse type; a zero filter rejects all portals.
-    if (dtStatusFailed(query.findStraightPath(&startPt, &targetPt, polys, jumpTypes, polyCount,
-        straightPath, straightFlags, straightRefs, straightJumps, &waypointCount,
-        kMaxWaypoints, 0xffffffff)) || waypointCount <= 0)
-        SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
-
-    if (waypointCount > kMaxWaypoints)
-        waypointCount = kMaxWaypoints;
-
-    // Skip the first vertex: it is the caller's own position.
-    for (int i = 1; i < waypointCount; ++i)
-    {
-        const SQVector3D result(straightPath[i].x, straightPath[i].y, straightPath[i].z);
+        const SQVector3D result(pts[i].x, pts[i].y, pts[i].z);
         sq_pushvector(v, &result);
         sq_arrayappend(v, -2);
     }
@@ -1837,19 +1817,19 @@ static SQRESULT ServerScript_SaveRecordedAnimation(HSQUIRRELVM v)
 //---------------------------------------------------------------------------------
 void Script_RegisterServerFunctions(CSquirrelVM* s)
 {
+    EngineMods_OnEvent(FLOWSTATE_ENGINE_EV_BEFORE_VM_CREATE, reinterpret_cast<void*>(static_cast<intptr_t>(FLOWSTATE_ENGINE_VM_SERVER)), nullptr);
+    PluginNatives_BeginReplayPass(s);
     Script_RegisterCommonAbstractions(s);
     Script_RegisterCoreServerFunctions(s);
     Script_RegisterAdminServerFunctions(s);
     Script_RegisterDedicatedS21ServerNatives(s);
     EntityScriptExt_RegisterServerFunctions(s);
 
-    // NOTE: plugin functions must always come after SDK functions!
-    for (auto& callback : !PluginSystem()->GetRegisterServerScriptFuncsCallbacks())
-    {
-        // Register script functions inside plugins.
-        callback.Function()(s);
-    }
+    PluginNatives_Replay(s, CAFE_VM_SERVER);
+    ModScriptNatives_RegisterServer(s);
+    EngineMods_OnEvent(FLOWSTATE_ENGINE_EV_AFTER_VM_CREATE, reinterpret_cast<void*>(static_cast<intptr_t>(FLOWSTATE_ENGINE_VM_SERVER)), nullptr);
 }
+
 
 static void Script_RegisterLiveAPIEventTypes(CSquirrelVM* const s)
 {
@@ -1951,6 +1931,8 @@ void Script_RegisterCoreServerFunctions(CSquirrelVM* s)
     // S21 client expects. See engine/server/precache_natives.cpp
 
     Script_RegisterPrecacheServerNatives(s);
+
+    BotNatives_RegisterServerFunctions(s);
 
     s->RegisterConstant("SNDC_GLOBAL_NON_REWIND", 5);
 
@@ -2069,6 +2051,7 @@ void Script_RegisterAdminServerFunctions(CSquirrelVM* s)
     SourcePush_RegisterServerFunctions(s);
     MapEditModels_RegisterServerFunctions(s);
     AgentLink_RegisterScriptFunctions(s);
+    AimTrainerStore_RegisterServerFunctions(s);
 
     DEFINE_SERVER_SCRIPTFUNC_NAMED(s, CreateFakePlayer, "Creates a fake player and returns the edict index (-1 on failure). Use GetPlayerArray() to get entity.", "int", "string name, int team", false);
 
@@ -2081,6 +2064,12 @@ void Script_RegisterAdminServerFunctions(CSquirrelVM* s)
     DEFINE_SERVER_SCRIPTFUNC_NAMED(s, UnbanPlayer, "Unbans a player from the server by user id or ip address", "void", "string handle", false);
 
     DEFINE_SERVER_SCRIPTFUNC_NAMED(s, BroadcastServerTextMessage, "Broadcasts a chatmessage to all clients", "void", "string prefix, string message, bool adminMsg", false);
+    DEFINE_SERVER_SCRIPTFUNC_NAMED(s, BreachableGlass_SetPaneHealth, "Sets a breachable glass pane health by managed_ent_id", "void", "int managedId, int health", false);
+    DEFINE_SERVER_SCRIPTFUNC_NAMED(s, BreachableGlass_GetPaneHealth, "Returns a breachable glass pane health by managed_ent_id", "int", "int managedId", false);
+    DEFINE_SERVER_SCRIPTFUNC_NAMED(s, BreachableGlass_RegisterPaneGeometry, "Registers the shape, original angles, normal and center of a tracked breachable glass pane", "void", "entity pane, vector shape, vector origAngles, vector normal, vector center", false);
+    DEFINE_SERVER_SCRIPTFUNC_NAMED(s, BreachableGlass_SetDynamicState, "Sets the health, shape, normal and death time of dynamic breachable glass", "void", "entity glass, int health, vector shape, vector normal, float deathTime", false);
+    DEFINE_SERVER_SCRIPTFUNC_NAMED(s, GetBreachGlassInSphere, "Returns breachable glass panes and dynamic breachable glass whose center is within radius of pos, nearest first (max 64); realm -1 = any", "array<entity>", "vector pos, float radius, int realm = -1", false);
+    DEFINE_SERVER_SCRIPTFUNC_NAMED(s, BreachGlass_UpdateTunings, "Stores the breachable glass restore time, max reinforced health and health for sv_glass_status", "void", "float restoreTime, float maxReinforcedHealth, float health", false);
     DEFINE_SERVER_SCRIPTFUNC_NAMED(s, BroadcastChatBuilder, "Broadcasts a styled chat message to all clients. Optional trailing bool adminMsg (default false) bypasses the recipient's chat filters.", "void", "array segments", true);
 }
 
@@ -2117,6 +2106,7 @@ static void Script_RegisterServerPlayerClassFuncs()
     initialized = true;
 
     Script_RegisterDedicatedPlayerNatives(g_serverScriptPlayerStruct);
+    NoclipCmd_Init();
 
     g_serverScriptPlayerStruct->AddFunction("SetClassVar",
         "ScriptSetClassVar",
@@ -2133,6 +2123,22 @@ static void Script_RegisterServerPlayerClassFuncs()
         "string prefix, string message, bool adminMsg",
         false,
         ServerScript_SendServerTextMessage);
+
+    g_serverScriptPlayerStruct->AddFunction("FreezeHudControlsOnServer",
+        "ScriptFreezeHudControlsOnServer",
+        "Stops the player's look input (camera) until UnfreezeHudControlsOnServer",
+        "void",
+        "",
+        false,
+        ServerScript_FreezeHudControlsOnServer);
+
+    g_serverScriptPlayerStruct->AddFunction("UnfreezeHudControlsOnServer",
+        "ScriptUnfreezeHudControlsOnServer",
+        "Restores the player's look input",
+        "void",
+        "",
+        false,
+        ServerScript_UnfreezeHudControlsOnServer);
 
     g_serverScriptPlayerStruct->AddFunction("ChatBuilder",
         "ScriptChatBuilder",
@@ -2167,13 +2173,19 @@ static void Script_RegisterServerPlayerClassFuncs()
     MantleBoost_RegisterScriptFunctions(g_serverScriptPlayerStruct);
     ArmoredLeap_RegisterScriptFunctions(g_serverScriptPlayerStruct);
     SlideGateLaunch_RegisterScriptFunctions(g_serverScriptPlayerStruct);
+    SlideGateLaunchS21_RegisterScriptFunctions(g_serverScriptPlayerStruct);
     DragRevive_RegisterScriptFunctions(g_serverScriptPlayerStruct);
+    RecoilPractice_RegisterScriptFunctions(g_serverScriptPlayerStruct);
     EntityScriptExt_RegisterPlayerFunctions(g_serverScriptPlayerStruct);
     BasePush_RegisterScriptFunctions(g_serverScriptPlayerStruct);
+    ScriptRemoteS2C_RegisterPlayerFuncs(g_serverScriptPlayerStruct);
     SkywardBridge_RegisterScriptFunctions(g_serverScriptPlayerStruct);
     CmdRecorder_RegisterPlayerFuncs(g_serverScriptPlayerStruct);
+    AimTRecord_RegisterPlayerFuncs(g_serverScriptPlayerStruct);
+    AimTStrafe_RegisterPlayerFuncs(g_serverScriptPlayerStruct);
     BotCmd_RegisterPlayerFuncs(g_serverScriptPlayerStruct);
     Translocation_RegisterPlayerFuncs(g_serverScriptPlayerStruct);
+    ConsumableInv_RegisterPlayerFuncs(g_serverScriptPlayerStruct);
 
     // Register SERVER-ONLY player setters (NonRewind setters must not be on CLIENT)
     Script_RegisterPlayerScriptSetters(g_serverScriptPlayerStruct);

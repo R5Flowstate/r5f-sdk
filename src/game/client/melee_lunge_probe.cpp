@@ -348,6 +348,116 @@ static AnimEvtLedger_t* AnimEvt_LedgerFor(void* pEnt)
 	return pNew;
 }
 
+// Abs origin the setter itself reads (player+0x17C). Start/end offsets follow.
+static constexpr ptrdiff_t kPlayerAbsOriginZ = 0x184;
+static constexpr ptrdiff_t kLungeStartOffset = 0x40F0;
+static constexpr ptrdiff_t kLungeEndOffset   = 0x40FC;
+
+using PfnGetAbsOrigin = const float* (__fastcall*)(void* ent);
+
+static constexpr ptrdiff_t kPlayerCurrentCommand = 0x34B8; // m_pCurrentCommand; cmd+0 number, cmd+4 command_time
+
+static ConVar bridge_lunge_set_probe("bridge_lunge_set_probe", "1", FCVAR_DEVELOPMENTONLY,
+	"[LUNGE-SET] log the command, player origin, rewound target and offsets on every "
+	"lunge target set. Pairs with the dedi's [LUNGE-RW] by cmd number. 0 = off.");
+
+static char Hook_Lunge_SetTargetEntity(void* player, void* target)
+{
+	const char result = C_Player__Lunge_SetTargetEntity(player, target);
+	if (!result || !player || !target)
+		return result;
+
+	void** const pVt = *reinterpret_cast<void***>(target);
+	if (!pVt || !pVt[8])
+		return result;
+
+	const float* const pTgt = reinterpret_cast<PfnGetAbsOrigin>(pVt[8])(target);
+	if (!pTgt)
+		return result;
+
+	float* const pStart = reinterpret_cast<float*>(
+		reinterpret_cast<uintptr_t>(player) + kLungeStartOffset);
+	float* const pEnd = reinterpret_cast<float*>(
+		reinterpret_cast<uintptr_t>(player) + kLungeEndOffset);
+	const float flPlayerZ = *reinterpret_cast<const float*>(
+		reinterpret_cast<uintptr_t>(player) + kPlayerAbsOriginZ);
+
+	if (bridge_lunge_set_probe.GetBool())
+	{
+		const uintptr_t p = reinterpret_cast<uintptr_t>(player);
+		const uint8_t* const pCmd = *reinterpret_cast<const uint8_t* const*>(p + kPlayerCurrentCommand);
+		const float* const pAbs = reinterpret_cast<const float*>(p + kPlayerAbsOriginZ - 8);
+		Warning(eDLL_T::CLIENT,
+			"[LUNGE-SET] cmd=%d ct=%.4f player=(%.3f %.3f %.3f) target=(%.3f %.3f %.3f) "
+			"head=(%.3f %.3f) start=(%.3f %.3f %.3f) end=(%.3f %.3f %.3f)\n",
+			pCmd ? *reinterpret_cast<const int*>(pCmd) : -1,
+			pCmd ? *reinterpret_cast<const float*>(pCmd + 4) : -1.0f,
+			pAbs[0], pAbs[1], pAbs[2], pTgt[0], pTgt[1], pTgt[2],
+			pAbs[0] - pStart[0], pAbs[1] - pStart[1],
+			pStart[0], pStart[1], pStart[2], pEnd[0], pEnd[1], pEnd[2]);
+	}
+
+	const float ox = pStart[0];
+	const float oy = pStart[1];
+	const float oz = pStart[2];
+	const float nz = flPlayerZ - pTgt[2];
+	const float flOldLen = sqrtf(ox * ox + oy * oy + oz * oz);
+	const float flHoriz = sqrtf(ox * ox + oy * oy);
+	const float flEndHoriz = sqrtf(pEnd[0] * pEnd[0] + pEnd[1] * pEnd[1]);
+	pStart[2] = nz;
+	if (flOldLen <= 1.0e-4f || flHoriz <= 1.0e-4f)
+		return result;
+
+	const float flRadius = flEndHoriz * flOldLen / flHoriz;
+	const float flNewLen = sqrtf(ox * ox + oy * oy + nz * nz);
+	if (flNewLen > 1.0e-4f)
+	{
+		const float flInv = flRadius / flNewLen;
+		pEnd[0] = ox * flInv;
+		pEnd[1] = oy * flInv;
+		pEnd[2] = 0.0f;
+	}
+	return result;
+}
+
+static ConVar bridge_lunge_move_probe("bridge_lunge_move_probe", "1", FCVAR_DEVELOPMENTONLY,
+	"[LUNGE-MOVE] log the interpolated lunge target and the resulting origin on every "
+	"lunge move tick. Pairs with the dedi's line by cmd number. 0 = off.");
+
+static constexpr ptrdiff_t kPlayerLungeTarget = 0x40DC; // m_lungeTargetEntity
+static constexpr ptrdiff_t kMoveDataOrigin    = 0x118;  // m_vecAbsOrigin (client layout)
+
+static void Hook_MeleeLungeMove(void* ctx)
+{
+	C_GameMovement__MeleeLungeMove(ctx);
+	if (!bridge_lunge_move_probe.GetBool() || !ctx)
+		return;
+
+	const uintptr_t pPlayer = *reinterpret_cast<const uintptr_t*>(reinterpret_cast<uintptr_t>(ctx) + 8);
+	const uintptr_t pMove = *reinterpret_cast<const uintptr_t*>(reinterpret_cast<uintptr_t>(ctx) + 16);
+	if (!pPlayer || !pMove)
+		return;
+
+	void* const pTarget = const_cast<void*>(
+		PredNative_ResolveEHandle(*reinterpret_cast<const unsigned*>(pPlayer + kPlayerLungeTarget)));
+	const float* pTgt = nullptr;
+	if (pTarget)
+	{
+		void** const pVt = *reinterpret_cast<void***>(pTarget);
+		if (pVt && pVt[8])
+			pTgt = reinterpret_cast<PfnGetAbsOrigin>(pVt[8])(pTarget);
+	}
+
+	const uint8_t* const pCmd = *reinterpret_cast<const uint8_t* const*>(pPlayer + kPlayerCurrentCommand);
+	const float* const pOrg = reinterpret_cast<const float*>(pMove + kMoveDataOrigin);
+	Warning(eDLL_T::CLIENT,
+		"[LUNGE-MOVE] cmd=%d ct=%.4f org=(%.3f %.3f %.3f) target=(%.3f %.3f %.3f)\n",
+		pCmd ? *reinterpret_cast<const int*>(pCmd) : -1,
+		pCmd ? *reinterpret_cast<const float*>(pCmd + 4) : -1.0f,
+		pOrg[0], pOrg[1], pOrg[2],
+		pTgt ? pTgt[0] : -9999.0f, pTgt ? pTgt[1] : -9999.0f, pTgt ? pTgt[2] : -9999.0f);
+}
+
 static void Hook_ProcessPredictedAnimEvents(void* pAnimating)
 {
 	uint8_t* const pEnt = reinterpret_cast<uint8_t*>(pAnimating);
@@ -472,6 +582,22 @@ void VMeleeLungeProbe::GetFun(void) const
 	if (!C_Player__PlayerMelee_SetAttackHitEntity)
 		Warning(eDLL_T::CLIENT, "[MELEE-HIT] SetAttackHitEntity pattern unresolved -- hits not logged\n");
 
+	// Lunge_SetTargetEntity. m_pCurrentCommand at +0x34B8 pins the client half. unique.
+	Module_FindPattern(g_GameDll,
+		"48 89 5C 24 10 57 48 81 EC 80 00 00 00 48 83 B9 B8 34 00 00 00")
+		.GetPtr(C_Player__Lunge_SetTargetEntity);
+
+	if (!C_Player__Lunge_SetTargetEntity)
+		Warning(eDLL_T::CLIENT, "[LUNGE-Z] Lunge_SetTargetEntity pattern unresolved -- height stays on the snapshot lerp\n");
+
+	// MeleeLungeMove: lunge block at +0x40E0 off the movement player. unique.
+	Module_FindPattern(g_GameDll,
+		"48 8B C4 55 53 56 57 48 8D A8 D8 FD FF FF 48 81 EC 08 03 00 00 4C 8B 49 08 48 8B F9")
+		.GetPtr(C_GameMovement__MeleeLungeMove);
+
+	if (!C_GameMovement__MeleeLungeMove)
+		Warning(eDLL_T::CLIENT, "[LUNGE-MOVE] MeleeLungeMove pattern unresolved -- move probe inert\n");
+
 	// ProcessPredictedAnimEvents. Displacements 0x754 / 0xAE4 / 0xAEC.
 	Module_FindPattern(g_GameDll,
 		"40 53 48 83 EC 50 80 B9 54 07 00 00 00 48 8B D9 0F 84 ? ? ? ? "
@@ -502,6 +628,12 @@ void VMeleeLungeProbe::Detour(const bool bAttach) const
 
 	if (C_Player__PlayerMelee_SetAttackHitEntity)
 		DetourSetup(&C_Player__PlayerMelee_SetAttackHitEntity, &Hook_PlayerMelee_SetAttackHitEntity, bAttach);
+
+	if (C_Player__Lunge_SetTargetEntity)
+		DetourSetup(&C_Player__Lunge_SetTargetEntity, &Hook_Lunge_SetTargetEntity, bAttach);
+
+	if (C_GameMovement__MeleeLungeMove)
+		DetourSetup(&C_GameMovement__MeleeLungeMove, &Hook_MeleeLungeMove, bAttach);
 
 	if (C_BaseAnimating__ProcessPredictedAnimEvents)
 		DetourSetup(&C_BaseAnimating__ProcessPredictedAnimEvents, &Hook_ProcessPredictedAnimEvents, bAttach);

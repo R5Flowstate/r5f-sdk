@@ -246,6 +246,182 @@ CMemory CModule::ScanSIMD(const uint8_t* pData, const size_t nSize, const uint8_
 	return nullptr;
 }
 
+static bool Module_BytesMatch(const uint8_t* pMem, const uint8_t* pPattern, const char* pMask, size_t nLen)
+{
+	for (size_t i = 0; i < nLen; ++i)
+	{
+		if (pMask[i] == 'x' && pMem[i] != pPattern[i])
+			return false;
+	}
+	return true;
+}
+
+bool CModule::CacheSpanOk(uint64_t nRVA, size_t nNeed) const
+{
+	if (!m_pModuleBase || nNeed == 0 || nRVA >= m_nModuleSize)
+		return false;
+
+	const QWORD nAbs = m_pModuleBase + static_cast<QWORD>(nRVA);
+	for (ModuleSectionsMap_t::const_iterator it = m_ModuleSections.begin(); it != m_ModuleSections.end(); ++it)
+	{
+		const ModuleSections_t& sec = it->second;
+		if (!sec.IsSectionValid() || nAbs < sec.m_pSectionBase)
+			continue;
+
+		const QWORD nOff = nAbs - sec.m_pSectionBase;
+		if (nOff >= sec.m_nSectionSize)
+			continue;
+		if (nNeed > sec.m_nSectionSize - static_cast<size_t>(nOff))
+			continue;
+		return true;
+	}
+	return false;
+}
+
+bool CModule::CachePatternHitOk(uint64_t nRVA, const uint8_t* pPattern, const char* pMask, size_t nLen) const
+{
+	if (!pPattern || !pMask || !CacheSpanOk(nRVA, nLen))
+		return false;
+
+	const QWORD nAbs = m_pModuleBase + static_cast<QWORD>(nRVA);
+	if (const uint8_t* const pPristine = GetPristineView(nAbs, nLen))
+	{
+		if (Module_BytesMatch(pPristine, pPattern, pMask, nLen))
+			return true;
+	}
+	return Module_BytesMatch(reinterpret_cast<const uint8_t*>(nAbs), pPattern, pMask, nLen);
+}
+
+bool CModule::CacheStringHitOk(uint64_t nRVA, const char* pBytes, size_t nLen) const
+{
+	if (!pBytes || nLen == 0 || !CacheSpanOk(nRVA, nLen))
+		return false;
+
+	const ModuleSections_t* const pRdata = FindSectionByName(".rdata");
+	if (!pRdata || !pRdata->IsSectionValid())
+		return false;
+
+	const QWORD nAbs = m_pModuleBase + static_cast<QWORD>(nRVA);
+	if (nAbs < pRdata->m_pSectionBase)
+		return false;
+
+	const QWORD nOff = nAbs - pRdata->m_pSectionBase;
+	if (nOff >= pRdata->m_nSectionSize || nLen > pRdata->m_nSectionSize - static_cast<size_t>(nOff))
+		return false;
+
+	return memcmp(reinterpret_cast<const void*>(nAbs), pBytes, nLen) == 0;
+}
+
+bool CModule::CacheStringXrefHitOk(uint64_t nRVA, const char* szString, bool bNullTerminator) const
+{
+	if (!szString || !CacheSpanOk(nRVA, 6))
+		return false;
+
+	const size_t nLen = strlen(szString);
+	const size_t nCheck = nLen + (bNullTerminator ? 1u : 0u);
+	if (nCheck == 0)
+		return false;
+
+	const ModuleSections_t* const pText = FindSectionByName(".text");
+	if (!pText || !pText->IsSectionValid())
+		return false;
+
+	const QWORD nAbs = m_pModuleBase + static_cast<QWORD>(nRVA);
+	if (nAbs < pText->m_pSectionBase)
+		return false;
+
+	const QWORD nOff = nAbs - pText->m_pSectionBase;
+	if (nOff >= pText->m_nSectionSize || 6 > pText->m_nSectionSize - static_cast<size_t>(nOff))
+		return false;
+
+	const uint8_t* const pViews[2] =
+	{
+		GetPristineView(nAbs, 6),
+		reinterpret_cast<const uint8_t*>(nAbs)
+	};
+
+	for (int i = 0; i < 2; ++i)
+	{
+		const uint8_t* const p = pViews[i];
+		if (!p || (i == 1 && p == pViews[0]))
+			continue;
+		if (p[0] != LEA)
+			continue;
+
+		int32_t nRel32 = 0;
+		memcpy(&nRel32, p + 2, sizeof(nRel32));
+		const int64_t nRel = nRel32;
+		const uint64_t nNext = nAbs + 6;
+		uint64_t nTarget = 0;
+		if (nRel >= 0)
+		{
+			if (static_cast<uint64_t>(nRel) > ~nNext)
+				continue;
+			nTarget = nNext + static_cast<uint64_t>(nRel);
+		}
+		else
+		{
+			const uint64_t nBack = static_cast<uint64_t>(-nRel);
+			if (nBack > nNext)
+				continue;
+			nTarget = nNext - nBack;
+		}
+
+		if (nTarget < m_pModuleBase)
+			continue;
+		if (CacheStringHitOk(nTarget - m_pModuleBase, szString, nCheck))
+			return true;
+	}
+	return false;
+}
+
+bool CModule::CacheVtableHitOk(uint64_t nRVA, const char* szTableName) const
+{
+	if (!szTableName || !szTableName[0] || !CacheSpanOk(nRVA, sizeof(QWORD)))
+		return false;
+
+	const ModuleSections_t* const pRdata = FindSectionByName(".rdata");
+	const ModuleSections_t* const pText = FindSectionByName(".text");
+	if (!pRdata || !pRdata->IsSectionValid() || !pText || !pText->IsSectionValid())
+		return false;
+
+	const QWORD nAbs = m_pModuleBase + static_cast<QWORD>(nRVA);
+	if (nAbs < pRdata->m_pSectionBase + sizeof(QWORD))
+		return false;
+
+	const QWORD nOff = nAbs - pRdata->m_pSectionBase;
+	if (nOff >= pRdata->m_nSectionSize || sizeof(QWORD) > pRdata->m_nSectionSize - static_cast<size_t>(nOff))
+		return false;
+
+	const QWORD nSlot = *reinterpret_cast<const QWORD*>(nAbs);
+	if (nSlot < pText->m_pSectionBase)
+		return false;
+	if ((nSlot - pText->m_pSectionBase) >= pText->m_nSectionSize)
+		return false;
+
+	const QWORD nCol = *reinterpret_cast<const QWORD*>(nAbs - sizeof(QWORD));
+	if (nCol < pRdata->m_pSectionBase)
+		return false;
+	const QWORD nColOff = nCol - pRdata->m_pSectionBase;
+	if (nColOff >= pRdata->m_nSectionSize || 0x10 > pRdata->m_nSectionSize - static_cast<size_t>(nColOff))
+		return false;
+	if (*reinterpret_cast<const int32_t*>(nCol) != 1)
+		return false;
+
+	int32_t nTdRva = 0;
+	memcpy(&nTdRva, reinterpret_cast<const uint8_t*>(nCol) + 0xC, sizeof(nTdRva));
+	if (nTdRva <= 0)
+		return false;
+
+	const uint64_t nNameRva = static_cast<uint64_t>(nTdRva) + 0x10;
+	const size_t nNameLen = strlen(szTableName);
+	if (!CacheSpanOk(nNameRva, nNameLen))
+		return false;
+
+	const QWORD nName = m_pModuleBase + static_cast<QWORD>(nNameRva);
+	return memcmp(reinterpret_cast<const void*>(nName), szTableName, nNameLen) == 0;
+}
+
 //-----------------------------------------------------------------------------
 // Purpose: find a string pattern in process memory using SIMD instructions
 // Input: *szPattern - 
@@ -256,7 +432,7 @@ CMemory CModule::FindPatternSIMD_Impl(const uint8_t* szPattern, const char* szMa
 	const size_t patternLen, const ModuleSections_t* moduleSection) const
 {
 	uint64_t nRVA;
-	if (g_SigCache.FindEntry(szPattern, patternLen, nRVA))
+	if (g_SigCache.FindEntry(szPattern, patternLen, nRVA) && CachePatternHitOk(nRVA, szPattern, szMask, patternLen))
 	{
 		return CMemory(nRVA + GetModuleBase());
 	}
@@ -284,7 +460,8 @@ CMemory CModule::FindString(const char* szString, const ptrdiff_t nOccurrence,
 	uint64_t nRVA;
 	string svPackedString = szString + std::to_string(nOccurrence);
 
-	if (g_SigCache.FindEntry(svPackedString.c_str(), svPackedString.length(), nRVA))
+	if (g_SigCache.FindEntry(svPackedString.c_str(), svPackedString.length(), nRVA)
+		&& CacheStringXrefHitOk(nRVA, szString, bNullTerminator))
 	{
 		return CMemory(nRVA + GetModuleBase());
 	}
@@ -355,7 +532,8 @@ CMemory CModule::FindStringReadOnly(const char* szString, bool bNullTerminator) 
 	const size_t stringLength = strlen(szString);
 
 	uint64_t nRVA;
-	if (g_SigCache.FindEntry(szString, stringLength, nRVA))
+	if (g_SigCache.FindEntry(szString, stringLength, nRVA)
+		&& CacheStringHitOk(nRVA, szString, stringLength + (bNullTerminator ? 1u : 0u)))
 	{
 		return CMemory(nRVA + GetModuleBase());
 	}
@@ -471,7 +649,8 @@ CMemory CModule::GetVirtualMethodTable(const char* szTableName, const size_t nRe
 	uint64_t nRVA;
 	string svPackedTableName = szTableName + std::to_string(nRefIndex);
 
-	if (g_SigCache.FindEntry(svPackedTableName.c_str(), svPackedTableName.length(), nRVA))
+	if (g_SigCache.FindEntry(svPackedTableName.c_str(), svPackedTableName.length(), nRVA)
+		&& CacheVtableHitOk(nRVA, szTableName))
 	{
 		return CMemory(nRVA + GetModuleBase());
 	}

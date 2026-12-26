@@ -36,6 +36,7 @@ protected:
 	double m_tileBuildTime;
 	float m_tileMemUsage;
 	int m_tileTriCount;
+	bool m_pruneUnreachable = true;
 
 	unsigned char* buildTileMesh(const int tx, const int ty, const rdVec3D* bmin, const rdVec3D* bmax, int& dataSize);
 	
@@ -61,6 +62,7 @@ public:
 	void buildTile(const rdVec3D* pos);
 	void removeTile(const rdVec3D* pos);
 	void buildAllTiles();
+	void setPruneUnreachable(const bool prune) { m_pruneUnreachable = prune; }
 	void removeAllTiles();
 
 	void buildAllHulls(const char* hullFilter = nullptr, const float cellSizeOverride = -1.0f, const bool force = false);

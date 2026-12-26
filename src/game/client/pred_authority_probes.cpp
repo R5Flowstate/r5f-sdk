@@ -197,7 +197,7 @@ void PredAuth_CensusObserve(void* pEntity, unsigned int nCmd)
 	{
 		if (!EntField<unsigned char>(pEntity, ENT_PREDICTED_FLAG))
 			return;
-		void* pPredState = C_BaseEntity__GetPredictedEntityState(pEntity, nCmd);
+		void* pPredState = PredState_Get(pEntity, nCmd);
 		if (!pPredState)
 			return;
 		const uint8_t* pPredicted = EntField<uint8_t*>(pPredState, STATE_SERIALIZED_DATA);
@@ -450,7 +450,7 @@ void PredAuth_ZipAlphaProbe(void* pEntity, unsigned int nCmd)
 		if (!EntField<unsigned char>(pEntity, ENT_PREDICTED_FLAG))
 			return;
 
-		void* const pPredState = C_BaseEntity__GetPredictedEntityState(pEntity, nCmd);
+		void* const pPredState = PredState_Get(pEntity, nCmd);
 		if (!pPredState)
 			return;
 		const uint8_t* const pPredicted = EntField<uint8_t*>(pPredState, STATE_SERIALIZED_DATA);

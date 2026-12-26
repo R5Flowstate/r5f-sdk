@@ -40,6 +40,7 @@ static bool ZiprailDedi_IsLive(void)
 static void* (*v_ZiplineEntityValidationDedi)(void* ent) = nullptr;
 static void* (*v_ZiplineEntityLookupDedi)(int64_t a1, int64_t a2, int64_t a3, void* a4) = nullptr;
 static char (*v_BaseEntityKeyValueDedi)(uintptr_t ent, const char* key, const char* value) = nullptr;
+static char (*v_TrainNodeKeyValueDedi)(uintptr_t ent, const char* key, const char* value) = nullptr;
 static char (*v_ZiplineKeyValueDedi)(uintptr_t ent, const char* key, const char* value) = nullptr;
 static char (*v_ZiplineRebuildDedi)(uintptr_t ent) = nullptr;
 static char (*v_ZiplineActivateDedi)(uintptr_t ent) = nullptr;
@@ -153,19 +154,28 @@ static uint32_t s_ziprailStartLedgerCount = 0;
 // Chain registry keyed by start entity.
 static constexpr int kZiprailMaxChainNodes = 32;
 static constexpr int kZiprailMaxRestPoints = 16; // native CUtlVector inline cap; Activate purges >16
-static constexpr int kZiprailBakedPointsMax = 192;
 static constexpr float kZiprailDefaultMountReverseDist = 200.0f;
+static constexpr int kZiprailSmoothPointsMax = 32; // client per-segment cap
 
-// Hermite derivative samples for ride direction / closest-point. Separate from
-// the 16-cap rest polyline: joins keep BOTH segment endpoints so arc lookups
-// never invent a direction across a node.
-struct ZiprailBakedPath
+// One path segment's smooth points, laid out and filled exactly as the client
+// fills its own copy from the same networked props.
+struct ZiprailNodeSmooth
 {
 	int   count;
-	int   nodeStart[kZiprailWireMaxNodes];
-	float pos[kZiprailBakedPointsMax][3];
-	float dir[kZiprailBakedPointsMax][3];
-	float dist[kZiprailBakedPointsMax];
+	float pos[kZiprailSmoothPointsMax][3];
+	float dir[kZiprailSmoothPointsMax][3];
+	float dist[kZiprailSmoothPointsMax]; // arc length from the segment start
+};
+
+// The ride path both engines walk: per-segment smooth points plus the
+// cumulative arc at each node. The last node owns no segment (count 0).
+struct ZiprailBakedPath
+{
+	int   numNodes;
+	float nodePos[kZiprailWireMaxNodes][3];
+	float distToNode[kZiprailWireMaxNodes];
+	float pathLen;
+	ZiprailNodeSmooth node[kZiprailWireMaxNodes];
 };
 
 struct ZiprailChain
@@ -852,6 +862,10 @@ void ZiprailDedi_LevelShutdown()
 	memset(s_ziprailStartLedger, 0, sizeof(s_ziprailStartLedger));
 	ReleaseSRWLockExclusive(&s_ziprailStartLedgerLock);
 
+	AcquireSRWLockExclusive(&s_envmapVolumeLock);
+	memset(s_envmapVolumeEnts, 0, sizeof(s_envmapVolumeEnts));
+	ReleaseSRWLockExclusive(&s_envmapVolumeLock);
+
 	if (live)
 	{
 		Warning(eDLL_T::SERVER,
@@ -959,8 +973,17 @@ static int Ziprail_WalkChainLocked(const ZiprailEntityMeta* start,
 		outX[count] = x;
 		outY[count] = y;
 		outZ[count] = z;
-		outNumSmooth[count] = cur->hasNumSmoothPoints ? cur->numSmoothPoints : -1;
-		outTangentType[count] = cur->hasTangentType ? cur->tangentType : 0;
+		int numSmooth = cur->hasNumSmoothPoints ? cur->numSmoothPoints : -1;
+		int tangentType = cur->hasTangentType ? cur->tangentType : 0;
+		// -1 and any other negative mean auto; the wire bake caps at 32 points.
+		if (numSmooth < 0)
+			numSmooth = -1;
+		else if (numSmooth > kZiprailSmoothPointsMax - 2)
+			numSmooth = kZiprailSmoothPointsMax - 2;
+		if (tangentType < 0 || tangentType > 2)
+			tangentType = 0;
+		outNumSmooth[count] = numSmooth;
+		outTangentType[count] = tangentType;
 		outHandles[count] = cur->handle;
 		if (outTags)
 			outTags[count] = cur->classTag;
@@ -998,6 +1021,8 @@ static int Ziprail_WalkChainLocked(const ZiprailEntityMeta* start,
 		for (const ZiprailEntityMeta& candidate : s_ziprailMeta)
 		{
 			if (!candidate.handle || !candidate.hasLinkToGuid)
+				continue;
+			if (candidate.classTag == ZiprailClassTag::kNone)
 				continue;
 			if (candidate.linkToGuid != cur->guid)
 				continue;
@@ -1080,24 +1105,6 @@ static float Ziprail_ChordPerpDist(const float p[3], const float a[3], const flo
 	return Ziprail_Vec3Length(d);
 }
 
-static void Ziprail_Vec3NormalizeScale(float v[3], float scale)
-{
-	const float len = Ziprail_Vec3Length(v);
-	if (len > 0.0f)
-	{
-		const float inv = scale / len;
-		v[0] *= inv;
-		v[1] *= inv;
-		v[2] *= inv;
-	}
-	else
-	{
-		v[0] = 0.0f;
-		v[1] = 0.0f;
-		v[2] = 0.0f;
-	}
-}
-
 static void Ziprail_ExtendAabb(float mins[3], float maxs[3], const float p[3])
 {
 	for (int axis = 0; axis < 3; ++axis)
@@ -1133,161 +1140,477 @@ static void Ziprail_TangentForNode(const float pos[][3], const int tangentTypes[
 	}
 }
 
-// Cubic Hermite basis: h00*p1 + h10*t1 + h01*p2 + h11*t2.
-static void Ziprail_HermiteSpline3(const float p1[3], const float p2[3],
-	const float t1[3], const float t2[3], float u, float out[3])
+// The map's tangent_type numbers the two one-sided kinds the opposite way from
+// the networked rope tangent enum: authored 1 leans toward the next node and
+// authored 2 toward the previous one.
+static int Ziprail_WireTangentType(int authored)
 {
-	const float u2 = u * u;
-	const float u3 = u2 * u;
-	const float h00 = 2.0f * u3 - 3.0f * u2 + 1.0f;
-	const float h10 = u3 - 2.0f * u2 + u;
-	const float h01 = -2.0f * u3 + 3.0f * u2;
-	const float h11 = u3 - u2;
-
-	for (int axis = 0; axis < 3; ++axis)
+	switch (authored)
 	{
-		out[axis] = h00 * p1[axis] + h10 * t1[axis] +
-			h01 * p2[axis] + h11 * t2[axis];
+	case 1:  return 2;
+	case 2:  return 1;
+	default: return 0;
 	}
 }
 
-// Analytic derivative of the cubic Hermite basis (dh/du).
-static void Ziprail_DHermiteSpline3(const float p1[3], const float p2[3],
-	const float t1[3], const float t2[3], float u, float out[3])
+// Segment end tangents as the client builds them: node tangent, the chord when
+// that is zero, then both rescaled to the chord length.
+static void Ziprail_SegmentTangents(const float pos[][3], const int tangentTypes[],
+	int i, int numNodes, float t1[3], float t2[3])
 {
-	const float u2 = u * u;
-	const float dh00 = 6.0f * u2 - 6.0f * u;
-	const float dh10 = 3.0f * u2 - 4.0f * u + 1.0f;
-	const float dh01 = -6.0f * u2 + 6.0f * u;
-	const float dh11 = 3.0f * u2 - 2.0f * u;
+	const float* const p1 = pos[i];
+	const float* const p2 = pos[i + 1];
+	const float chord[3] = { p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2] };
+	const float chordLen = sqrtf((chord[1] * chord[1] + chord[0] * chord[0]) + chord[2] * chord[2]);
 
-	for (int axis = 0; axis < 3; ++axis)
+	Ziprail_TangentForNode(pos, tangentTypes, i, numNodes, t1);
+	if ((t1[0] * t1[0] + t1[1] * t1[1]) + t1[2] * t1[2] == 0.0f)
 	{
-		out[axis] = dh00 * p1[axis] + dh10 * t1[axis] +
-			dh01 * p2[axis] + dh11 * t2[axis];
+		t1[0] = chord[0]; t1[1] = chord[1]; t1[2] = chord[2];
+	}
+	Ziprail_TangentForNode(pos, tangentTypes, i + 1, numNodes, t2);
+	if ((t2[0] * t2[0] + t2[1] * t2[1]) + t2[2] * t2[2] == 0.0f)
+	{
+		t2[0] = chord[0]; t2[1] = chord[1]; t2[2] = chord[2];
+	}
+
+	const float inv1 = 1.0f / fmaxf(sqrtf((t1[0] * t1[0] + t1[1] * t1[1]) + t1[2] * t1[2]), FLT_MIN);
+	const float inv2 = 1.0f / fmaxf(sqrtf((t2[0] * t2[0] + t2[1] * t2[1]) + t2[2] * t2[2]), FLT_MIN);
+	for (int a = 0; a < 3; ++a)
+	{
+		t1[a] = (t1[a] * inv1) * chordLen;
+		t2[a] = (t2[a] * inv2) * chordLen;
 	}
 }
 
-static const float kZiprailSqrtFltMin = sqrtf(FLT_MIN);
-
-static void Ziprail_Vec3NormalizeSafe(float v[3])
+// Hermite smooth points of one segment. Float operations follow the client's
+// order so both engines produce the same table from the same props.
+static void Ziprail_BakeNodeSmoothPoints(const float p1[3], const float p2[3],
+	const float t1[3], const float t2[3], int numSmooth, ZiprailNodeSmooth* out)
 {
-	const float flInv = 1.0f / fmaxf(Ziprail_Vec3Length(v), kZiprailSqrtFltMin);
-	v[0] *= flInv;
-	v[1] *= flInv;
-	v[2] *= flInv;
-}
+	memset(out, 0, sizeof(*out));
 
-// Bake Hermite samples; m_ziplineRestPositions is a 16-point arc-length decimation.
-static constexpr int kZiprailSmoothPointsMax = 32; // client per-segment cap
+	const float dx = p2[0] - p1[0];
+	const float dy = p2[1] - p1[1];
+	const float dz = p2[2] - p1[2];
 
-struct ZiprailSegment
-{
-	float p1[3];
-	float p2[3];
-	float t1[3];
-	float t2[3];
-	int   count;    // smooth points published for this segment (2..32)
-	float sagitta;  // max deviation of the curve from its own chord
-	float arc;      // length of this segment's smooth-point polyline
-	bool  degenerate;
-};
-
-// Segment tangents, exact client twin: GetTangentForNode with a chord fallback
-// for a zero-length result, then both tangents rescaled to the chord length.
-static void Ziprail_BuildSegmentEnds(const float pos[][3], const int tangentTypes[],
-	int i, int numNodes, ZiprailSegment* seg)
-{
-	for (int axis = 0; axis < 3; ++axis)
+	if (p1[0] == p2[0] && p1[1] == p2[1] && p1[2] == p2[2])
 	{
-		seg->p1[axis] = pos[i][axis];
-		seg->p2[axis] = pos[i + 1][axis];
-	}
-
-	seg->degenerate = Ziprail_Vec3ExactEqual(seg->p1, seg->p2);
-	seg->count = 2;
-	seg->sagitta = 0.0f;
-	seg->arc = 0.0f;
-	if (seg->degenerate)
-		return;
-
-	float chord[3];
-	Ziprail_Vec3Sub(seg->p2, seg->p1, chord);
-	const float segLen = Ziprail_Vec3Length(chord);
-
-	Ziprail_TangentForNode(pos, tangentTypes, i, numNodes, seg->t1);
-	if (Ziprail_Vec3Dot(seg->t1, seg->t1) == 0.0f)
-	{
-		seg->t1[0] = chord[0]; seg->t1[1] = chord[1]; seg->t1[2] = chord[2];
-	}
-	Ziprail_TangentForNode(pos, tangentTypes, i + 1, numNodes, seg->t2);
-	if (Ziprail_Vec3Dot(seg->t2, seg->t2) == 0.0f)
-	{
-		seg->t2[0] = chord[0]; seg->t2[1] = chord[1]; seg->t2[2] = chord[2];
-	}
-
-	Ziprail_Vec3NormalizeScale(seg->t1, segLen);
-	Ziprail_Vec3NormalizeScale(seg->t2, segLen);
-}
-
-static void Ziprail_SegmentPoint(const ZiprailSegment* seg, int k, float out[3])
-{
-	if (seg->degenerate || seg->count < 2)
-	{
-		out[0] = seg->p1[0]; out[1] = seg->p1[1]; out[2] = seg->p1[2];
+		out->count = 2;
+		for (int a = 0; a < 3; ++a)
+		{
+			out->pos[0][a] = p1[a];
+			out->pos[1][a] = p1[a];
+		}
+		out->dist[0] = 0.0f;
+		out->dist[1] = sqrtf((dx * dx + dy * dy) + dz * dz);
 		return;
 	}
-	const float u = static_cast<float>(k) / static_cast<float>(seg->count - 1);
-	Ziprail_HermiteSpline3(seg->p1, seg->p2, seg->t1, seg->t2, u, out);
+
+	int n = numSmooth;
+	if (n < 0)
+		n = static_cast<int>(sqrtf((dx * dx + dy * dy) + dz * dz) / 100.0f);
+	int count = n + 2;
+	if (count > kZiprailSmoothPointsMax)
+		count = kZiprailSmoothPointsMax;
+	if (count < 2)
+		count = 2;
+
+	const float denom = static_cast<float>(count - 1);
+	float prev[3] = { p1[0], p1[1], p1[2] };
+	float arc = 0.0f;
+
+	for (int k = 0; k < count; ++k)
+	{
+		const float u = static_cast<float>(k) / denom;
+		const float u2 = u * u;
+		const float u3 = u2 * u;
+		const float h00 = ((u3 + u3) - (u2 * 3.0f)) + 1.0f;
+		const float h10 = (u3 - (u2 + u2)) + u;
+		const float h11 = u3 - u2;
+
+		float p[3];
+		for (int a = 0; a < 3; ++a)
+			p[a] = ((p1[a] * h00 + p2[a] * (1.0f - h00)) + t1[a] * h10) + t2[a] * h11;
+
+		const float sx = p[0] - prev[0];
+		const float sy = p[1] - prev[1];
+		const float sz = p[2] - prev[2];
+		arc = arc + sqrtf((sx * sx + sy * sy) + sz * sz);
+
+		const float d00 = (u2 * 6.0f) - (u * 6.0f);
+		const float d10 = ((u2 * 3.0f) - (u * 4.0f)) + 1.0f;
+		const float d11 = (u2 * 3.0f) - (u + u);
+
+		float d[3];
+		for (int a = 0; a < 3; ++a)
+			d[a] = ((p1[a] * d00 + p2[a] * -d00) + t1[a] * d10) + t2[a] * d11;
+		const float inv = 1.0f / fmaxf(sqrtf((d[1] * d[1] + d[0] * d[0]) + d[2] * d[2]), FLT_MIN);
+
+		for (int a = 0; a < 3; ++a)
+		{
+			out->pos[k][a] = p[a];
+			out->dir[k][a] = d[a] * inv;
+			prev[a] = p[a];
+		}
+		out->dist[k] = arc;
+	}
+	out->count = count;
 }
 
-// Max distance from the curve to its own chord -- drives the point budget.
-static void Ziprail_MeasureSegmentSagitta(ZiprailSegment* seg)
+static float Ziprail_NodeSmoothTotal(const ZiprailNodeSmooth& s)
 {
-	seg->sagitta = 0.0f;
-	if (seg->degenerate)
+	return (s.count > 0) ? s.dist[s.count - 1] : 0.0f;
+}
+
+// Bracketing smooth points for a segment-local arc distance (lower bound search).
+static void Ziprail_SmoothInterp(const ZiprailNodeSmooth& s, float d,
+	int* outPrev, int* outNext, float* outPct)
+{
+	int lo = 0;
+	int len = s.count;
+	while (len > 0)
+	{
+		const int half = len >> 1;
+		if (d <= s.dist[lo + half])
+		{
+			len = half;
+		}
+		else
+		{
+			lo += half + 1;
+			len -= half + 1;
+		}
+	}
+
+	if (lo == 0)
+	{
+		*outPrev = 0;
+		*outNext = 0;
+		*outPct = 0.0f;
+		return;
+	}
+
+	*outPrev = lo - 1;
+	if (lo == s.count)
+	{
+		*outNext = lo - 1;
+		*outPct = 1.0f;
+		return;
+	}
+
+	*outNext = lo;
+	const float span = s.dist[lo] - s.dist[lo - 1];
+	*outPct = (span == 0.0f) ? 1.0f : ((d - s.dist[lo - 1]) / span);
+}
+
+static void Ziprail_SmoothPosAt(const ZiprailNodeSmooth& s, float d, float out[3])
+{
+	if (s.count <= 0)
+	{
+		out[0] = out[1] = out[2] = 0.0f;
+		return;
+	}
+	int prev = 0, next = 0;
+	float pct = 0.0f;
+	Ziprail_SmoothInterp(s, d, &prev, &next, &pct);
+	for (int a = 0; a < 3; ++a)
+		out[a] = (s.pos[next][a] - s.pos[prev][a]) * pct + s.pos[prev][a];
+}
+
+static void Ziprail_PathDirAtNode(const ZiprailBakedPath& path, int node, float d, float out[3])
+{
+	out[0] = out[1] = out[2] = 0.0f;
+	if (node < 0 || node >= path.numNodes)
 		return;
 
+	const ZiprailNodeSmooth& s = path.node[node];
+	if (s.count <= 0)
+	{
+		if (node > 0 && path.node[node - 1].count > 0)
+			Ziprail_PathDirAtNode(path, node - 1, FLT_MAX, out);
+		return;
+	}
+
+	int prev = 0, next = 0;
+	float pct = 0.0f;
+	Ziprail_SmoothInterp(s, d, &prev, &next, &pct);
+	float v[3];
+	for (int a = 0; a < 3; ++a)
+		v[a] = (s.dir[next][a] - s.dir[prev][a]) * pct + s.dir[prev][a];
+	const float inv = 1.0f / fmaxf(sqrtf((v[1] * v[1] + v[0] * v[0]) + v[2] * v[2]), FLT_MIN);
+	for (int a = 0; a < 3; ++a)
+		out[a] = v[a] * inv;
+}
+
+// Segment and segment-local distance for a path arc distance, the way the
+// client splits alpha * pathLen against m_smoothDistanceToNode.
+static void Ziprail_PathNodeAtDistance(const ZiprailBakedPath& path, float d,
+	int* outNode, float* outLocal)
+{
+	int node = 0;
+	float local = 0.0f;
+	if (d > 0.0f && path.numNodes > 0)
+	{
+		while (path.distToNode[node] < d)
+		{
+			if (++node >= path.numNodes)
+				break;
+		}
+		// Past the published end the client would index one node too far; the
+		// last segment clamped to its end is the same point.
+		if (node >= path.numNodes)
+			node = path.numNodes - 1;
+		--node;
+		if (node < 0)
+			node = 0;
+		local = d - path.distToNode[node];
+	}
+	*outNode = node;
+	*outLocal = local;
+}
+
+static bool Ziprail_PathPosAtDistance(const ZiprailBakedPath& path, float d, float out[3])
+{
+	if (path.numNodes < 2)
+		return false;
+	int node = 0;
+	float local = 0.0f;
+	Ziprail_PathNodeAtDistance(path, d, &node, &local);
+	Ziprail_SmoothPosAt(path.node[node], local, out);
+	return true;
+}
+
+static bool Ziprail_PathDirAtDistance(const ZiprailBakedPath& path, float d, float out[3])
+{
+	if (path.numNodes < 2)
+		return false;
+	int node = 0;
+	float local = 0.0f;
+	Ziprail_PathNodeAtDistance(path, d, &node, &local);
+	Ziprail_PathDirAtNode(path, node, local, out);
+	return true;
+}
+
+// Squared distance from P to the closest point on segment AB; t in [0,1].
+static float Ziprail_DistSqrToLineSegment(const float p[3], const float a[3],
+	const float b[3], float* outT)
+{
 	float ab[3];
-	Ziprail_Vec3Sub(seg->p2, seg->p1, ab);
+	Ziprail_Vec3Sub(b, a, ab);
+	float ap[3];
+	Ziprail_Vec3Sub(p, a, ap);
 	const float ab2 = Ziprail_Vec3Dot(ab, ab);
-	if (ab2 <= 0.0f)
-		return;
+	float t = (ab2 > 0.0f) ? (Ziprail_Vec3Dot(ap, ab) / ab2) : 0.0f;
+	if (t < 0.0f) t = 0.0f;
+	if (t > 1.0f) t = 1.0f;
+	if (outT)
+		*outT = t;
 
-	static constexpr int kSamples = 32;
-	for (int j = 1; j < kSamples; ++j)
-	{
-		const float u = static_cast<float>(j) / static_cast<float>(kSamples);
-		float h[3];
-		Ziprail_HermiteSpline3(seg->p1, seg->p2, seg->t1, seg->t2, u, h);
-
-		float ap[3];
-		Ziprail_Vec3Sub(h, seg->p1, ap);
-		float t = Ziprail_Vec3Dot(ap, ab) / ab2;
-		if (t < 0.0f) t = 0.0f;
-		if (t > 1.0f) t = 1.0f;
-
-		const float d[3] = {
-			h[0] - (seg->p1[0] + t * ab[0]),
-			h[1] - (seg->p1[1] + t * ab[1]),
-			h[2] - (seg->p1[2] + t * ab[2]) };
-		const float dist = Ziprail_Vec3Length(d);
-		if (dist > seg->sagitta)
-			seg->sagitta = dist;
-	}
+	const float q[3] = {
+		a[0] + t * ab[0],
+		a[1] + t * ab[1],
+		a[2] + t * ab[2] };
+	const float d[3] = { p[0] - q[0], p[1] - q[1], p[2] - q[2] };
+	return Ziprail_Vec3Dot(d, d);
 }
 
-static ConVar sdk_ziprail_curve_budget("sdk_ziprail_curve_budget", "96", FCVAR_RELEASE,
-	"Total polyline point budget for a ziprail chain. Shared by the client bake and "
-	"the dedicated server's baked path table that the rail ride walks.",
-	true, 2.f, true, 128.f);
+// Arc distance along one segment's smooth points to the point nearest 'p'.
+static float Ziprail_SmoothDistanceAlongNode(const ZiprailNodeSmooth& s, const float p[3])
+{
+	float best = FLT_MAX;
+	float along = 0.0f;
+	int bestK = 0;
+	for (int k = 0; k + 1 < s.count; ++k)
+	{
+		float t = 0.0f;
+		const float d2 = Ziprail_DistSqrToLineSegment(p, s.pos[k], s.pos[k + 1], &t);
+		if (best > d2)
+		{
+			best = d2;
+			bestK = k;
+			const float sx = (s.pos[k + 1][0] - s.pos[k][0]) * t;
+			const float sy = (s.pos[k + 1][1] - s.pos[k][1]) * t;
+			const float sz = (s.pos[k + 1][2] - s.pos[k][2]) * t;
+			along = sqrtf((sy * sy + sx * sx) + sz * sz);
+		}
+	}
+	return along + s.dist[bestK];
+}
+
+// Client mount rule constants (ziprail_path_section_tolerance and
+// ziprail_path_max_subSectionLen defaults): a segment whose arc is within the
+// tolerance of its chord is searched as a straight line, a curved one in
+// sub-sections of at most the max length.
+static constexpr float kZiprailPathSectionTolerance = 10.0f;
+static constexpr float kZiprailPathMaxSubSectionLen = 600.0f;
+static constexpr int   kZiprailPathMaxSubSections = 32;
+
+// Path point nearest 'p' under the client's section rule: its segment, the point
+// and the squared distance.
+static bool Ziprail_PathNearest(const ZiprailBakedPath& path, const float p[3],
+	int* outNode, float outClosest[3], float* outDistSqr)
+{
+	if (path.numNodes < 2 || !(path.pathLen > 0.0f))
+		return false;
+
+	float best = FLT_MAX;
+	int bestNode = 0;
+	float closest[3] = { 0.0f, 0.0f, 0.0f };
+
+	for (int i = 0; i + 1 < path.numNodes; ++i)
+	{
+		const float* const a = path.nodePos[i];
+		const float* const b = path.nodePos[i + 1];
+		const float total = Ziprail_NodeSmoothTotal(path.node[i]);
+		const float cx = a[0] - b[0];
+		const float cy = a[1] - b[1];
+		const float cz = a[2] - b[2];
+		const float chordSqr = (cy * cy + cx * cx) + cz * cz;
+		const float slack = total - kZiprailPathSectionTolerance;
+
+		if (slack * slack <= chordSqr)
+		{
+			float t = 0.0f;
+			const float d2 = Ziprail_DistSqrToLineSegment(p, a, b, &t);
+			if (best > d2)
+			{
+				best = d2;
+				bestNode = i;
+				for (int k = 0; k < 3; ++k)
+					closest[k] = (b[k] - a[k]) * t + a[k];
+			}
+			continue;
+		}
+
+		float sec[kZiprailPathMaxSubSections][3];
+		int nSec = 1;
+		sec[0][0] = a[0]; sec[0][1] = a[1]; sec[0][2] = a[2];
+		const float step = fminf(kZiprailPathMaxSubSectionLen, sqrtf(chordSqr) * 0.5f);
+		if (step > 0.0f && total >= 0.0f)
+		{
+			float walked = 0.0f;
+			int k = 1;
+			do
+			{
+				Ziprail_SmoothPosAt(path.node[i], fminf(static_cast<float>(k) * step, total), sec[nSec]);
+				walked += step;
+				++nSec;
+				++k;
+			} while (total >= walked && nSec < kZiprailPathMaxSubSections);
+		}
+
+		for (int j = 0; j + 1 < nSec; ++j)
+		{
+			float t = 0.0f;
+			const float d2 = Ziprail_DistSqrToLineSegment(p, sec[j], sec[j + 1], &t);
+			if (best > d2)
+			{
+				best = d2;
+				bestNode = i;
+				for (int k = 0; k < 3; ++k)
+					closest[k] = (sec[j + 1][k] - sec[j][k]) * t + sec[j][k];
+			}
+		}
+	}
+
+	*outNode = bestNode;
+	outClosest[0] = closest[0];
+	outClosest[1] = closest[1];
+	outClosest[2] = closest[2];
+	*outDistSqr = best;
+	return true;
+}
+
+// Ride alpha of the path point nearest 'p', plus that point.
+static bool Ziprail_PathPercentAtPosition(const ZiprailBakedPath& path, const float p[3],
+	float* outAlpha, float outClosest[3])
+{
+	int bestNode = 0;
+	float closest[3];
+	float best = 0.0f;
+	if (!Ziprail_PathNearest(path, p, &bestNode, closest, &best))
+		return false;
+
+	const float along = Ziprail_SmoothDistanceAlongNode(path.node[bestNode], closest)
+		+ path.distToNode[bestNode];
+	*outAlpha = fminf(fmaxf(along / path.pathLen, 0.0f), 1.0f);
+	if (outClosest)
+	{
+		outClosest[0] = closest[0];
+		outClosest[1] = closest[1];
+		outClosest[2] = closest[2];
+	}
+	return true;
+}
+
+// Clipped to [0,1]; false when the segment misses the sphere.
+static bool Ziprail_SegmentSphereSpan(const float a[3], const float d[3],
+	const float c[3], float r, float* outT1, float* outT2)
+{
+	const float o[3] = { a[0] - c[0], a[1] - c[1], a[2] - c[2] };
+	const float r2 = r * r;
+	const float dd = (d[0] * d[0] + d[1] * d[1]) + d[2] * d[2];
+	const float oo = (o[1] * o[1] + o[0] * o[0]) + o[2] * o[2];
+	float t1 = 0.0f;
+	float t2 = 0.0f;
+	if (dd == 0.0f)
+	{
+		if (r2 < oo)
+			return false;
+	}
+	else
+	{
+		const float od = (d[1] * o[1] + d[0] * o[0]) + d[2] * o[2];
+		const float b = od + od;
+		const float disc = b * b - (oo - r2) * (dd * 4.0f);
+		if (disc < 0.0f)
+			return false;
+		const float root = sqrtf(disc);
+		t1 = (-b - root) * (0.5f / dd);
+		t2 = (root - b) * (0.5f / dd);
+		if (t1 > 1.0f)
+			return false;
+	}
+	if (t2 < 0.0f)
+		return false;
+	*outT1 = fmaxf(t1, 0.0f);
+	*outT2 = fminf(t2, 1.0f);
+	return true;
+}
+
+
+// Path smooth points flattened into one polyline, joins shared. flatNode[i] is
+// the index of node i.
+static constexpr int kZiprailFlatPointsMax = 1 + (kZiprailWireMaxNodes - 1) * (kZiprailSmoothPointsMax - 1);
+
+static int Ziprail_FlattenPath(const ZiprailBakedPath& path,
+	float flat[kZiprailFlatPointsMax][3], int flatNode[kZiprailWireMaxNodes])
+{
+	int n = 0;
+	for (int i = 0; i + 1 < path.numNodes; ++i)
+	{
+		const ZiprailNodeSmooth& s = path.node[i];
+		for (int k = (i == 0) ? 0 : 1; k < s.count && n < kZiprailFlatPointsMax; ++k)
+		{
+			if (k == 0)
+				flatNode[i] = n;
+			flat[n][0] = s.pos[k][0];
+			flat[n][1] = s.pos[k][1];
+			flat[n][2] = s.pos[k][2];
+			++n;
+		}
+		flatNode[i + 1] = (n > 0) ? (n - 1) : 0;
+	}
+	if (path.numNodes > 0)
+		flatNode[0] = 0;
+	return n;
+}
+
 static ConVar sdk_ziprail_node_headroom("sdk_ziprail_node_headroom", "0", FCVAR_RELEASE,
 	"Nodes reserved off the DT path-node array so an over-long chain can be reduced. "
 	"Trades map fidelity for wire size; leave at 0 unless a chain exceeds the array.",
 	true, 0.f, true, 24.f);
-static ConVar sdk_ziprail_curve_tol("sdk_ziprail_curve_tol", "1", FCVAR_RELEASE,
-	"Residual interpolation error, in units, above which a ziprail segment is "
-	"reported as under-budgeted.", true, 0.f, true, 64.f);
 static ConVar sdk_ziprail_extents_pad("sdk_ziprail_extents_pad", "48", FCVAR_RELEASE,
 	"Units added to every axis of the published ziprail path extents. The client "
 	"culls the rope against this box and nothing else, so a box that only bounds "
@@ -1301,42 +1624,6 @@ static ConVar sdk_ziprail_hide_members("sdk_ziprail_hide_members", "1", FCVAR_RE
 	"unpublish their networked rope (rest/point counts). The promoted start "
 	"draws the cord; members stay networked but C_Zipline::DrawModel skips at "
 	"pointCount<2 and the mount search rejects m_ziplineEnabled 0.");
-
-// Spend the point budget where it buys the most accuracy. A c-point segment
-// leaves ~sagitta/(c-1)^2 of interpolation error, so hand each extra point to
-// whichever segment is currently worst by that measure.
-static int Ziprail_BudgetSmoothCounts(ZiprailSegment* segs, int nSeg, int budget)
-{
-	if (budget < 2)
-		budget = 2;
-	if (budget > kZiprailBakedPointsMax)
-		budget = kZiprailBakedPointsMax;
-
-	int total = nSeg + 1; // every count starts at 2; joins are shared
-	int guard = 0;
-	while (total < budget && guard++ < budget)
-	{
-		int best = -1;
-		float bestErr = 0.0f;
-		for (int s = 0; s < nSeg; ++s)
-		{
-			if (segs[s].degenerate || segs[s].count >= kZiprailSmoothPointsMax)
-				continue;
-			const float sub = static_cast<float>(segs[s].count - 1);
-			const float err = segs[s].sagitta / (sub * sub);
-			if (err > bestErr)
-			{
-				bestErr = err;
-				best = s;
-			}
-		}
-		if (best < 0)
-			break;
-		++segs[best].count;
-		++total;
-	}
-	return total;
-}
 
 // A chain longer than the node cap cannot be matched point-for-point, so drop
 // the interior nodes that bend the path least until it fits. Both engines then
@@ -1419,12 +1706,6 @@ static void Ziprail_ComputeWireBlock(ZiprailChain* chain)
 	block.ropeColorModulation[1] = 1.0f;
 	block.ropeColorModulation[2] = 1.0f;
 
-	int budget = sdk_ziprail_curve_budget.GetInt();
-	if (budget < 2)
-		budget = 2;
-	if (budget > kZiprailBakedPointsMax)
-		budget = kZiprailBakedPointsMax;
-
 	int headroom = sdk_ziprail_node_headroom.GetInt();
 	if (headroom < 0)
 		headroom = 0;
@@ -1443,16 +1724,21 @@ static void Ziprail_ComputeWireBlock(ZiprailChain* chain)
 		return;
 	}
 
+	ZiprailBakedPath& path = chain->baked;
+	path.numNodes = N;
+
 	float pos[kZiprailWireMaxNodes][3] = {};
 	for (int i = 0; i < N; ++i)
 	{
 		pos[i][0] = chain->nodesX[i];
 		pos[i][1] = chain->nodesY[i];
 		pos[i][2] = chain->nodesZ[i];
-		block.positions[i][0] = pos[i][0];
-		block.positions[i][1] = pos[i][1];
-		block.positions[i][2] = pos[i][2];
-		block.tangentTypes[i] = chain->tangentType[i];
+		for (int a = 0; a < 3; ++a)
+		{
+			block.positions[i][a] = pos[i][a];
+			path.nodePos[i][a] = pos[i][a];
+		}
+		block.tangentTypes[i] = Ziprail_WireTangentType(chain->tangentType[i]);
 	}
 
 	if (N == 1)
@@ -1466,171 +1752,40 @@ static void Ziprail_ComputeWireBlock(ZiprailChain* chain)
 		return;
 	}
 
-	const int nSeg = N - 1;
-	ZiprailSegment segs[kZiprailWireMaxNodes] = {};
-	for (int i = 0; i < nSeg; ++i)
+	// Authored per-node count; -1 means the client subdivides at its own density
+	// (segment length / 100, clamped to 32). The server bakes from the same value.
+	int smoothTotal = 0;
+	for (int i = 0; i + 1 < N; ++i)
 	{
-		Ziprail_BuildSegmentEnds(pos, block.tangentTypes, i, N, &segs[i]);
-		Ziprail_MeasureSegmentSagitta(&segs[i]);
-	}
-
-	const int polyPoints = Ziprail_BudgetSmoothCounts(segs, nSeg, budget);
-
-	int flatSegs = 0;
-	float worstSag = 0.0f;
-	float worstResidual = 0.0f;
-	int starvedSegs = 0;
-	const float flTol = sdk_ziprail_curve_tol.GetFloat();
-	for (int i = 0; i < nSeg; ++i)
-	{
-		if (segs[i].degenerate)
-			continue;
-		if (segs[i].count == 2)
-			++flatSegs;
-		if (segs[i].sagitta > worstSag)
-			worstSag = segs[i].sagitta;
-		if (segs[i].count >= 2)
-		{
-			const float sub = static_cast<float>(segs[i].count - 1);
-			const float residual = segs[i].sagitta / (sub * sub);
-			if (residual > worstResidual)
-				worstResidual = residual;
-			if (residual > flTol)
-				++starvedSegs;
-		}
-	}
-
-	for (int i = 0; i < nSeg; ++i)
-	{
-		ZiprailSegment& seg = segs[i];
-		// Authored per-node count from the map; -1 means the client subdivides
-		// at its own density (segmentLength / 100, clamped to 32).
 		block.numSmooth[i] = chain->numSmooth[i];
-
-		float prev[3] = { seg.p1[0], seg.p1[1], seg.p1[2] };
-		seg.arc = 0.0f;
-
-		for (int k = 0; k < seg.count; ++k)
-		{
-			float p[3];
-			Ziprail_SegmentPoint(&seg, k, p);
-
-			float delta[3];
-			Ziprail_Vec3Sub(p, prev, delta);
-			seg.arc += Ziprail_Vec3Length(delta);
-			prev[0] = p[0]; prev[1] = p[1]; prev[2] = p[2];
-		}
+		float t1[3], t2[3];
+		Ziprail_SegmentTangents(pos, block.tangentTypes, i, N, t1, t2);
+		Ziprail_BakeNodeSmoothPoints(pos[i], pos[i + 1], t1, t2, block.numSmooth[i], &path.node[i]);
+		smoothTotal += path.node[i].count;
 	}
 	block.numSmooth[N - 1] = 0; // last node owns no segment
 
-	// m_smoothDistanceToNode is the cumulative arc at each node, [0] = 0. The
-	// client's node search requires the last entry to be >= m_ziprailPathLen, so
-	// pathLen is taken from it rather than accumulated separately.
-	block.smoothDistToNode[0] = 0.0f;
+	// m_smoothDistanceToNode is the cumulative arc at each node, [0] = 0, built from
+	// the same per-segment arcs the client bakes. pathLen is the last entry: the
+	// client's node search requires it to be >= alpha * pathLen.
+	path.distToNode[0] = 0.0f;
 	for (int i = 1; i < N; ++i)
-		block.smoothDistToNode[i] = block.smoothDistToNode[i - 1] + segs[i - 1].arc;
-	block.pathLen = block.smoothDistToNode[N - 1];
+		path.distToNode[i] = path.distToNode[i - 1] + Ziprail_NodeSmoothTotal(path.node[i - 1]);
+	path.pathLen = path.distToNode[N - 1];
+	for (int i = 0; i < N; ++i)
+		block.smoothDistToNode[i] = path.distToNode[i];
+	block.pathLen = path.pathLen;
 
-	{
-		ZiprailBakedPath& baked = chain->baked;
-		int nBaked = 0;
-		float flCum = 0.0f;
-		float prevPos[3] = {};
-		bool bOverflow = false;
-
-		for (int i = 0; i < nSeg; ++i)
-		{
-			const ZiprailSegment& seg = segs[i];
-			baked.nodeStart[i] = nBaked;
-
-			const int nSegPts = (seg.degenerate || seg.count < 2) ? 2 : seg.count;
-			for (int k = 0; k < nSegPts; ++k)
-			{
-				if (nBaked >= kZiprailBakedPointsMax)
-				{
-					bOverflow = true;
-					break;
-				}
-
-				float p[3];
-				float d[3];
-				if (seg.degenerate || seg.count < 2)
-				{
-					p[0] = seg.p1[0]; p[1] = seg.p1[1]; p[2] = seg.p1[2];
-					d[0] = seg.p2[0] - seg.p1[0];
-					d[1] = seg.p2[1] - seg.p1[1];
-					d[2] = seg.p2[2] - seg.p1[2];
-				}
-				else
-				{
-					const float u = static_cast<float>(k)
-						/ static_cast<float>(seg.count - 1);
-					Ziprail_HermiteSpline3(seg.p1, seg.p2, seg.t1, seg.t2, u, p);
-					Ziprail_DHermiteSpline3(seg.p1, seg.p2, seg.t1, seg.t2, u, d);
-				}
-				Ziprail_Vec3NormalizeSafe(d);
-
-				if (nBaked > 0)
-				{
-					float delta[3];
-					Ziprail_Vec3Sub(p, prevPos, delta);
-					flCum += Ziprail_Vec3Length(delta);
-				}
-
-				baked.pos[nBaked][0] = p[0];
-				baked.pos[nBaked][1] = p[1];
-				baked.pos[nBaked][2] = p[2];
-				baked.dir[nBaked][0] = d[0];
-				baked.dir[nBaked][1] = d[1];
-				baked.dir[nBaked][2] = d[2];
-				baked.dist[nBaked] = flCum;
-				prevPos[0] = p[0]; prevPos[1] = p[1]; prevPos[2] = p[2];
-				++nBaked;
-			}
-
-			if (bOverflow)
-				break;
-		}
-
-		if (bOverflow)
-		{
-			baked.count = 0;
-			static bool s_bakedOverflowWarned = false;
-			if (!s_bakedOverflowWarned)
-			{
-				s_bakedOverflowWarned = true;
-				Warning(eDLL_T::SERVER,
-					"[ZIPRAIL-PATH] start=0x%p baked path would exceed %d points -- "
-					"leaving count=0; ride direction falls back to the polyline chord\n",
-					reinterpret_cast<void*>(Ziprail_ResolveHandle(chain->startHandle)),
-					kZiprailBakedPointsMax);
-			}
-		}
-		else
-		{
-			baked.count = nBaked;
-		}
-	}
-
-	const ZiprailBakedPath& baked = chain->baked;
+	float flat[kZiprailFlatPointsMax][3];
+	int flatNode[kZiprailWireMaxNodes] = {};
+	const int nFlat = Ziprail_FlattenPath(path, flat, flatNode);
 
 	float mins[3] = { FLT_MAX, FLT_MAX, FLT_MAX };
 	float maxs[3] = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
-	if (baked.count >= 1)
-	{
-		mins[0] = maxs[0] = baked.pos[0][0];
-		mins[1] = maxs[1] = baked.pos[0][1];
-		mins[2] = maxs[2] = baked.pos[0][2];
-		for (int i = 1; i < baked.count; ++i)
-			Ziprail_ExtendAabb(mins, maxs, baked.pos[i]);
-		for (int i = 0; i < N; ++i)
-			Ziprail_ExtendAabb(mins, maxs, pos[i]);
-	}
-	else
-	{
-		for (int i = 0; i < N; ++i)
-			Ziprail_ExtendAabb(mins, maxs, pos[i]);
-	}
+	for (int i = 0; i < nFlat; ++i)
+		Ziprail_ExtendAabb(mins, maxs, flat[i]);
+	for (int i = 0; i < N; ++i)
+		Ziprail_ExtendAabb(mins, maxs, pos[i]);
 
 	// The client culls a ziprail against m_pathExtentsMins/Maxs plus a small pad of
 	// its own; an axis-aligned rail otherwise publishes a zero-thickness axis.
@@ -1654,7 +1809,7 @@ static void Ziprail_ComputeWireBlock(ZiprailChain* chain)
 	int nodesPinned = 0;
 	int refined = 0;
 	int nodesDropped = 0;
-	if (baked.count < 2)
+	if (nFlat < 2)
 	{
 		for (int i = 0; i < N && written < kZiprailMaxRestPoints; ++i)
 		{
@@ -1673,11 +1828,11 @@ static void Ziprail_ComputeWireBlock(ZiprailChain* chain)
 		int nKeep = 0;
 		for (int i = 0; i < N && nKeep < kZiprailWireMaxNodes; ++i)
 		{
-			int idx = (i < N - 1) ? baked.nodeStart[i] : (baked.count - 1);
+			int idx = flatNode[i];
 			if (idx < 0)
 				idx = 0;
-			if (idx >= baked.count)
-				idx = baked.count - 1;
+			if (idx >= nFlat)
+				idx = nFlat - 1;
 			if (nKeep > 0 && idx <= nodeIdx[nKeep - 1])
 				continue;
 			nodeIdx[nKeep++] = idx;
@@ -1690,9 +1845,7 @@ static void Ziprail_ComputeWireBlock(ZiprailChain* chain)
 			for (int k = 1; k < nKeep - 1; ++k)
 			{
 				const float dist = Ziprail_ChordPerpDist(
-					baked.pos[nodeIdx[k]],
-					baked.pos[nodeIdx[k - 1]],
-					baked.pos[nodeIdx[k + 1]]);
+					flat[nodeIdx[k]], flat[nodeIdx[k - 1]], flat[nodeIdx[k + 1]]);
 				if (dist < bestDist)
 				{
 					bestDist = dist;
@@ -1721,7 +1874,7 @@ static void Ziprail_ComputeWireBlock(ZiprailChain* chain)
 		int budgetLeft = kZiprailMaxRestPoints - nKeep;
 		while (budgetLeft > 0)
 		{
-			int bestBaked = -1;
+			int bestFlat = -1;
 			int bestAfter = -1;
 			float bestDist = 0.0f;
 
@@ -1729,29 +1882,28 @@ static void Ziprail_ComputeWireBlock(ZiprailChain* chain)
 			{
 				const int a = nodeIdx[j];
 				const int b = nodeIdx[j + 1];
-				if (a < 0 || b <= a + 1 || b >= baked.count)
+				if (a < 0 || b <= a + 1 || b >= nFlat)
 					continue;
-				for (int m = a + 1; m < b && m < baked.count; ++m)
+				for (int m = a + 1; m < b; ++m)
 				{
-					const float dist = Ziprail_ChordPerpDist(
-						baked.pos[m], baked.pos[a], baked.pos[b]);
+					const float dist = Ziprail_ChordPerpDist(flat[m], flat[a], flat[b]);
 					if (dist > bestDist)
 					{
 						bestDist = dist;
-						bestBaked = m;
+						bestFlat = m;
 						bestAfter = j;
 					}
 				}
 			}
 
-			if (bestBaked < 0 || bestDist <= 0.0f || bestAfter < 0)
+			if (bestFlat < 0 || bestDist <= 0.0f || bestAfter < 0)
 				break;
 			if (nKeep >= kZiprailMaxRestPoints)
 				break;
 
 			for (int i = nKeep; i > bestAfter + 1; --i)
 				nodeIdx[i] = nodeIdx[i - 1];
-			nodeIdx[bestAfter + 1] = bestBaked;
+			nodeIdx[bestAfter + 1] = bestFlat;
 			++nKeep;
 			--budgetLeft;
 			++refined;
@@ -1760,7 +1912,7 @@ static void Ziprail_ComputeWireBlock(ZiprailChain* chain)
 		nWant = nKeep;
 		for (int i = 0; i < nKeep && written < kZiprailMaxRestPoints; ++i)
 		{
-			const float* const p = baked.pos[nodeIdx[i]];
+			const float* const p = flat[nodeIdx[i]];
 			if (written > 0 && Ziprail_Vec3ExactEqual(chain->rest[written - 1], p))
 				continue;
 			chain->rest[written][0] = p[0];
@@ -1771,15 +1923,15 @@ static void Ziprail_ComputeWireBlock(ZiprailChain* chain)
 
 		if (written >= 1)
 		{
-			chain->rest[0][0] = baked.pos[0][0];
-			chain->rest[0][1] = baked.pos[0][1];
-			chain->rest[0][2] = baked.pos[0][2];
+			chain->rest[0][0] = flat[0][0];
+			chain->rest[0][1] = flat[0][1];
+			chain->rest[0][2] = flat[0][2];
 		}
 		if (written >= 2)
 		{
-			chain->rest[written - 1][0] = baked.pos[baked.count - 1][0];
-			chain->rest[written - 1][1] = baked.pos[baked.count - 1][1];
-			chain->rest[written - 1][2] = baked.pos[baked.count - 1][2];
+			chain->rest[written - 1][0] = flat[nFlat - 1][0];
+			chain->rest[written - 1][1] = flat[nFlat - 1][1];
+			chain->rest[written - 1][2] = flat[nFlat - 1][2];
 		}
 	}
 	chain->restCount = written;
@@ -1794,28 +1946,20 @@ static void Ziprail_ComputeWireBlock(ZiprailChain* chain)
 		restLen += Ziprail_Vec3Length(d);
 	}
 
+	int nOneSided = 0;
+	for (int i = 0; i < N; ++i)
+		nOneSided += (block.tangentTypes[i] != 0) ? 1 : 0;
+
 	Warning(eDLL_T::SERVER,
-		"[ZIPRAIL-PATH] start=0x%p nodes=%d poly=%d rest=%d pathLen=%.3f "
+		"[ZIPRAIL-PATH] start=0x%p nodes=%d smooth=%d oneSidedTangents=%d rest=%d pathLen=%.3f "
 		"useAutoDetach=%d autoDetach=%.1f speedScale=%.3f restLen=%.3f "
 		"nodesPinned=%d refined=%d nodesDropped=%d "
-		"ext=(%.0f %.0f %.0f)-(%.0f %.0f %.0f) pad=%.0f "
-		"budget=%d flatSegs=%d worstSag=%.3f\n",
+		"ext=(%.0f %.0f %.0f)-(%.0f %.0f %.0f) pad=%.0f\n",
 		reinterpret_cast<void*>(Ziprail_ResolveHandle(chain->startHandle)),
-		N, polyPoints, written, block.pathLen,
+		N, smoothTotal, nOneSided, written, block.pathLen,
 		block.useAutoDetachSpeed, block.autoDetachDistance, block.speedScale, restLen,
 		nodesPinned, refined, nodesDropped,
-		mins[0], mins[1], mins[2], maxs[0], maxs[1], maxs[2], flPad,
-		budget, flatSegs, worstSag);
-
-	if (starvedSegs > 0)
-	{
-		Warning(eDLL_T::SERVER,
-			"[ZIPRAIL-PATH] start=0x%p CURVE STARVED -- %d of %d segments exceed "
-			"residual tol %.2f (worst residual %.2f units, budget=%d, nodes=%d). "
-			"Raise sdk_ziprail_curve_budget.\n",
-			reinterpret_cast<void*>(Ziprail_ResolveHandle(chain->startHandle)),
-			starvedSegs, nSeg, flTol, worstResidual, budget, N);
-	}
+		mins[0], mins[1], mins[2], maxs[0], maxs[1], maxs[2], flPad);
 
 	if (nWant > 0 && written < nWant)
 	{
@@ -1830,34 +1974,9 @@ static void Ziprail_ComputeWireBlock(ZiprailChain* chain)
 static void Ziprail_EvalPathAtArcDistance(const ZiprailChain* chain, float dist, float out[3])
 {
 	out[0] = out[1] = out[2] = 0.0f;
-	if (!chain || chain->baked.count <= 0)
+	if (!chain)
 		return;
-
-	const ZiprailBakedPath& baked = chain->baked;
-	out[0] = baked.pos[0][0];
-	out[1] = baked.pos[0][1];
-	out[2] = baked.pos[0][2];
-	if (baked.count < 2)
-		return;
-
-	if (dist < 0.0f)
-		dist = 0.0f;
-	const float flEnd = baked.dist[baked.count - 1];
-	if (dist > flEnd)
-		dist = flEnd;
-
-	int next = 0;
-	while (next < baked.count && baked.dist[next] < dist)
-		++next;
-	const int prev = (next > 0) ? (next - 1) : 0;
-	if (next >= baked.count)
-		next = baked.count - 1;
-
-	const float flSpan = baked.dist[next] - baked.dist[prev];
-	const float flPct = (flSpan > 0.0f) ? ((dist - baked.dist[prev]) / flSpan) : 0.0f;
-	out[0] = baked.pos[prev][0] + (baked.pos[next][0] - baked.pos[prev][0]) * flPct;
-	out[1] = baked.pos[prev][1] + (baked.pos[next][1] - baked.pos[prev][1]) * flPct;
-	out[2] = baked.pos[prev][2] + (baked.pos[next][2] - baked.pos[prev][2]) * flPct;
+	Ziprail_PathPosAtDistance(chain->baked, dist, out);
 }
 
 static void Ziprail_EvalRestAtArcDistance(const ZiprailChain* chain, float dist, float out[3])
@@ -1951,7 +2070,7 @@ static int Ziprail_CopyPathDroppingAnchors(
 
 static void Ziprail_ReportRideResidual(const ZiprailChain* chain)
 {
-	if (!chain || !bridge_ziprail_path_verify.GetBool() || chain->baked.count < 2)
+	if (!chain || !bridge_ziprail_path_verify.GetBool() || chain->baked.numNodes < 2)
 		return;
 	if (chain->restCount < 2)
 		return;
@@ -1986,9 +2105,9 @@ static void Ziprail_ReportRideResidual(const ZiprailChain* chain)
 	}
 
 	Warning(eDLL_T::SERVER,
-		"[ZIPRAIL-PATH] start=0x%p ride residual max=%.4fu over %d points restPts=%d\n",
+		"[ZIPRAIL-PATH] start=0x%p ride residual max=%.4fu over %d nodes restPts=%d\n",
 		reinterpret_cast<void*>(Ziprail_ResolveHandle(chain->startHandle)),
-		maxErr, chain->baked.count, chain->restCount);
+		maxErr, chain->baked.numNodes, chain->restCount);
 }
 
 // Materials string-table stamp for "cable/ziprail_cord_01". AddString returns existing index.
@@ -2227,23 +2346,27 @@ void ZiprailDedi_ReportNearestRail(uintptr_t player, const char* reason)
 	AcquireSRWLockShared(&s_ziprailChainLock);
 	for (const ZiprailChain& chain : s_ziprailChains)
 	{
-		if (!chain.applied || !chain.wireValid || chain.baked.count < 1)
+		if (!chain.applied || !chain.wireValid || chain.baked.numNodes < 2)
 			continue;
 		++nApplied;
 
-		for (int i = 0; i < chain.baked.count; ++i)
+		for (int n = 0; n + 1 < chain.baked.numNodes; ++n)
 		{
-			const float dx = chain.baked.pos[i][0] - pos[0];
-			const float dy = chain.baked.pos[i][1] - pos[1];
-			const float dz = chain.baked.pos[i][2] - pos[2];
-			const float flDistSqr = (dx * dx) + (dy * dy) + (dz * dz);
-			if (flDistSqr < flNearest)
+			const ZiprailNodeSmooth& s = chain.baked.node[n];
+			for (int i = 0; i < s.count; ++i)
 			{
-				flNearest = flDistSqr;
-				nearestHandle = chain.startHandle;
-				closest[0] = chain.baked.pos[i][0];
-				closest[1] = chain.baked.pos[i][1];
-				closest[2] = chain.baked.pos[i][2];
+				const float dx = s.pos[i][0] - pos[0];
+				const float dy = s.pos[i][1] - pos[1];
+				const float dz = s.pos[i][2] - pos[2];
+				const float flDistSqr = (dx * dx) + (dy * dy) + (dz * dz);
+				if (flDistSqr < flNearest)
+				{
+					flNearest = flDistSqr;
+					nearestHandle = chain.startHandle;
+					closest[0] = s.pos[i][0];
+					closest[1] = s.pos[i][1];
+					closest[2] = s.pos[i][2];
+				}
 			}
 		}
 	}
@@ -2461,16 +2584,20 @@ static uint32_t Ziprail_NearestChainHandleTo(const float pos[3], float* outDist)
 		if (boxDistSqr >= flBestSqr)
 			continue;
 
-		for (int i = 0; i < chain.baked.count; ++i)
+		for (int n = 0; n + 1 < chain.baked.numNodes; ++n)
 		{
-			const float dx = chain.baked.pos[i][0] - pos[0];
-			const float dy = chain.baked.pos[i][1] - pos[1];
-			const float dz = chain.baked.pos[i][2] - pos[2];
-			const float flSqr = (dx * dx) + (dy * dy) + (dz * dz);
-			if (flSqr < flBestSqr)
+			const ZiprailNodeSmooth& s = chain.baked.node[n];
+			for (int i = 0; i < s.count; ++i)
 			{
-				flBestSqr = flSqr;
-				nearest = chain.startHandle;
+				const float dx = s.pos[i][0] - pos[0];
+				const float dy = s.pos[i][1] - pos[1];
+				const float dz = s.pos[i][2] - pos[2];
+				const float flSqr = (dx * dx) + (dy * dy) + (dz * dz);
+				if (flSqr < flBestSqr)
+				{
+					flBestSqr = flSqr;
+					nearest = chain.startHandle;
+				}
 			}
 		}
 	}
@@ -2588,67 +2715,6 @@ static const ZiprailChain* Ziprail_FindAppliedChainLocked(uint32_t h)
 	return nullptr;
 }
 
-static bool Ziprail_BakedDirAtDist(const ZiprailBakedPath& baked, float pathLen,
-	float dist, float outDir[3])
-{
-	if (!outDir || baked.count < 1)
-		return false;
-
-	if (dist < 0.0f)
-		dist = 0.0f;
-	if (pathLen > 0.0f && dist > pathLen)
-		dist = pathLen;
-	else if (baked.count > 0 && dist > baked.dist[baked.count - 1])
-		dist = baked.dist[baked.count - 1];
-
-	int next = 0;
-	while (next < baked.count && baked.dist[next] < dist)
-		++next;
-
-	const int prev = (next > 0) ? (next - 1) : 0;
-	if (next >= baked.count)
-		next = baked.count - 1;
-
-	const float flSpan = baked.dist[next] - baked.dist[prev];
-	const float flPct = (flSpan > 0.0f) ? ((dist - baked.dist[prev]) / flSpan) : 0.0f;
-
-	outDir[0] = baked.dir[prev][0] + (baked.dir[next][0] - baked.dir[prev][0]) * flPct;
-	outDir[1] = baked.dir[prev][1] + (baked.dir[next][1] - baked.dir[prev][1]) * flPct;
-	outDir[2] = baked.dir[prev][2] + (baked.dir[next][2] - baked.dir[prev][2]) * flPct;
-	Ziprail_Vec3NormalizeSafe(outDir);
-	return true;
-}
-
-static bool Ziprail_BakedPosAtDist(const ZiprailBakedPath& baked, float pathLen,
-	float dist, float outPos[3])
-{
-	if (!outPos || baked.count < 1)
-		return false;
-
-	if (dist < 0.0f)
-		dist = 0.0f;
-	if (pathLen > 0.0f && dist > pathLen)
-		dist = pathLen;
-	else if (baked.count > 0 && dist > baked.dist[baked.count - 1])
-		dist = baked.dist[baked.count - 1];
-
-	int next = 0;
-	while (next < baked.count && baked.dist[next] < dist)
-		++next;
-
-	const int prev = (next > 0) ? (next - 1) : 0;
-	if (next >= baked.count)
-		next = baked.count - 1;
-
-	const float flSpan = baked.dist[next] - baked.dist[prev];
-	const float flPct = (flSpan > 0.0f) ? ((dist - baked.dist[prev]) / flSpan) : 0.0f;
-
-	outPos[0] = baked.pos[prev][0] + (baked.pos[next][0] - baked.pos[prev][0]) * flPct;
-	outPos[1] = baked.pos[prev][1] + (baked.pos[next][1] - baked.pos[prev][1]) * flPct;
-	outPos[2] = baked.pos[prev][2] + (baked.pos[next][2] - baked.pos[prev][2]) * flPct;
-	return true;
-}
-
 bool ZiprailDedi_GetPathDirectionAtArcDistance(uintptr_t ent, float dist, float outDir[3])
 {
 	if (!ent || !outDir)
@@ -2657,8 +2723,8 @@ bool ZiprailDedi_GetPathDirectionAtArcDistance(uintptr_t ent, float dist, float 
 	bool ok = false;
 	AcquireSRWLockShared(&s_ziprailChainLock);
 	const ZiprailChain* const chain = Ziprail_FindAppliedChainLocked(Ziprail_CaptureHandle(ent));
-	if (chain && chain->baked.count > 0)
-		ok = Ziprail_BakedDirAtDist(chain->baked, chain->wire.pathLen, dist, outDir);
+	if (chain)
+		ok = Ziprail_PathDirAtDistance(chain->baked, dist, outDir);
 	ReleaseSRWLockShared(&s_ziprailChainLock);
 	return ok;
 }
@@ -2671,33 +2737,10 @@ bool ZiprailDedi_GetPathPointAtArcDistance(uintptr_t ent, float dist, float outP
 	bool ok = false;
 	AcquireSRWLockShared(&s_ziprailChainLock);
 	const ZiprailChain* const chain = Ziprail_FindAppliedChainLocked(Ziprail_CaptureHandle(ent));
-	if (chain && chain->baked.count > 0)
-		ok = Ziprail_BakedPosAtDist(chain->baked, chain->wire.pathLen, dist, outPos);
+	if (chain)
+		ok = Ziprail_PathPosAtDistance(chain->baked, dist, outPos);
 	ReleaseSRWLockShared(&s_ziprailChainLock);
 	return ok;
-}
-
-// Squared distance from P to the closest point on segment AB; t in [0,1].
-static float Ziprail_DistSqrToLineSegment(const float p[3], const float a[3],
-	const float b[3], float* outT)
-{
-	float ab[3];
-	Ziprail_Vec3Sub(b, a, ab);
-	float ap[3];
-	Ziprail_Vec3Sub(p, a, ap);
-	const float ab2 = Ziprail_Vec3Dot(ab, ab);
-	float t = (ab2 > 0.0f) ? (Ziprail_Vec3Dot(ap, ab) / ab2) : 0.0f;
-	if (t < 0.0f) t = 0.0f;
-	if (t > 1.0f) t = 1.0f;
-	if (outT)
-		*outT = t;
-
-	const float q[3] = {
-		a[0] + t * ab[0],
-		a[1] + t * ab[1],
-		a[2] + t * ab[2] };
-	const float d[3] = { p[0] - q[0], p[1] - q[1], p[2] - q[2] };
-	return Ziprail_Vec3Dot(d, d);
 }
 
 bool ZiprailDedi_ClosestPointOnPath(uintptr_t ent, const float pos[3],
@@ -2709,51 +2752,99 @@ bool ZiprailDedi_ClosestPointOnPath(uintptr_t ent, const float pos[3],
 	bool ok = false;
 	AcquireSRWLockShared(&s_ziprailChainLock);
 	const ZiprailChain* const chain = Ziprail_FindAppliedChainLocked(Ziprail_CaptureHandle(ent));
-	if (chain && chain->baked.count >= 2)
+	float alpha = 0.0f;
+	if (chain && Ziprail_PathPercentAtPosition(chain->baked, pos, &alpha, outClosest))
 	{
-		const ZiprailBakedPath& baked = chain->baked;
-		float bestD2 = FLT_MAX;
-		float bestT = 0.0f;
-		int bestI = 0;
-
-		for (int i = 0; i < baked.count - 1; ++i)
-		{
-			float t = 0.0f;
-			const float d2 = Ziprail_DistSqrToLineSegment(pos, baked.pos[i],
-				baked.pos[i + 1], &t);
-			if (d2 < bestD2)
-			{
-				bestD2 = d2;
-				bestT = t;
-				bestI = i;
-			}
-		}
-
-		outClosest[0] = baked.pos[bestI][0]
-			+ (baked.pos[bestI + 1][0] - baked.pos[bestI][0]) * bestT;
-		outClosest[1] = baked.pos[bestI][1]
-			+ (baked.pos[bestI + 1][1] - baked.pos[bestI][1]) * bestT;
-		outClosest[2] = baked.pos[bestI][2]
-			+ (baked.pos[bestI + 1][2] - baked.pos[bestI][2]) * bestT;
-
-		*outArcDist = baked.dist[bestI]
-			+ (baked.dist[bestI + 1] - baked.dist[bestI]) * bestT;
-
-		ok = Ziprail_BakedDirAtDist(baked, chain->wire.pathLen, *outArcDist, outDir);
-	}
-	else if (chain && chain->baked.count == 1)
-	{
-		outClosest[0] = chain->baked.pos[0][0];
-		outClosest[1] = chain->baked.pos[0][1];
-		outClosest[2] = chain->baked.pos[0][2];
-		outDir[0] = chain->baked.dir[0][0];
-		outDir[1] = chain->baked.dir[0][1];
-		outDir[2] = chain->baked.dir[0][2];
-		*outArcDist = chain->baked.dist[0];
-		ok = true;
+		*outArcDist = alpha * chain->baked.pathLen;
+		ok = Ziprail_PathDirAtDistance(chain->baked, *outArcDist, outDir);
 	}
 	ReleaseSRWLockShared(&s_ziprailChainLock);
 	return ok;
+}
+
+bool ZiprailDedi_PercentAtPosition(uintptr_t ent, const float pos[3], float* outAlpha)
+{
+	if (!ent || !pos || !outAlpha)
+		return false;
+
+	bool ok = false;
+	AcquireSRWLockShared(&s_ziprailChainLock);
+	const ZiprailChain* const chain = Ziprail_FindAppliedChainLocked(Ziprail_CaptureHandle(ent));
+	if (chain)
+		ok = Ziprail_PathPercentAtPosition(chain->baked, pos, outAlpha, nullptr);
+	ReleaseSRWLockShared(&s_ziprailChainLock);
+	return ok;
+}
+
+bool ZiprailDedi_FindMountPoint(uintptr_t ent, const float searchOrigin[3],
+	const float viewPos[3], const float viewDir[3], float useRange,
+	ZiprailViewCenterFn pfnViewCenter, float outUse[3], float outDir[3])
+{
+	if (!ent || !searchOrigin || !viewPos || !viewDir || !pfnViewCenter || !outUse || !outDir)
+		return false;
+
+	bool found = false;
+	AcquireSRWLockShared(&s_ziprailChainLock);
+	const ZiprailChain* const chain = Ziprail_FindAppliedChainLocked(Ziprail_CaptureHandle(ent));
+	if (chain)
+	{
+		const ZiprailBakedPath& path = chain->baked;
+		int node = 0;
+		float nearest[3];
+		float distSqr = FLT_MAX;
+		if (Ziprail_PathNearest(path, searchOrigin, &node, nearest, &distSqr)
+			&& distSqr < useRange * useRange)
+		{
+			float pathDir[3];
+			Ziprail_PathDirAtNode(path, node,
+				Ziprail_SmoothDistanceAlongNode(path.node[node], nearest), pathDir);
+
+			int neighbor = (Ziprail_Vec3Dot(viewDir, pathDir) > 0.0f) ? node + 1 : node - 1;
+			if (neighbor < 0)
+				neighbor = 0;
+			if (neighbor > path.numNodes - 1)
+				neighbor = path.numNodes - 1;
+
+			const int candidates[2] = { node, neighbor };
+			const float sphereRadius = useRange + 10.0f;
+			float bestScreen = FLT_MAX;
+
+			for (const int n : candidates)
+			{
+				const ZiprailNodeSmooth& s = path.node[n];
+				for (int k = 1; k < s.count; ++k)
+				{
+					const float* const a = s.pos[k - 1];
+					const float* const b = s.pos[k];
+					const float d[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
+					float t1 = 0.0f;
+					float t2 = 0.0f;
+					if (!Ziprail_SegmentSphereSpan(a, d, searchOrigin, sphereRadius, &t1, &t2))
+						continue;
+
+					const float clipA[3] = { d[0] * t1 + a[0], d[1] * t1 + a[1], d[2] * t1 + a[2] };
+					const float clipB[3] = { d[0] * t2 + a[0], d[1] * t2 + a[1], d[2] * t2 + a[2] };
+					float point[3];
+					float screen = 0.0f;
+					if (!pfnViewCenter(viewPos, viewDir, 0.1f, clipA, clipB, point, &screen)
+						|| screen >= bestScreen)
+						continue;
+
+					bestScreen = screen;
+					outUse[0] = point[0];
+					outUse[1] = point[1];
+					outUse[2] = point[2];
+					const float inv = 1.0f / fmaxf(sqrtf((d[0] * d[0] + d[1] * d[1]) + d[2] * d[2]), FLT_MIN);
+					outDir[0] = d[0] * inv;
+					outDir[1] = d[1] * inv;
+					outDir[2] = d[2] * inv;
+					found = true;
+				}
+			}
+		}
+	}
+	ReleaseSRWLockShared(&s_ziprailChainLock);
+	return found;
 }
 
 // Pre-original Activate: inject rest points before native rope-build. Parked when promote is off.
@@ -2810,7 +2901,7 @@ static void ZiprailDedi_TryMaterialize(uintptr_t ent)
 	if (nodeCount < 2 || !farEnt)
 	{
 		const uint32_t n = s_ziprailChainWalkFailLogs.fetch_add(1, std::memory_order_relaxed);
-		if (n < 96 || (n % 128) == 0)
+		if (n < 4)
 		{
 			int nextMatches = 0;
 			AcquireSRWLockShared(&s_ziprailMetaLock);
@@ -3066,6 +3157,13 @@ static void Ziprail_ReportSpawnGate(uintptr_t ent, uint32_t farHandle)
 	}
 }
 
+static bool Ziprail_HasZiplineVtable(uintptr_t ent)
+{
+	const uintptr_t vtable = s_ziplineVtable.load(std::memory_order_relaxed);
+	uintptr_t entVt = 0;
+	return vtable != 0 && Ziprail_ReadVtable(ent, &entVt) && entVt == vtable;
+}
+
 static bool Ziprail_MemberIsCZipline(ZiprailClassTag tag, uintptr_t member)
 {
 	if (tag != ZiprailClassTag::kZipline || !member)
@@ -3246,8 +3344,19 @@ static void ZiprailDedi_PostActivate(uintptr_t ent)
 	// *(ent+0xE64) with the partner handle. Resolve far end via EHANDLE first.
 	const uint32_t startHandle = Ziprail_CaptureHandle(ent);
 	const uintptr_t farLive = Ziprail_ResolveHandle(chainCopy.farHandle);
-	if (startHandle != INVALID_EHANDLE_INDEX && farLive)
+	if (startHandle != INVALID_EHANDLE_INDEX && farLive && Ziprail_HasZiplineVtable(farLive))
 		*reinterpret_cast<uint32_t*>(farLive + 0xE64) = startHandle;
+	else if (farLive)
+	{
+		static volatile LONG s_nFarClassRefuse = 0;
+		const LONG nRefuse = InterlockedIncrement(&s_nFarClassRefuse);
+		if (nRefuse <= 8)
+		{
+			Warning(eDLL_T::SERVER,
+				"[ZIPRAIL-DEDI] far end is not a zipline; reverse link not written far=0x%p\n",
+				reinterpret_cast<void*>(farLive));
+		}
+	}
 
 	// Networked rest positions last (Init resets the count). Array at +3712, count at +3904.
 	int restWritten = 0;
@@ -3676,6 +3785,17 @@ static char __fastcall BaseEntityKeyValueDedi_Hook(uintptr_t ent,
 	return result;
 }
 
+// CScriptMoverTrainNode::KeyValue keeps num_smooth_points / tangent_type /
+// perfect_circular_rotation and returns without reaching CBaseEntity::KeyValue,
+// so the base hook never records them.
+static char __fastcall TrainNodeKeyValueDedi_Hook(uintptr_t ent,
+	const char* key, const char* value)
+{
+	if (key && value && (Ziprail_StrEq(key, "tangent_type") || Ziprail_StrEq(key, "num_smooth_points")))
+		Ziprail_RecordBaseKeyValue(ent, key, value);
+	return v_TrainNodeKeyValueDedi(ent, key, value);
+}
+
 static char __fastcall ZiplineKeyValueDedi_Hook(uintptr_t ent,
 	const char* key, const char* value)
 {
@@ -3856,6 +3976,19 @@ void VZiplineValidationDedi::GetFun(void) const
 		"48 8B F2 48 8B F9 48 8B CE BA 23 00 00 00")
 		.GetPtr(v_BaseEntityKeyValueDedi);
 
+	// -- CScriptMoverTrainNode::KeyValue. The +0xB10 store (num_smooth_points)
+	// after the first string compare makes it unique.
+	Module_FindPattern(g_GameDll,
+		"48 89 5C 24 08 57 48 83 EC 20 48 8B FA 48 8B D9 48 8B CF 48 8D 15 ?? ?? ?? ?? "
+		"4D 8B D8 E8 ?? ?? ?? ?? 85 C0 75 ?? 49 8B CB E8 ?? ?? ?? ?? 0F B7 4B 58 "
+		"66 83 F9 FF 74 ?? 4C 0F BF C1 41 B9 00 02 00 00 48 8B 0D ?? ?? ?? ?? "
+		"48 8B 51 78 66 F0 46 09 4C 42 40 89 83 10 0B 00 00")
+		.GetPtr(v_TrainNodeKeyValueDedi);
+	if (!v_TrainNodeKeyValueDedi)
+		Warning(eDLL_T::SERVER,
+			"[ZIPRAIL-DEDI] CScriptMoverTrainNode::KeyValue pattern unresolved -- "
+			"authored rail tangents fall back to central\n");
+
 	// -- CZipline::KeyValue. It already knows how to ingest
 	// _zipline_rest_point_%d, so the S21 ziprail GUID chain is fed back through
 	// this native parser at runtime instead of rewriting map entity text.
@@ -3936,6 +4069,7 @@ void VZiplineValidationDedi::GetAdr(void) const
 	LogFunAdr("ZiplineEntityValidationDedi", v_ZiplineEntityValidationDedi);
 	LogFunAdr("ZiplineEntityLookupDedi", v_ZiplineEntityLookupDedi);
 	LogFunAdr("BaseEntityKeyValueDedi", v_BaseEntityKeyValueDedi);
+	LogFunAdr("TrainNodeKeyValueDedi", v_TrainNodeKeyValueDedi);
 	LogFunAdr("ZiplineKeyValueDedi", v_ZiplineKeyValueDedi);
 	LogFunAdr("ZiplineRebuildDedi", v_ZiplineRebuildDedi);
 	LogFunAdr("ZiplineActivateDedi", v_ZiplineActivateDedi);
@@ -3977,6 +4111,11 @@ void VZiplineValidationDedi::Detour(const bool bAttach) const
 	{
 		DetourSetup(&v_BaseEntityKeyValueDedi,
 			&BaseEntityKeyValueDedi_Hook, bAttach);
+	}
+	if (v_TrainNodeKeyValueDedi)
+	{
+		DetourSetup(&v_TrainNodeKeyValueDedi,
+			&TrainNodeKeyValueDedi_Hook, bAttach);
 	}
 	// Always: Spawn partner-nudge so co-located DeployZipline endpoints build a rope.
 	if (v_ZiplineActivateDedi)

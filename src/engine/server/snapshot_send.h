@@ -15,8 +15,16 @@ inline int64_t (*v_CServer_SendClientMessages)(int64_t, char) = nullptr;
 inline void (*g_pfnSnapshotSend_BeforeClientSnapshots)(void) = nullptr;
 
 void SnapshotSend_LevelShutdown(void);
+// Bench: snapshots encoded since the last call whose tick was the current tick, the previous one, or other.
+void SnapshotSend_TakeWireBias(int* pnSame, int* pnPrev, int* pnOther);
 void SnapshotSend_OnPackFreezeReleased(void);
+// net_SignonState from a client: a client reaching FULL after its FULL went out needs a new one.
+void SnapshotSend_OnClientSignonState(const void* pChan, const int nState);
 bool Bridge_SnapSyncSendActive(void);
+// Bench: bots in the first N slots that get real snapshot encodes (bench_stress_recipients).
+int SnapshotSend_StressRecipients(void);
+// A client's last executed usercmd number when the last snapshot pack was taken.
+int SnapshotSend_PackExecCmd(const int nSlot);
 
 // Decide whether the engine fans per-client CClient::SendSnapshot out to job
 // workers, and log which path the run will take. Call once the engine ConVars

@@ -9,6 +9,7 @@
 
 #include "core/stdafx.h"
 #include "tier0/dbg.h"
+#include "tier0/commandline.h"
 #include "tier0/memaddr.h"
 #include "tier0/module.h"
 #include "tier1/cvar.h"
@@ -46,9 +47,14 @@ static const char* const s_writeLockedNames[] =
 	"sv_cheats",
 	"modsystem_enable",
 	"sv_modPolicy",
+	"sv_engine_mods",
 	"sv_allowedMods",
 	"sv_requiredMods",
 	"sv_modsProfile",
+	"sv_bridge_mods",
+	"sv_bridge_mods2",
+	"sv_bridge_mods3",
+	"sv_bridge_mods4",
 	"sdk_rpak_sig_bypass",
 	"sdk_pak_load_mod_paks",
 	"sdk_pak_override_retail",
@@ -59,6 +65,7 @@ static const char* const s_writeLockedNames[] =
 	"cl_joinRequireToken",
 	"bridge_playlist_override_allow",
 	"sv_bridge_admin_passthrough",
+	"sv_bridge_admin_elevation",
 	"sv_demo_dir",
 	"demo_fuzz_dir",
 	"sdk_pred_diff_file",
@@ -70,6 +77,15 @@ static const char* const s_writeLockedNames[] =
 	"ssl_verify_peer",
 	"sv_connect_challenge_bind",
 	"bridge_join_token_ttl",
+	"sdk_block_cmdkeyvalues",
+	"sdk_tokenize_bounds",
+	"sdk_array_count_clamp",
+	"sdk_ent_index_clamp",
+	"sdk_lzss_decompress_bounds",
+	"sdk_datablock_recv_clamp",
+	"sdk_splitpacket_recv_clamp",
+	"sdk_netchan_relrecv_free",
+	"sdk_snap_pool_grow",
 };
 
 static const char* const s_writeLockedPrefixes[] =
@@ -177,7 +193,9 @@ static __int64 (*v_Script_SetConVarString)(const char*, const char*) = nullptr;
 static __int64 (*v_Script_SetConVarInt)(const char*, int) = nullptr;
 static __int64 (*v_Script_SetConVarFloat)(const char*, float) = nullptr;
 static __int64 (*v_Script_SetConVarBool)(const char*, bool) = nullptr;
+#if defined(CLIENT_DLL)
 static __int64 (*v_Script_SetConVarColor)(const char*, const float*) = nullptr;
+#endif // CLIENT_DLL
 static __int64 (*v_Script_SetConVarToDefault)(const char*) = nullptr;
 static const char* (*v_Script_GetConVarString)(const char*) = nullptr;
 static int (*v_Script_GetConVarInt)(const char*) = nullptr;
@@ -234,6 +252,7 @@ static __int64 Script_SetConVarBool(const char* pszName, bool bValue)
 	return v_Script_SetConVarBool(pszName, bValue);
 }
 
+#if defined(CLIENT_DLL)
 static __int64 Script_SetConVarColor(const char* pszName, const float* pColor)
 {
 	if (ScriptConVarGuard_IsWriteLocked(pszName))
@@ -243,6 +262,7 @@ static __int64 Script_SetConVarColor(const char* pszName, const float* pColor)
 	}
 	return v_Script_SetConVarColor(pszName, pColor);
 }
+#endif // CLIENT_DLL
 
 static __int64 Script_SetConVarToDefault(const char* pszName)
 {
@@ -315,10 +335,47 @@ static bool DumpToFile_IsSafeName(const char* const pszBase)
 		|| !V_stricmp(pszExt, ".log") || !V_stricmp(pszExt, ".json"));
 }
 
+#if !defined(CLIENT_DLL)
+// survival_loot.gnut writes the map's loot-zone preprocess here when the host was
+// launched with -survival_preprocess; the next boot of that map loads it as script.
+static constexpr char SURVIVAL_PREPROCESS_DIR[] = "scripts/vscripts/mp/levels/survival_preprocess/";
+
+static bool SurvivalPreprocessDump_Allowed(const char* const pszPath)
+{
+	if (!CommandLine()->CheckParm("-survival_preprocess"))
+		return false;
+
+	const size_t nDir = sizeof(SURVIVAL_PREPROCESS_DIR) - 1;
+	if (V_strnicmp(pszPath, SURVIVAL_PREPROCESS_DIR, nDir) != 0)
+		return false;
+
+	const char* const pszBase = pszPath + nDir;
+	const size_t nLen = strlen(pszBase);
+	if (nLen < 5 || nLen > 64 || V_stricmp(pszBase + nLen - 4, ".nut") != 0)
+		return false;
+
+	for (size_t i = 0; i < nLen - 4; ++i)
+	{
+		const char c = pszBase[i];
+		if (!V_isalnum(c) && c != '_')
+			return false;
+	}
+	return true;
+}
+#endif // !CLIENT_DLL
+
 static bool Script_DevTextBufferDumpToFile(const char* pszPath)
 {
 	if (!pszPath)
 		return false;
+
+#if !defined(CLIENT_DLL)
+	if (SurvivalPreprocessDump_Allowed(pszPath))
+	{
+		Msg(eDLL_T::SERVER, "[SCRIPT-GUARD] survival preprocess written to '%s'\n", pszPath);
+		return v_Script_DevTextBufferDumpToFile(pszPath);
+	}
+#endif // !CLIENT_DLL
 
 	const char* pszBase = pszPath;
 	for (const char* p = pszPath; *p; ++p)
@@ -378,18 +435,27 @@ static bool ServerCommand_CommandDenied(const char* const pszCommand, const size
 // Splits the line exactly like CCommandBuffer::GetNextCommandLength (quote and
 // comment state reset per command, "//" comments, '\n' always breaks), so the
 // guard judges the same commands the engine will run.
+static constexpr size_t kServerCommandLineCap = 65536;
+
 static bool ServerCommand_IsDenied(const char* const pszLine)
 {
+	if (!pszLine || !*pszLine)
+		return false;
+
+	const size_t nLine = strlen(pszLine);
+	if (nLine > kServerCommandLineCap)
+		return true;
+
 	const char* pText = pszLine;
-	while (*pText)
+	size_t nRemain = nLine;
+	while (nRemain > 0 && *pText)
 	{
-		const size_t nMaxLen = strlen(pText);
 		size_t nCommandLength = 0;
 		size_t nNext = 0;
 		bool bIsQuoted = false;
 		bool bIsCommented = false;
 
-		for (; nNext < nMaxLen; ++nNext, nCommandLength += bIsCommented ? 0 : 1)
+		for (; nNext < nRemain; ++nNext, nCommandLength += bIsCommented ? 0 : 1)
 		{
 			const char c = pText[nNext];
 			if (!bIsCommented)
@@ -402,7 +468,7 @@ static bool ServerCommand_IsDenied(const char* const pszLine)
 
 				if (!bIsQuoted && c == '/')
 				{
-					bIsCommented = (nNext < nMaxLen - 1) && pText[nNext + 1] == '/';
+					bIsCommented = (nNext + 1 < nRemain) && pText[nNext + 1] == '/';
 					if (bIsCommented)
 					{
 						++nNext;
@@ -421,9 +487,15 @@ static bool ServerCommand_IsDenied(const char* const pszLine)
 		if (ServerCommand_CommandDenied(pText, nCommandLength))
 			return true;
 
+		if (nNext > nRemain)
+			return true;
 		pText += nNext;
-		if (*pText)
+		nRemain -= nNext;
+		if (nRemain > 0 && *pText)
+		{
 			++pText;
+			--nRemain;
+		}
 	}
 	return false;
 }
@@ -564,7 +636,9 @@ void VScriptConVarGuard::GetAdr(void) const
 	LogFunAdr("Script_SetConVarInt", v_Script_SetConVarInt);
 	LogFunAdr("Script_SetConVarFloat", v_Script_SetConVarFloat);
 	LogFunAdr("Script_SetConVarBool", v_Script_SetConVarBool);
+#if defined(CLIENT_DLL)
 	LogFunAdr("Script_SetConVarColor", v_Script_SetConVarColor);
+#endif // CLIENT_DLL
 	LogFunAdr("Script_SetConVarToDefault", v_Script_SetConVarToDefault);
 	LogFunAdr("Script_GetConVarString", v_Script_GetConVarString);
 	LogFunAdr("Script_GetConVarInt", v_Script_GetConVarInt);

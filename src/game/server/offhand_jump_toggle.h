@@ -13,14 +13,17 @@
 void OffhandJumpToggle_OnBusyFrame(void* pWeapon);
 // Diagnostic only: VTranslocation's HolsterInternal hook reports every holster here.
 void OffhandJumpToggle_OnHolster(void* pWeapon, bool bFast, const void* pCaller);
-// The main hand holds a jump-toggle offhand that this command's offhand frame
-// has already holstered; its deactivate callback runs after movement.
-bool OffhandJumpToggle_IsReleasing(const void* pPlayer);
 // The glide ended on the ground: a jump offhand still charging in the main hand
 // holsters now instead of waiting for the jump button to be released.
 void OffhandJumpToggle_ReleaseOnLanding(void* pPlayer);
 // Player_SwitchToOffhand is detoured by VOffhandActivationPatches; that hook reports the switched offhand here.
 void OffhandJumpToggle_PostSwitchToOffhand(void* pPlayer, void* pOffhand);
+
+// Offhand think, before the stock body: ends an offhand_can_interrupt_itself lower. True = handled.
+bool OffhandJumpToggle_OnOffhandThink(void* pWeapon);
+
+// Drop pending reactivations; the weapon pointers they hold died with the level.
+void OffhandJump_LevelShutdown(void);
 
 ///////////////////////////////////////////////////////////////////////////////
 class VOffhandJumpToggle : public IDetour

@@ -7,9 +7,12 @@
 #include "core/stdafx.h"
 #include "translocation.h"
 #if defined(SDK_WIP)
-#include "game/server/portal/portal_teleport.h"
+#include "slop/portal/server/portal_teleport.h"
 #endif // SDK_WIP
 #include "game/server/cmd_recorder.h"
+#include "game/server/move_scale_diag.h"
+#include "game/server/pred_server_event_diag.h"
+#include "game/shared/activity_s3_to_s21.h"
 #include "baseentity.h"
 #include "player.h"
 #include "game/server/util_server.h"
@@ -19,6 +22,9 @@
 #include "game/server/jetdrive.h"
 #include "game/server/offhand_jump_toggle.h"
 #include "game/server/glide.h"
+#include "game/server/slide_physics.h"
+#include "game/server/jetpack.h"
+#include "game/server/mantle_boost.h"
 #include "game/server/skyward.h"
 #include "game/server/akimbo.h"
 #include "game/server/energize.h"
@@ -27,6 +33,8 @@
 #include "game/server/trigger_cannon.h"
 #include "game/server/melee_activity_trace.h"
 #include "game/server/weapon_custom_activity.h"
+#include "game/server/weapon_deferred_stop.h"
+#include "game/server/noclip_cmd.h"
 #include "game/shared/collisionproperty.h"
 #include "game/shared/activity.h"
 #include <cstdint>
@@ -46,7 +54,10 @@
 #include <cstring>
 #include <intrin.h>
 
-extern CGlobalVars* gpGlobals;
+#include "game/server/game_globals.h"
+#include "pluginsystem/pluginhost.h"
+#include "slop/aimtrainer/server/aimtrainer_record.h"
+#include "slop/aimtrainer/server/aimtrainer_strafe.h"
 
 // S21 RegisterScriptConsts: GSF_PLANTED=1, GSF_REDIRECTED=2. Do not also
 // declare these in sh_consts.gnut -- that redefines them and kills compile.
@@ -71,7 +82,6 @@ static constexpr ptrdiff_t WEAPON_OFF_NEXTPRIMARYATTACK = 0x11FC; // m_nextPrima
 static constexpr ptrdiff_t WEAPON_OFF_TIMEWEAPONIDLE = 0x1230; // m_flTimeWeaponIdle
 static constexpr ptrdiff_t WEAPON_OFF_WEAPSTATE = 0x1234;
 static constexpr ptrdiff_t WEAPON_OFF_OWNER = 0x11F0;
-static constexpr ptrdiff_t PLAYER_OFF_NOINTERP_PARITY = 0x6D40; // m_ubEFNoInterpParity
 static constexpr ptrdiff_t PLAYER_OFF_FLAGS = 0x234;
 static constexpr ptrdiff_t PLAYER_OFF_DUCKSTATE = 0x65F0;
 static constexpr ptrdiff_t PLAYER_OFF_DOINGHALFDUCK = 0x65F8;
@@ -173,9 +183,11 @@ static bool Translocation_ShouldHoldOffhand(void* pWeapon)
 	return pWeapon && s_flightHoldWeapons.Find(pWeapon) != nullptr;
 }
 
+// S30 clients get the native loop from toss_post_loop.cpp; this emulation parks
+// the weapon in COOLDOWN, which an S30 client reads as a cooldown, not the loop.
 static bool Translocation_WeaponHasTossPostLoop(void* pWeapon)
 {
-	if (!pWeapon)
+	if (!pWeapon || Bridge_ClientIsS30())
 		return false;
 	const uint8_t flag = *reinterpret_cast<const uint8_t*>(
 		reinterpret_cast<uintptr_t>(pWeapon) + WEAPON_OFF_MODVARS
@@ -360,19 +372,22 @@ void Translocation_EndNoProjTossForPlayer(void* pPlayer)
 		return;
 
 	std::vector<void*> end;
-	for (auto it = s_tossLoopNoProj.begin(); it != s_tossLoopNoProj.end(); ++it)
+	s_tossLoopNoProj.ForEach([&](SDKEntityHandle h, uint8_t)
 	{
-		void* const pWeapon = SDKEntityState_Resolve(it->first, ESide::Server);
+		void* const pWeapon = SDKEntityState_Resolve(h, ESide::Server);
 		if (pWeapon && Translocation_WeaponOwner(pWeapon) == pPlayer)
 			end.push_back(pWeapon);
-	}
+		return true;
+	});
 	for (void* const pWeapon : end)
 		Translocation_EndTossLoop(pWeapon, true);
 }
 
+static bool Translocation_IsLivePlayer(void* pEnt);
+
 void Translocation_BeginNoProjTossForPlayer(void* pPlayer)
 {
-	if (!pPlayer)
+	if (!Translocation_IsLivePlayer(pPlayer))
 		return;
 
 	void* pWeapon = nullptr;
@@ -440,13 +455,14 @@ static bool Translocation_PlayerHasTossLoop(void* pPlayer)
 {
 	if (!pPlayer)
 		return false;
-	for (auto it = s_tossLoopWeapons.begin(); it != s_tossLoopWeapons.end(); ++it)
+	bool bFound = false;
+	s_tossLoopWeapons.ForEach([&](SDKEntityHandle h, uint8_t)
 	{
-		void* const pWeapon = SDKEntityState_Resolve(it->first, ESide::Server);
-		if (pWeapon && Translocation_WeaponOwner(pWeapon) == pPlayer)
-			return true;
-	}
-	return false;
+		void* const pWeapon = SDKEntityState_Resolve(h, ESide::Server);
+		bFound = pWeapon && Translocation_WeaponOwner(pWeapon) == pPlayer;
+		return !bFound;
+	});
+	return bFound;
 }
 
 static bool Translocation_ShouldEatAttack(void* pPlayer)
@@ -487,34 +503,35 @@ static void Translocation_BindLiveProjectile(void* pWeapon, void* pProj)
 
 static void Translocation_OnProjectileSpawned(void* pProj)
 {
-	if (!pProj)
+	if (!pProj || !DTExtend_EntityHasSendTable(pProj, "DT_Projectile"))
 		return;
 
 	void* pWeapon = nullptr;
+	void* pOwner = nullptr;
 	const int ownerOff = DTExtend_GetOffset("DT_BaseEntity", "m_hOwnerEntity");
 	if (ownerOff > 0)
 	{
 		const uint32_t raw = *reinterpret_cast<const uint32_t*>(
 			reinterpret_cast<uintptr_t>(pProj) + static_cast<uintptr_t>(ownerOff));
-		void* const pOwner = SDKEntityState_Resolve(SDKEntityHandle(raw), ESide::Server);
+		pOwner = SDKEntityState_Resolve(SDKEntityHandle(raw), ESide::Server);
 		if (pOwner)
 		{
 			if (SDKEntityHandle* const pWeapH = s_tossWeaponByOwner.Find(pOwner))
 				pWeapon = SDKEntityState_Resolve(*pWeapH, ESide::Server);
 		}
 	}
-	if (!pWeapon)
+	if (!pWeapon && pOwner)
 	{
-		for (auto it = s_tossWeaponByOwner.begin(); it != s_tossWeaponByOwner.end(); ++it)
+		s_tossWeaponByOwner.ForEach([&](SDKEntityHandle, const SDKEntityHandle& hWeapon)
 		{
-			void* const pCand = SDKEntityState_Resolve(it->second, ESide::Server);
-			if (pCand && Translocation_WeaponHasTossPostLoop(pCand)
+			void* const pCand = SDKEntityState_Resolve(hWeapon, ESide::Server);
+			if (pCand && DTExtend_EntityHasSendTable(pCand, "DT_WeaponX")
+				&& Translocation_WeaponOwner(pCand) == pOwner
+				&& Translocation_WeaponHasTossPostLoop(pCand)
 				&& Translocation_WeaponState(pCand) == WEAP_STATE_TOSS)
-			{
 				pWeapon = pCand;
-				break;
-			}
-		}
+			return pWeapon == nullptr;
+		});
 	}
 	if (pWeapon)
 		Translocation_BindLiveProjectile(pWeapon, pProj);
@@ -523,13 +540,14 @@ static void Translocation_OnProjectileSpawned(void* pProj)
 static void Translocation_FlushDeadToss(void)
 {
 	std::vector<void*> dead;
-	for (auto it = s_tossLoopWeapons.begin(); it != s_tossLoopWeapons.end(); ++it)
+	s_tossLoopWeapons.ForEach([&](SDKEntityHandle h, uint8_t)
 	{
-		void* const pWeapon = SDKEntityState_Resolve(it->first, ESide::Server);
+		void* const pWeapon = SDKEntityState_Resolve(h, ESide::Server);
 		if (pWeapon && !Translocation_HasLiveProjectile(pWeapon)
 			&& !s_tossLoopNoProj.Find(pWeapon))
 			dead.push_back(pWeapon);
-	}
+		return true;
+	});
 	for (void* const pWeapon : dead)
 		Translocation_EndTossLoop(pWeapon, true);
 }
@@ -608,15 +626,16 @@ void Translocation_OnPlayerRunCommand(void* pPlayer)
 	if (pressed & kDropClickBits)
 		s_cmdButtonSticky[pPlayer] |= (pressed & kDropClickBits);
 
-	for (auto it = s_tossLoopWeapons.begin(); it != s_tossLoopWeapons.end(); ++it)
+	void* pOwned = nullptr;
+	s_tossLoopWeapons.ForEach([&](SDKEntityHandle h, uint8_t)
 	{
-		void* const pWeapon = SDKEntityState_Resolve(it->first, ESide::Server);
+		void* const pWeapon = SDKEntityState_Resolve(h, ESide::Server);
 		if (pWeapon && Translocation_WeaponOwner(pWeapon) == pPlayer)
-		{
-			Translocation_ArmTossLoopClocks(pWeapon);
-			break;
-		}
-	}
+			pOwned = pWeapon;
+		return pOwned == nullptr;
+	});
+	if (pOwned)
+		Translocation_ArmTossLoopClocks(pOwned);
 }
 
 void Translocation_SetOneHandedForPlayer(void* pPlayer, bool on)
@@ -788,25 +807,15 @@ static void Translocation_ResolveSetAbsVelocity(void)
 	}
 }
 
-class Translocation_EntityFieldAccess : public CBaseEntity
-{
-public:
-	using CBaseEntity::m_fEffects;
-};
+// Queues the entity so the engine clears EF_NOINTERP after the next snapshot and
+// steps the player's no-interp parity. A bare m_fEffects write is never cleared.
+static void (*v_CBaseEntity_AddEffects)(void* pEnt, int nEffects) = nullptr;
 
 static void Translocation_AddNoInterp(void* pEnt)
 {
-	if (!pEnt)
+	if (!pEnt || !v_CBaseEntity_AddEffects)
 		return;
-	auto* const acc = static_cast<Translocation_EntityFieldAccess*>(
-		reinterpret_cast<CBaseEntity*>(pEnt));
-	acc->m_fEffects |= EF_NOINTERP;
-
-	unsigned char* const pParity = reinterpret_cast<unsigned char*>(
-		reinterpret_cast<uintptr_t>(pEnt) + PLAYER_OFF_NOINTERP_PARITY);
-	*pParity = static_cast<unsigned char>(*pParity + 1);
-
-	MarkEntityEdictDirty(pEnt);
+	v_CBaseEntity_AddEffects(pEnt, EF_NOINTERP);
 }
 
 // Player-only offsets below (duck state, fall velocity, push-away) over-read
@@ -1142,6 +1151,11 @@ static SQRESULT Script_IsInputCommandPressed(HSQUIRRELVM v)
 	void* const pEnt = Translocation_ThisEntity(v);
 	if (!pEnt)
 		return SQ_ERROR;
+	if (!Translocation_IsLivePlayer(pEnt))
+	{
+		sq_pushbool(v, SQFalse);
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	}
 
 	SQInteger cmd = 0;
 	if (SQ_FAILED(sq_getinteger(v, 2, &cmd)))
@@ -1164,6 +1178,11 @@ static SQRESULT Script_IsInputCommandHeld(HSQUIRRELVM v)
 	void* const pEnt = Translocation_ThisEntity(v);
 	if (!pEnt)
 		return SQ_ERROR;
+	if (!Translocation_IsLivePlayer(pEnt))
+	{
+		sq_pushbool(v, SQFalse);
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	}
 
 	SQInteger cmd = 0;
 	if (SQ_FAILED(sq_getinteger(v, 2, &cmd)))
@@ -1410,8 +1429,11 @@ void Translocation_RegisterWeaponFuncs(ScriptClassDescriptor_t* weaponStruct)
 static void Hook_PlayerRunCommand(CPlayer* pPlayer, CUserCmd* pUserCmd, IMoveHelper* pMover)
 {
 	Translocation_FlushDeadToss();
+	NoclipCmd_PreRunCommand(pPlayer, pUserCmd);
 	JetDrive_PreRunCommand(pPlayer);
 	Glide_PreRunCommand(pPlayer, pUserCmd);
+	SlidePhysics_PreRunCommand(pPlayer);
+	Jetpack_PreRunCommand(pPlayer);
 	SkywardBridge_PreRunCommand(pPlayer);
 #if defined(SDK_WIP)
 	PortalTeleport_PreRunCommand(pPlayer, pUserCmd);
@@ -1421,9 +1443,17 @@ static void Hook_PlayerRunCommand(CPlayer* pPlayer, CUserCmd* pUserCmd, IMoveHel
 		Translocation_LatchCmdBits(pPlayer, pUserCmd->buttons & kDropClickBits);
 		pUserCmd->buttons &= ~kDropClickBits;
 	}
+	AimTRecord_PreRunCommand(pPlayer, pUserCmd);
+	PluginHost_OnUserCmd(pPlayer, pUserCmd);
+	PredServerEventDiag_PreRunCommand(pPlayer, pUserCmd);
 	CPlayer__PlayerRunCommand(pPlayer, pUserCmd, pMover);
+	PredServerEventDiag_PostRunCommand(pPlayer, pUserCmd);
+	AimTRecord_PostRunCommand(pPlayer, pUserCmd);
+	AimTStrafe_PostRunCommand(pPlayer, pUserCmd);
 	CmdRecorder_OnRunCommand(pPlayer, pUserCmd);
+	MoveScaleDiag_OnRunCommand(pPlayer, pUserCmd);
 	MantleBoostVmProbe_PostRunCommand(pPlayer);
+	MantleBoost_PostRunCommand(pPlayer);
 	DemoSv_OnUserCmd(pPlayer, pUserCmd);
 #if defined(SDK_WIP)
 	PortalTeleport_PostRunCommand(pPlayer, pUserCmd);
@@ -1533,6 +1563,7 @@ static __int64 Hook_SetWeaponState(void* pWeapon, unsigned int state)
 			}
 		}
 	}
+	WeaponDeferredStop_OnSetWeaponState(pWeapon, state);
 	return v_WeaponX_SetWeaponState(pWeapon, state);
 }
 
@@ -1594,20 +1625,8 @@ void Translocation_SetAbsOrigin3(void* pEnt, const float flOrigin[3])
 }
 
 static void (*v_CBaseEntity_SetAbsAngles3)(void* pEntity, const QAngle* pAngles) = nullptr;
-static bool s_bSetAbsAnglesResolved = false;
-
 void Translocation_SetAbsAngles3(void* pEnt, const float flAngles[3])
 {
-	if (!s_bSetAbsAnglesResolved)
-	{
-		s_bSetAbsAnglesResolved = true;
-		Module_FindPattern(g_GameDll,
-			"40 55 53 57 48 8D 6C 24 ?? 48 81 EC ?? ?? ?? ?? 48 8B FA 48 8B D9 E8 ?? ?? ?? ?? "
-			"F3 0F 10 07 0F 2E 83 5C 04 00 00 7A ?? 75 ?? F3 0F 10 47 04 0F 2E 83 60 04 00 00")
-			.GetPtr(v_CBaseEntity_SetAbsAngles3);
-		if (!v_CBaseEntity_SetAbsAngles3)
-			Warning(eDLL_T::SERVER, "[TRANSLOC] SetAbsAngles pattern unresolved -- entities keep their angles\n");
-	}
 	if (!pEnt || !flAngles || !v_CBaseEntity_SetAbsAngles3)
 		return;
 	const QAngle ang(flAngles[0], flAngles[1], flAngles[2]);
@@ -1617,10 +1636,7 @@ void Translocation_SetAbsAngles3(void* pEnt, const float flAngles[3])
 
 void Translocation_SetNoInterpEffect(void* pEnt)
 {
-	if (!pEnt)
-		return;
-	static_cast<Translocation_EntityFieldAccess*>(reinterpret_cast<CBaseEntity*>(pEnt))->m_fEffects |= EF_NOINTERP;
-	MarkEntityEdictDirty(pEnt);
+	Translocation_AddNoInterp(pEnt);
 }
 
 void Translocation_SetAbsVelocity3(void* pEnt, const float flVel[3])
@@ -1693,12 +1709,19 @@ void VTranslocation::GetAdr(void) const
 	LogVarAdr("poseSettings.viewheight", s_pPoseViewHeightOff);
 	LogVarAdr("poseSettings.standing", s_pPoseStandOff);
 	LogFunAdr("CBaseEntity::SetMoveType", v_CBaseEntity_SetMoveType);
+	LogFunAdr("CBaseEntity::AddEffects", v_CBaseEntity_AddEffects);
 	LogFunAdr("CPlayer::SetOneHandedWeaponUsageOn", v_CPlayer_SetOneHandedOn);
 	LogVarAdr("TossCompleteHolsterRet", s_pTossCompleteHolsterRet);
 }
 
 void VTranslocation::GetFun(void) const
 {
+	Module_FindPattern(g_GameDll,
+		"40 55 53 57 48 8D 6C 24 ?? 48 81 EC ?? ?? ?? ?? 48 8B FA 48 8B D9 E8 ?? ?? ?? ?? "
+		"F3 0F 10 07 0F 2E 83 5C 04 00 00 7A ?? 75 ?? F3 0F 10 47 04 0F 2E 83 60 04 00 00")
+		.GetPtr(v_CBaseEntity_SetAbsAngles3);
+	if (!v_CBaseEntity_SetAbsAngles3)
+		Warning(eDLL_T::SERVER, "[TRANSLOC] SetAbsAngles pattern unresolved -- entities keep their angles\n");
 	// Interior of the SERVER IsInputCommandPressed binding: test [rax+0x60DC], ecx.
 	// Unique (1 hit). 0x33 bytes back to the function start.
 	Module_FindPattern(g_GameDll,
@@ -1769,6 +1792,14 @@ void VTranslocation::GetFun(void) const
 			Warning(eDLL_T::SERVER,
 				"[TRANSLOC] poseSettings finders unresolved -- SettleStance skips viewOffset\n");
 	}
+
+	// SERVER AddEffects: m_fEffects+0xC8. Unique (1 hit).
+	Module_FindPattern(g_GameDll,
+		"48 89 5C 24 ?? 57 48 83 EC 20 48 8B D9 8B FA 8B 89 C8 00 00 00 8B C1 23 C2 3B C2")
+		.GetPtr(v_CBaseEntity_AddEffects);
+	if (!v_CBaseEntity_AddEffects)
+		Warning(eDLL_T::SERVER,
+			"[TRANSLOC] AddEffects unresolved -- teleports interpolate from the old position\n");
 
 	// SERVER SetMoveType. Unique (1 hit). WALK=2, collide=0 is ClearTraverse.
 	Module_FindPattern(g_GameDll,

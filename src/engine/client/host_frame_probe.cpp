@@ -12,7 +12,7 @@
 #include "host_frame_probe.h"
 #include "engine/agent_link.h"
 #if defined(SDK_WIP)
-#include "game/client/portal/c_prop_portal.h"
+#include "slop/portal/client/c_prop_portal.h"
 #endif // SDK_WIP
 
 typedef void (__fastcall *PFN_Host_RunFrame)(double realtime, float dt);

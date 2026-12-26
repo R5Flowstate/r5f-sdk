@@ -197,7 +197,7 @@ void VStatusEffectCapacity::GetFun(void) const
 	s_pAnchors[SEA_ADD_ENDLESS] = Module_FindPattern(g_GameDll,
 		"40 53 55 41 57 48 83 EC 30 0F 29 74 24 20 0F 28 F2 44 8B FA").RCast<uint8_t*>();
 	s_pAnchors[SEA_GENERATION] = Module_FindPattern(g_GameDll,
-		"4C 8B 15 F1 9A 8B 0C 41 8B 82 2C 0B 00 00 44 8D 48 01 41 81 E1 FF 03 00 00").RCast<uint8_t*>();
+		"4C 8B 15 ?? ?? ?? ?? 41 8B 82 2C 0B 00 00 44 8D 48 01 41 81 E1 FF ?? 00 00").RCast<uint8_t*>();
 	s_pAnchors[SEA_LOOKUP] = Module_FindPattern(g_GameDll,
 		"48 89 5C 24 08 44 8B 1D 6C 8D 8B 0C 45 33 C9 48 8B D9 45 85 DB 7E 4C 4C 8D 15 F2 21 8E 28").RCast<uint8_t*>();
 	s_pAnchors[SEA_PARSE] = Module_FindPattern(g_GameDll,
@@ -242,9 +242,17 @@ static bool StatusEffectCapacity_Verify(uint8_t*& pOldTable)
 		return false;
 	}
 
+	// Some deployed exes already carry part of these edits on disk (parser and
+	// generation sites); finish the set rather than leave it half applied.
+	int nPrepatched = 0;
 	for (const StatusEffectSite_t& site : s_statusEffectSites)
 	{
 		const uint8_t* const p = s_pAnchors[site.m_nAnchor] + site.m_nOffset;
+		if (memcmp(p, site.m_New, site.m_nLen) == 0)
+		{
+			++nPrepatched;
+			continue;
+		}
 		if (memcmp(p, site.m_Old, site.m_nLen) != 0)
 		{
 			Warning(eDLL_T::SERVER, "[SE-CAPACITY] site %d+0x%X bytes differ\n",
@@ -252,6 +260,8 @@ static bool StatusEffectCapacity_Verify(uint8_t*& pOldTable)
 			return false;
 		}
 	}
+	if (nPrepatched)
+		Warning(eDLL_T::SERVER, "[SE-CAPACITY] %d site(s) already patched in the exe\n", nPrepatched);
 
 	pOldTable = nullptr;
 	for (const StatusEffectTableRef_t& ref : s_statusEffectTableRefs)

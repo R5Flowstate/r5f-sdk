@@ -28,6 +28,7 @@
 #include "engine/host_state.h"
 #include "engine/server/sv_rcon_launcher.h"
 #include "game/server/vscript_server.h"
+#include "game/server/game_globals.h"
 
 #include <atomic>
 #include <cstdint>
@@ -703,6 +704,60 @@ SQRESULT Script_SetUseStateByIndex(HSQUIRRELVM v)
 }
 
 //-----------------------------------------------------------------------------
+// prop_void_nexus m_cooldown[6]: one end time per squad slot (team member index).
+//-----------------------------------------------------------------------------
+static constexpr SQInteger kVoidNexusSlots = 6;
+
+SQRESULT Script_GetCooldownTimeByIndex(HSQUIRRELVM v)
+{
+	SQEntity nexus = nullptr;
+	if (!v_sq_getentity(v, &nexus))
+		return SQ_ERROR;
+
+	SQInteger index = 0;
+	if (SQ_FAILED(sq_getinteger(v, 2, &index)))
+		return SQ_ERROR;
+
+	const float* const cooldowns = DTExtend_VoidNexusCooldowns(nexus);
+	const float value = (cooldowns && index >= 0 && index < kVoidNexusSlots) ? cooldowns[index] : 0.0f;
+	sq_pushfloat(v, value);
+	SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+}
+
+SQRESULT Script_SetCooldownTimeByIndex(HSQUIRRELVM v)
+{
+	SQEntity nexus = nullptr;
+	if (!v_sq_getentity(v, &nexus))
+		return SQ_ERROR;
+
+	SQInteger index = 0;
+	if (SQ_FAILED(sq_getinteger(v, 2, &index)))
+		return SQ_ERROR;
+
+	SQFloat value = 0.0f;
+	if (SQ_FAILED(sq_getfloat(v, 3, &value)))
+		return SQ_ERROR;
+
+	float* const cooldowns = DTExtend_VoidNexusCooldowns(nexus);
+	if (!cooldowns)
+	{
+		static bool s_warned = false;
+		if (!s_warned)
+		{
+			s_warned = true;
+			Warning(eDLL_T::SERVER, "[VOID-NEXUS] SetCooldownTimeByIndex on an entity without m_cooldown backing\n");
+		}
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	}
+	if (index >= 0 && index < kVoidNexusSlots && cooldowns[index] != value)
+	{
+		cooldowns[index] = value;
+		MarkEntityEdictDirty(nexus);
+	}
+	SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+}
+
+//-----------------------------------------------------------------------------
 // GetTriggersByClassesInRealms: entity-list walk; stack POD only.
 //-----------------------------------------------------------------------------
 
@@ -854,6 +909,43 @@ static bool TriggerHullIsPoint(const Vector3D& hullMins, const Vector3D& hullMax
 }
 
 // Overlap is ClipRayToCollideable, not origin+local AABB.
+static float Trigger_CornerRadius(const Vector3D& mins, const Vector3D& maxs)
+{
+	const float x = fmaxf(fabsf(mins.x), fabsf(maxs.x));
+	const float y = fmaxf(fabsf(mins.y), fabsf(maxs.y));
+	const float z = fmaxf(fabsf(mins.z), fabsf(maxs.z));
+	return sqrtf(x * x + y * y + z * z);
+}
+
+// A box lies within its corner radius of its origin however it is rotated, so a
+// query that stays farther away cannot touch it and needs no engine clip. Only for
+// a trigger that is still and unparented, whose stored abs origin is current.
+static bool TriggerOutOfReach(CBaseEntity* ent, const Vector3D& start, const Vector3D& end,
+	const Vector3D& hullMins, const Vector3D& hullMaxs)
+{
+	if (ent->Diag_HasMoveParent())
+		return false;
+	const Vector3D& vel = ent->Diag_AbsVelocity();
+	if (vel.x != 0.0f || vel.y != 0.0f || vel.z != 0.0f)
+		return false;
+
+	// Trigger bloat widens the box by up to 127 units.
+	const float reach = Trigger_CornerRadius(ent->Diag_CollMins(), ent->Diag_CollMaxs())
+		+ Trigger_CornerRadius(hullMins, hullMaxs) + 128.0f;
+
+	const Vector3D& o = ent->Diag_AbsOrigin();
+	const float dx = end.x - start.x, dy = end.y - start.y, dz = end.z - start.z;
+	const float len2 = dx * dx + dy * dy + dz * dz;
+	float t = 0.0f;
+	if (len2 > 0.0f)
+	{
+		t = ((o.x - start.x) * dx + (o.y - start.y) * dy + (o.z - start.z) * dz) / len2;
+		t = fminf(fmaxf(t, 0.0f), 1.0f);
+	}
+	const float cx = start.x + dx * t - o.x, cy = start.y + dy * t - o.y, cz = start.z + dz * t - o.z;
+	return cx * cx + cy * cy + cz * cz > reach * reach;
+}
+
 static bool TriggerOverlapsQuery(CBaseEntity* ent,
 	const Vector3D& start, const Vector3D& end,
 	const Vector3D& hullMins, const Vector3D& hullMaxs)
@@ -863,6 +955,9 @@ static bool TriggerOverlapsQuery(CBaseEntity* ent,
 
 	ICollideable* const coll = ent->CollisionProp();
 	if (!Trigger_IsUserPtr(coll))
+		return false;
+
+	if (TriggerOutOfReach(ent, start, end, hullMins, hullMaxs))
 		return false;
 
 	alignas(16) Ray_t ray;
@@ -889,6 +984,156 @@ static bool TriggerOverlapsQuery(CBaseEntity* ent,
 
 // dedi has no SpatialAccel_ForEachInQuery / TriggersByClassesEnumerator.
 // Walk the entity list, filter class+realm+contents, then collideable clip.
+// Trigger queries come thousands of times per tick (autoplayers test every
+// candidate point for out-of-bounds), so trigger classes are served from an
+// index of trigger entities built at most once per tick instead of a walk of
+// every entity. A trigger spawned during the tick is found from the next tick.
+struct TriggerIndexEntry_s
+{
+	const CEntInfo* m_pInfo;
+	const void* m_pEntity;
+	uint32_t m_nStamp;
+};
+
+static std::vector<TriggerIndexEntry_s> s_triggerIndex;
+
+// Still triggers bucketed by the 2D cells their reach covers; moving, parented
+// and map-sized triggers are tested by every query.
+static constexpr float kTriggerGridCell = 1024.0f;
+static constexpr int kTriggerGridMaxCellsPerTrigger = 256;
+static constexpr int kTriggerGridMaxCellsPerQuery = 64;
+static std::unordered_map<uint64_t, std::vector<int>> s_triggerGrid;
+static std::vector<int> s_triggerLoose;
+static uint32_t s_nTriggerQueryStamp = 0;
+
+static int TriggerGrid_Coord(const float f)
+{
+	const float c = floorf(f / kTriggerGridCell);
+	return static_cast<int>(fminf(fmaxf(c, -1048576.0f), 1048576.0f));
+}
+
+static uint64_t TriggerGrid_Key(const int x, const int y)
+{
+	return (static_cast<uint64_t>(static_cast<uint32_t>(x)) << 32) | static_cast<uint32_t>(y);
+}
+
+static void TriggerGrid_Insert(const int nIndex)
+{
+	CBaseEntity* const ent = reinterpret_cast<CBaseEntity*>(const_cast<void*>(s_triggerIndex[nIndex].m_pEntity));
+	if (ent->Diag_HasMoveParent())
+	{
+		s_triggerLoose.push_back(nIndex);
+		return;
+	}
+	const Vector3D& vel = ent->Diag_AbsVelocity();
+	if (vel.x != 0.0f || vel.y != 0.0f || vel.z != 0.0f)
+	{
+		s_triggerLoose.push_back(nIndex);
+		return;
+	}
+
+	// Same reach TriggerOutOfReach uses, minus the query hull, which the query adds.
+	const float r = Trigger_CornerRadius(ent->Diag_CollMins(), ent->Diag_CollMaxs()) + 128.0f;
+	const Vector3D& o = ent->Diag_AbsOrigin();
+	const int x0 = TriggerGrid_Coord(o.x - r), x1 = TriggerGrid_Coord(o.x + r);
+	const int y0 = TriggerGrid_Coord(o.y - r), y1 = TriggerGrid_Coord(o.y + r);
+	if (static_cast<int64_t>(x1 - x0 + 1) * (y1 - y0 + 1) > kTriggerGridMaxCellsPerTrigger)
+	{
+		s_triggerLoose.push_back(nIndex);
+		return;
+	}
+	for (int x = x0; x <= x1; ++x)
+		for (int y = y0; y <= y1; ++y)
+			s_triggerGrid[TriggerGrid_Key(x, y)].push_back(nIndex);
+}
+static int s_nTriggerIndexTick = INT_MIN;
+static float s_flTriggerIndexTime = -1.0f;
+
+static bool TriggerClassesAreTriggers(const char* const* classes, const int classCount)
+{
+	for (int i = 0; i < classCount; ++i)
+	{
+		if (!classes[i] || V_strncmp(classes[i], "trigger", 7) != 0)
+			return false;
+	}
+	return classCount > 0;
+}
+
+static void TriggerIndex_Refresh(void)
+{
+	const int nTick = gpGlobals ? gpGlobals->tickCount : 0;
+	const float flTime = gpGlobals ? gpGlobals->curTime : 0.0f;
+	if (nTick == s_nTriggerIndexTick && flTime == s_flTriggerIndexTime)
+		return;
+	s_nTriggerIndexTick = nTick;
+	s_flTriggerIndexTime = flTime;
+	s_triggerIndex.clear();
+	for (auto& cell : s_triggerGrid)
+		cell.second.clear();
+	s_triggerLoose.clear();
+
+	int safety = 0;
+	for (const CEntInfo* info = g_serverEntityList->FirstEntInfo();
+		info && safety++ < 20000;
+		info = g_serverEntityList->NextEntInfo(info))
+	{
+		if (!Trigger_IsUserPtr(info))
+			break;
+		if (!info->m_pEntity || !Trigger_IsUserPtr(info->m_pEntity))
+			continue;
+		const char* const className = STRING(info->m_iClassName);
+		if (!className || !Trigger_IsUserPtr(className) || V_strncmp(className, "trigger", 7) != 0)
+			continue;
+		s_triggerIndex.push_back({ info, info->m_pEntity, 0 });
+	}
+
+	// Drop cells left empty by a level change instead of letting the map grow.
+	if (s_triggerGrid.size() > 65536)
+		s_triggerGrid.clear();
+	for (int i = 0; i < static_cast<int>(s_triggerIndex.size()); ++i)
+		TriggerGrid_Insert(i);
+}
+
+static void TriggerPushIfMatch(HSQUIRRELVM v, const CEntInfo* const info,
+	const char* const* classes, const int classCount,
+	const Vector3D& start, const Vector3D& end,
+	const uint64_t realmQueryMask, const int contentMask,
+	const Vector3D& hullMins, const Vector3D& hullMaxs)
+{
+	CBaseEntity* const ent = reinterpret_cast<CBaseEntity*>(info->m_pEntity);
+	if (!ent || !Trigger_IsUserPtr(ent))
+		return;
+
+	const char* const className = STRING(info->m_iClassName);
+	if (!TriggerClassMatches(classes, classCount, className) ||
+		!TriggerRealmMatchesMask(ent, realmQueryMask) ||
+		!TriggerContentsMatches(ent, contentMask))
+	{
+		return;
+	}
+
+	if (!TriggerOverlapsQuery(ent, start, end, hullMins, hullMaxs))
+		return;
+
+	v_CSquirrelVM_PushEntity_Server(v, ent);
+	sq_arrayappend(v, -2);
+}
+
+static void TriggerIndex_Test(HSQUIRRELVM v, TriggerIndexEntry_s& e,
+	const char* const* classes, const int classCount,
+	const Vector3D& start, const Vector3D& end,
+	const uint64_t realmQueryMask, const int contentMask,
+	const Vector3D& hullMins, const Vector3D& hullMaxs)
+{
+	if (e.m_nStamp == s_nTriggerQueryStamp)
+		return;
+	e.m_nStamp = s_nTriggerQueryStamp;
+	// The slot may have been freed or reused since the index was built.
+	if (e.m_pInfo->m_pEntity != e.m_pEntity)
+		return;
+	TriggerPushIfMatch(v, e.m_pInfo, classes, classCount, start, end, realmQueryMask, contentMask, hullMins, hullMaxs);
+}
+
 static SQRESULT Script_PushTriggersByClassesInRealms(HSQUIRRELVM v,
 	const char* const* classes, int classCount,
 	const Vector3D& start, const Vector3D& end,
@@ -905,6 +1150,42 @@ static SQRESULT Script_PushTriggersByClassesInRealms(HSQUIRRELVM v,
 	if (!g_serverEntityList || !v_CSquirrelVM_PushEntity_Server)
 		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 
+	if (TriggerClassesAreTriggers(classes, classCount))
+	{
+		TriggerIndex_Refresh();
+		if (++s_nTriggerQueryStamp == 0)
+		{
+			for (TriggerIndexEntry_s& e : s_triggerIndex)
+				e.m_nStamp = 0;
+			s_nTriggerQueryStamp = 1;
+		}
+
+		const float hr = Trigger_CornerRadius(hullMins, hullMaxs);
+		const int x0 = TriggerGrid_Coord(fminf(start.x, end.x) - hr), x1 = TriggerGrid_Coord(fmaxf(start.x, end.x) + hr);
+		const int y0 = TriggerGrid_Coord(fminf(start.y, end.y) - hr), y1 = TriggerGrid_Coord(fmaxf(start.y, end.y) + hr);
+		if (static_cast<int64_t>(x1 - x0 + 1) * (y1 - y0 + 1) > kTriggerGridMaxCellsPerQuery)
+		{
+			for (TriggerIndexEntry_s& e : s_triggerIndex)
+				TriggerIndex_Test(v, e, classes, classCount, start, end, realmQueryMask, contentMask, hullMins, hullMaxs);
+			SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+		}
+
+		for (const int i : s_triggerLoose)
+			TriggerIndex_Test(v, s_triggerIndex[i], classes, classCount, start, end, realmQueryMask, contentMask, hullMins, hullMaxs);
+		for (int x = x0; x <= x1; ++x)
+		{
+			for (int y = y0; y <= y1; ++y)
+			{
+				const auto it = s_triggerGrid.find(TriggerGrid_Key(x, y));
+				if (it == s_triggerGrid.end())
+					continue;
+				for (const int i : it->second)
+					TriggerIndex_Test(v, s_triggerIndex[i], classes, classCount, start, end, realmQueryMask, contentMask, hullMins, hullMaxs);
+			}
+		}
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	}
+
 	int safety = 0;
 	for (const CEntInfo* info = g_serverEntityList->FirstEntInfo();
 		info && safety++ < 20000;
@@ -912,24 +1193,7 @@ static SQRESULT Script_PushTriggersByClassesInRealms(HSQUIRRELVM v,
 	{
 		if (!Trigger_IsUserPtr(info))
 			break;
-
-		CBaseEntity* const ent = reinterpret_cast<CBaseEntity*>(info->m_pEntity);
-		if (!ent || !Trigger_IsUserPtr(ent))
-			continue;
-
-		const char* const className = STRING(info->m_iClassName);
-		if (!TriggerClassMatches(classes, classCount, className) ||
-			!TriggerRealmMatchesMask(ent, realmQueryMask) ||
-			!TriggerContentsMatches(ent, contentMask))
-		{
-			continue;
-		}
-
-		if (!TriggerOverlapsQuery(ent, start, end, hullMins, hullMaxs))
-			continue;
-
-		v_CSquirrelVM_PushEntity_Server(v, ent);
-		sq_arrayappend(v, -2);
+		TriggerPushIfMatch(v, info, classes, classCount, start, end, realmQueryMask, contentMask, hullMins, hullMaxs);
 	}
 
 	SCRIPT_CHECK_AND_RETURN(v, SQ_OK);

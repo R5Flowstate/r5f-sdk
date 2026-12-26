@@ -1,7 +1,17 @@
 name: cert
 
-# Builds the release (CERT) client.dll and server.dll from the tagged source with
-# the exact toolset the shipped DLLs use, and publishes them with build provenance.
+# Builds the release (CERT) products from the tagged source with the exact
+# toolset the shipped DLLs use and publishes them with build provenance:
+#   client.dll     S21 client
+#   server.dll     S3 dedicated server (dual-client: S21 and S30)
+#   client_s30.dll S30 client
+#   loader.dll     inject loader (maps the matching product into the host)
+#
+# Optional mod tool pin: client builds ship with mod downloads off. Before
+# building a client that must ship mod downloads, run
+#   py tools/gen_mod_tool_pin.py <r5f-modtool.exe>
+# which writes src/engine/client/mod_tool_pin.h with the tool's SHA-256.
+# This workflow does not fetch the tool or run the pin step.
 on:
   push:
     tags: [ "sdk-v*" ]
@@ -24,8 +34,9 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 240
     steps:
-      # Line endings are part of the build input; releases build from a CRLF checkout.
-      - run: git config --global core.autocrlf true
+      # Line endings are part of the build input. .gitattributes pins every file to
+      # its committed bytes (`* -text`), so CI and local checkouts match byte for
+      # byte and /Brepro output stays deterministic without a git config workaround.
       - uses: actions/checkout@v4
 
       - name: Install Visual Studio 2026 Build Tools 18.10.3
@@ -112,11 +123,11 @@ jobs:
             -DOPTION_LTCG_MODE=ALL -DOPTION_WARNINGS_AS_ERRORS=OFF
           if ($LASTEXITCODE) { throw "configure failed" }
 
-      - name: Build client and server
+      - name: Build all products
         shell: pwsh
         run: |
           $msbuild = "$env:VSDIR\MSBuild\Current\Bin\MSBuild.exe"
-          foreach ($p in "src\core\client.vcxproj", "src\core\server.vcxproj") {
+          foreach ($p in "src\core\client.vcxproj", "src\core\server.vcxproj", "src\core_s30\client_s30.vcxproj", "src\loader\loader.vcxproj") {
             & $msbuild "build_cert\$p" -t:Build -p:Configuration=Release -p:Platform=x64 -m -v:minimal
             if ($LASTEXITCODE) { throw "$p failed" }
           }
@@ -124,7 +135,7 @@ jobs:
       - name: Hashes
         shell: pwsh
         run: |
-          Get-FileHash game\client.dll, game\server.dll -Algorithm SHA256 |
+          Get-FileHash game\client.dll, game\server.dll, game\client_s30.dll, game\loader.dll -Algorithm SHA256 |
             ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
             Tee-Object SHA256SUMS.txt
 
@@ -133,7 +144,14 @@ jobs:
         with:
           subject-path: |
             game/client.dll
+            game/client.pdb
             game/server.dll
+            game/server.pdb
+            game/client_s30.dll
+            game/client_s30.pdb
+            game/loader.dll
+            game/loader.pdb
+            SHA256SUMS.txt
 
       - uses: actions/upload-artifact@v4
         with:
@@ -143,6 +161,10 @@ jobs:
             game/client.pdb
             game/server.dll
             game/server.pdb
+            game/client_s30.dll
+            game/client_s30.pdb
+            game/loader.dll
+            game/loader.pdb
             SHA256SUMS.txt
 
       - name: Release
@@ -151,16 +173,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Patch notes come from .github/release-notes/<tag>.md; every release ends with how to verify it.
+          # Release notes come from .github/release-notes/<tag>.md; every release ends with how to verify it.
           $version = $env:GITHUB_REF_NAME -replace '^sdk-v', ''
           $notes = ".github/release-notes/$env:GITHUB_REF_NAME.md"
           $body = if (Test-Path $notes) { Get-Content $notes -Raw } else { "" }
           $fence = '```'
           $footer = @(
             "", "---", "",
-            "Built by this workflow from $env:GITHUB_SHA. SHA256SUMS.txt lists the DLL hashes; check a DLL with:",
-            "", $fence, "gh attestation verify client.dll -R $env:GITHUB_REPOSITORY", $fence)
+            "Built by this workflow from $env:GITHUB_SHA. SHA256SUMS.txt lists the hashes of all four DLLs; check any DLL with:",
+            "", $fence, "gh attestation verify client_s30.dll -R $env:GITHUB_REPOSITORY", $fence,
+            "", "Repeat the same command for client.dll, server.dll and loader.dll.")
           ($body.TrimEnd() + "`n" + ($footer -join "`n") + "`n") | Out-File "$env:RUNNER_TEMP\notes.md" -Encoding utf8
-          gh release create $env:GITHUB_REF_NAME game\client.dll game\server.dll game\client.pdb game\server.pdb SHA256SUMS.txt `
+          $assets = @(
+            "game\client.dll", "game\client.pdb",
+            "game\server.dll", "game\server.pdb",
+            "game\client_s30.dll", "game\client_s30.pdb",
+            "game\loader.dll", "game\loader.pdb",
+            "SHA256SUMS.txt")
+          gh release create $env:GITHUB_REF_NAME @assets `
             --title "R5Flowstate $version" --notes-file "$env:RUNNER_TEMP\notes.md"
           if ($LASTEXITCODE) { throw "release failed" }

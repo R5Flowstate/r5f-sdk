@@ -44,6 +44,13 @@ static bool Playlists_IsModEntryNameTooLong(const char* const pszMod, const char
 	return true;
 }
 
+static std::atomic<unsigned int> s_nPlaylistGeneration{ 1 };
+
+unsigned int Playlists_GetGeneration(void)
+{
+	return s_nPlaylistGeneration.load(std::memory_order_acquire);
+}
+
 KeyValues* Playlists_GetRootKV(void)
 {
 	if (g_pPlaylistKeyValues && *g_pPlaylistKeyValues)
@@ -1147,30 +1154,30 @@ static bool Playlists_SpliceModPatches(const char* pBase, const size_t nBase, st
 				if (bTaken)
 					continue;
 
-				// Engines divide by max_teams as a byte.
-				size_t nCutStart = 0, nCutEnd = 0;
+				// Engines divide by max_teams as a byte. Any duplicate out of range drops the entry.
 				const PlaylistTextNode_t* const pVars = PlaylistText_FindChild(entry.children, "vars");
-				const PlaylistTextNode_t* const pMaxTeams = pVars ? PlaylistText_FindChild(pVars->children, "max_teams") : nullptr;
-				if (pMaxTeams)
+				bool bBadTeams = false;
+				if (pVars)
 				{
-					const unsigned long nTeams = pMaxTeams->bBlock ? 0 : strtoul(pMaxTeams->value.c_str(), nullptr, 10);
-					if (nTeams < 1 || nTeams > 255)
+					for (const PlaylistTextNode_t& child : pVars->children)
 					{
-						Warning(eDLL_T::ENGINE, "Mod '%s': '%s' max_teams '%s' out of range - dropped\n",
-							pszMod, pszName, pMaxTeams->value.c_str());
-						nCutStart = pMaxTeams->nStart;
-						nCutEnd = pMaxTeams->nEnd;
+						if (V_stricmp(child.name.c_str(), "max_teams"))
+							continue;
+						const unsigned long nTeams = child.bBlock ? 0 : strtoul(child.value.c_str(), nullptr, 10);
+						if (nTeams < 1 || nTeams > 255)
+						{
+							Warning(eDLL_T::ENGINE, "Mod '%s': '%s' max_teams '%s' out of range - dropped\n",
+								pszMod, pszName, child.value.c_str());
+							bBadTeams = true;
+							break;
+						}
 					}
 				}
+				if (bBadTeams)
+					continue;
 
 				inserted += "\n\t\t";
-				if (nCutEnd > nCutStart)
-				{
-					inserted.append(patch.text, entry.nStart, nCutStart - entry.nStart);
-					inserted.append(patch.text, nCutEnd, entry.nEnd - nCutEnd);
-				}
-				else
-					inserted.append(patch.text, entry.nStart, entry.nEnd - entry.nStart);
+				inserted.append(patch.text, entry.nStart, entry.nEnd - entry.nStart);
 				inserted += "\n";
 
 				accepted.emplace_back(entry.name, patch.id);
@@ -1225,6 +1232,8 @@ static bool Playlists_SpliceModPatches(const char* pBase, const size_t nBase, st
 // Purpose: engine playlist file read; mod patches are merged into the text it
 //          loaded before the engine parses it
 //-----------------------------------------------------------------------------
+static void Playlists_HideClientPatch(void);
+
 static bool Playlists_ReadFile(void)
 {
 	if (!v_Playlists_ReadFile())
@@ -1238,25 +1247,72 @@ static bool Playlists_ReadFile(void)
 
 	std::string merged;
 	if (!Playlists_SpliceModPatches(pBase, nBase, merged))
+	{
+		Playlists_HideClientPatch();
 		return true;
-
-	if (merged.size() >= static_cast<size_t>(INT_MAX))
-		return true;
+	}
 
 	// The engine frees and reallocates this buffer through the same allocator.
-	char* const pNew = static_cast<char*>(MemAllocSingleton()->Alloc(merged.size() + 1));
-	if (!pNew)
-		return true;
+	char* const pNew = merged.size() < static_cast<size_t>(INT_MAX)
+		? static_cast<char*>(MemAllocSingleton()->Alloc(merged.size() + 1)) : nullptr;
+	if (pNew)
+	{
+		memcpy(pNew, merged.data(), merged.size());
+		pNew[merged.size()] = '\0';
 
-	memcpy(pNew, merged.data(), merged.size());
-	pNew[merged.size()] = '\0';
+		MemAllocSingleton()->Free(*g_ppPlaylistFileText);
+		*g_ppPlaylistFileText = pNew;
+		*g_pnPlaylistFileTextSize = static_cast<int>(merged.size() + 1);
 
-	MemAllocSingleton()->Free(*g_ppPlaylistFileText);
-	*g_ppPlaylistFileText = pNew;
-	*g_pnPlaylistFileTextSize = static_cast<int>(merged.size() + 1);
-
-	Msg(eDLL_T::ENGINE, "[PLAYLIST] merged mod patches in memory (no disk write)\n");
+		Msg(eDLL_T::ENGINE, "[PLAYLIST] merged mod patches in memory (no disk write)\n");
+	}
+	Playlists_HideClientPatch();
 	return true;
+}
+
+//-----------------------------------------------------------------------------
+// S30.1 client playlists: the S30 client merges the section after its
+// patch marker ("@@@@ -<[PaTcH]>- @@@@", behind "//" here) over the text the server
+// sends; this engine's KeyValues parser cannot read that section's syntax and stops on
+// it with a modal error. The engine parses the text before the marker; the full text
+// goes back after the load, so svc_Playlists still carries it.
+//-----------------------------------------------------------------------------
+static std::string s_strPlaylistFullText;
+
+static void Playlists_HideClientPatch(void)
+{
+	s_strPlaylistFullText.clear();
+	if (!g_ppPlaylistFileText || !g_pnPlaylistFileTextSize || !*g_ppPlaylistFileText || *g_pnPlaylistFileTextSize <= 0)
+		return;
+	char* const pText = *g_ppPlaylistFileText;
+	const size_t nText = strnlen(pText, static_cast<size_t>(*g_pnPlaylistFileTextSize));
+	const char* const pMarker = V_strnistr(pText, "@@@@ -<[PaTcH]>- @@@@", static_cast<int>(nText));
+	if (!pMarker)
+		return;
+	size_t nCut = static_cast<size_t>(pMarker - pText);
+	while (nCut > 0 && pText[nCut - 1] != '\n')
+		--nCut; // the whole marker line
+	s_strPlaylistFullText.assign(pText, nText);
+	pText[nCut] = '\0';
+	*g_pnPlaylistFileTextSize = static_cast<int>(nCut + 1);
+	Msg(eDLL_T::ENGINE, "[PLAYLIST] client patch section (%zu bytes) kept for clients, not parsed here\n", nText - nCut);
+}
+
+static void Playlists_RestoreClientPatch(void)
+{
+	if (s_strPlaylistFullText.empty() || !g_ppPlaylistFileText || !g_pnPlaylistFileTextSize)
+		return;
+	char* const pNew = static_cast<char*>(MemAllocSingleton()->Alloc(s_strPlaylistFullText.size() + 1));
+	if (pNew)
+	{
+		memcpy(pNew, s_strPlaylistFullText.data(), s_strPlaylistFullText.size());
+		pNew[s_strPlaylistFullText.size()] = '\0';
+		if (*g_ppPlaylistFileText)
+			MemAllocSingleton()->Free(*g_ppPlaylistFileText);
+		*g_ppPlaylistFileText = pNew;
+		*g_pnPlaylistFileTextSize = static_cast<int>(s_strPlaylistFullText.size() + 1);
+	}
+	s_strPlaylistFullText.clear();
 }
 #endif // !CLIENT_DLL
 
@@ -1323,7 +1379,18 @@ const char* Playlists_FindSettingDecl(const char* pszPlaylist, const char* pszVa
 	V_snprintf(szDeclName, sizeof(szDeclName), PLAYLIST_SETTING_PREFIX "%s", pszVar);
 
 	const char* const pszDecl = Playlists_FindVar(pszPlaylist, szDeclName);
-	return (pszDecl && pszDecl[0]) ? pszDecl : nullptr;
+	if (pszDecl && pszDecl[0])
+		return pszDecl;
+
+	// Slot counts every mode already publishes. The player array is 128 and the
+	// team array is 126; max_teams is also a byte divisor, so 0 is refused.
+	if (!V_stricmp(pszVar, "max_players"))
+		return "int 1 128|Player count";
+	if (!V_stricmp(pszVar, "max_teams"))
+		return "int 1 126|Team count";
+	if (!V_stricmp(pszVar, "max_team_size"))
+		return "int 1 128|Squad size";
+	return nullptr;
 }
 
 static bool Playlists_ParseNumber(const char* psz, const bool bInteger, double& out)
@@ -1499,6 +1566,29 @@ static int Playlist_GetVarOverrideCount(void)
 }
 
 //-----------------------------------------------------------------------------
+// Purpose: current playlist var as script GetCurrentPlaylistVar* sees it: a
+//          runtime override wins over the playlist file; null when neither has it
+//-----------------------------------------------------------------------------
+const char* Playlists_GetCurrentVar(const char* pszVar)
+{
+	if (!pszVar || !pszVar[0])
+		return nullptr;
+
+	if (g_pPlaylistOverrideCount && g_pPlaylistOverrideTable)
+	{
+		const int64_t count = *g_pPlaylistOverrideCount;
+		for (int64_t i = 0; i < count && i < PLAYLIST_OVERRIDE_MAX_ENTRIES; i++)
+		{
+			const char* const pszName = g_pPlaylistOverrideTable + i * PLAYLIST_OVERRIDE_STRIDE;
+			if (V_stricmp(pszName, pszVar) == 0)
+				return pszName + PLAYLIST_OVERRIDE_VALUE_OFFSET;
+		}
+	}
+
+	return Playlists_FindVar(Playlists_GetCurrentName(), pszVar);
+}
+
+//-----------------------------------------------------------------------------
 // Purpose: writes an override into the engine table. The engine helper only
 //          authors once the server is active; before that it sends a clc to a
 //          server that does not exist yet and drops the write, which loses every
@@ -1541,7 +1631,7 @@ static void Playlist_AuthorVarOverride(const char* const pszName, const char* co
 	v_Playlist_SetVarOverride(pszName, pszValue);
 }
 
-static void Playlist_ApplyVarOverride(const char* const pszName, const char* const pszValue)
+static void Playlist_ApplyVarOverride(const char* const pszName, const char* const pszValue, const char* pszPlaylist = nullptr)
 {
 	if (!v_Playlist_SetVarOverride)
 	{
@@ -1566,7 +1656,8 @@ static void Playlist_ApplyVarOverride(const char* const pszName, const char* con
 		return;
 	}
 
-	const char* const pszPlaylist = Playlists_GetCurrentName();
+	if (!pszPlaylist || !pszPlaylist[0])
+		pszPlaylist = Playlists_GetCurrentName();
 	const char* const pszDecl = Playlists_FindSettingDecl(pszPlaylist, pszName);
 	if (pszDecl)
 	{
@@ -1596,34 +1687,46 @@ static void Playlist_ApplyVarOverride(const char* const pszName, const char* con
 }
 
 //-----------------------------------------------------------------------------
-// Purpose: the engine runs every "+playlist_override_set" launch token with the
-//          single token after the FIRST occurrence, so each run sees the first
-//          var name and no value. Apply every pair from the launch line once.
+// Purpose: host settings arrive as "+playlist_override_set <var> <value>" launch
+//          pairs. The command is FCVAR_CHEAT, so the engine drops those tokens
+//          unless sv_cheats is on, and when it does run them it passes only the
+//          first var name. Apply every pair straight from the command line once
+//          the playlist file is loaded, validated against +launchplaylist.
 //-----------------------------------------------------------------------------
-static bool Playlist_ApplyLaunchOverrides(const char* const pszName)
+static bool s_bLaunchOverridesApplied = false;
+
+static bool Playlist_IsLaunchOverrideName(const char* const pszName)
 {
-	static bool s_bApplied = false;
 	if (!CommandLine() || !pszName || !pszName[0])
 		return false;
 
 	const int nParms = CommandLine()->ParmCount();
-	bool bNamed = false;
 	for (int i = 0; i + 1 < nParms; i++)
 	{
 		const char* const pszParm = CommandLine()->GetParm(i);
 		const char* const pszParmName = CommandLine()->GetParm(i + 1);
 		if (pszParm && pszParmName && V_stricmp(pszParm, "+playlist_override_set") == 0 && V_stricmp(pszParmName, pszName) == 0)
-		{
-			bNamed = true;
-			break;
-		}
+			return true;
 	}
-	if (!bNamed)
-		return false;
-	if (s_bApplied)
-		return true;
-	s_bApplied = true;
+	return false;
+}
 
+static void Playlist_ApplyLaunchOverrides(void)
+{
+	if (s_bLaunchOverridesApplied || !CommandLine() || !Playlists_GetRootKV())
+		return;
+	s_bLaunchOverridesApplied = true;
+
+	const char* pszPlaylist = nullptr;
+	const int nParms = CommandLine()->ParmCount();
+	for (int i = 0; i + 1 < nParms; i++)
+	{
+		const char* const pszParm = CommandLine()->GetParm(i);
+		if (pszParm && V_stricmp(pszParm, "+launchplaylist") == 0)
+			pszPlaylist = CommandLine()->GetParm(i + 1);
+	}
+
+	int nPairs = 0;
 	for (int i = 0; i + 2 < nParms; i++)
 	{
 		const char* const pszParm = CommandLine()->GetParm(i);
@@ -1638,15 +1741,21 @@ static bool Playlist_ApplyLaunchOverrides(const char* const pszName)
 			continue;
 		}
 
-		Playlist_ApplyVarOverride(pszParmName, pszValue);
+		Playlist_ApplyVarOverride(pszParmName, pszValue, pszPlaylist);
+		nPairs++;
 	}
-	return true;
+
+	if (nPairs)
+		Msg(eDLL_T::ENGINE, "[PLO] applied %d launch-line override(s) for playlist '%s'\n", nPairs, pszPlaylist ? pszPlaylist : "");
 }
 
 static void CC_Playlist_SetVarOverride_f(const CCommand& args)
 {
-	if (args.ArgC() == 2 && Playlist_ApplyLaunchOverrides(args.Arg(1)))
+	if (args.ArgC() == 2 && Playlist_IsLaunchOverrideName(args.Arg(1)))
+	{
+		Playlist_ApplyLaunchOverrides();
 		return;
+	}
 
 	if (args.ArgC() != 3)
 	{
@@ -1752,7 +1861,14 @@ bool Playlists_Load(const char* pszPlaylist)
 	ThreadJoinServerJob();
 
 	const bool bResults = v_Playlists_Load(pszPlaylist);
+#if !defined(CLIENT_DLL)
+	Playlists_RestoreClientPatch(); // parsed without the S30 client section; clients get all of it
+#endif // !CLIENT_DLL
 	Playlists_SDKInit();
+#if !defined(CLIENT_DLL)
+	Playlist_ApplyLaunchOverrides();
+#endif // !CLIENT_DLL
+	s_nPlaylistGeneration.fetch_add(1, std::memory_order_release);
 
 	return bResults;
 }
@@ -1764,7 +1880,12 @@ bool Playlists_Load(const char* pszPlaylist)
 //-----------------------------------------------------------------------------
 bool Playlists_Parse(const char* pszPlaylist)
 {
-	return v_Playlists_Parse(pszPlaylist);
+	const bool bResults = v_Playlists_Parse(pszPlaylist);
+#if !defined(CLIENT_DLL)
+	Playlist_ApplyLaunchOverrides();
+#endif // !CLIENT_DLL
+	s_nPlaylistGeneration.fetch_add(1, std::memory_order_release);
+	return bResults;
 }
 
 #if defined(CLIENT_DLL)

@@ -10,6 +10,7 @@
 #include "windows/framegen.h"
 #include "windows/dlssnr.h"
 #include "windows/dlss_sr.h"
+#include "rtech/rui/rui_stretch.h"
 #include "windows/input.h"
 #include "gameui/IConsole.h"
 #include "gameui/IBrowser.h"
@@ -21,6 +22,7 @@
 #include "engine/framelimit.h"
 #include "engine/sys_mainwind.h"
 #include "engine/client/clientstate.h"
+#include "engine/client/mod_manager.h"
 #include "vgui/vgui_baseui_interface.h"
 #include "inputsystem/inputsystem.h"
 #include "materialsystem/cmaterialsystem.h"
@@ -639,8 +641,9 @@ static bool Imgui_Bringup(const HWND hWnd)
 	imguiSystem->AddSurface(&g_TopBar);
 	imguiSystem->AddSurface(&g_DevMenu);
 	imguiSystem->AddSurface(&g_DlssNrMenu);
+	imguiSystem->AddSurface(ModManager_ConfirmSurface());
 
-	SDK_Log("[IMGUI] overlay ready (Console+Browser+StreamOverlay+TopBar+DevMenu+DlssNr)\n");
+	SDK_Log("[IMGUI] overlay ready (Console+Browser+StreamOverlay+TopBar+DevMenu+DlssNr+Mods)\n");
 	return true;
 }
 
@@ -872,6 +875,9 @@ HRESULT __stdcall Present(IDXGISwapChain* pSwapChain, UINT nSyncInterval, UINT n
 	if (s_bDx12Mode)
 		Dx12_CaptureGameSwapChain(pSwapChain);
 
+	if (!(nFlags & DXGI_PRESENT_TEST))
+		RuiStretch_OnPresent(pSwapChain);
+
 	if (nFlags & DXGI_PRESENT_TEST)
 		return s_fnSwapChainPresent(pSwapChain, nSyncInterval, nFlags);
 	if (s_bDx12Mode)
@@ -1038,6 +1044,7 @@ HRESULT __stdcall ResizeBuffers(IDXGISwapChain* pSwapChain, UINT nBufferCount, U
 	///////////////////////////////////////////////////////////////////////////////
 	if (g_pGame)
 		g_pGame->SetWindowSize(nWidth, nHeight);
+	RuiStretch_MarkDirty();
 	SDK_Log("[IMGUI-DXGI] ResizeBuffers sc=%p %ux%u count=%u flags=0x%X mode=%s -- render state torn down\n",
 		(void*)pSwapChain, nWidth, nHeight, nBufferCount, nSwapChainFlags,
 		s_bDx12Mode ? "dx12" : "dx11");
@@ -1448,7 +1455,7 @@ static bool Input_WantGameplayLookCursor(void)
 void ResetInput()
 {
 	// g_pInputSystem is assigned before the engine singleton exists; re-resolve here.
-	// Clip to the game window while focused. Never ClipCursor(nullptr).
+	// Window confine only for look; a visible cursor may leave the window.
 	extern bool InputSystem_ResolveSingletonFromEngine();
 	const bool surfaceActive = ImguiSystem()->IsSurfaceActive();
 	const bool gameplayLook = !surfaceActive && Input_WantGameplayLookCursor();
@@ -1481,7 +1488,7 @@ void ResetInput()
 	if (!surfaceActive)
 	{
 		g_bBlockInput.exchange(false);
-		if (hWnd)
+		if (hWnd && gameplayLook)
 			Input_RestoreCursorClip(hWnd);
 
 		if (gameplayLook)

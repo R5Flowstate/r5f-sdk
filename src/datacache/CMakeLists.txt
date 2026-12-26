@@ -17,6 +17,15 @@ macro( add_datacache_lib LIB_NAME )
 		"${ENGINE_SOURCE_DIR}/public/datacache/imdlcache.h"
 	)
 
+	if( ${LIB_NAME} STREQUAL "datacache" )
+	add_sources( SOURCE_GROUP "Private"
+		"anim_s30_codec.cpp"
+		"anim_s30_codec.h"
+		"anim_s30_store.cpp"
+		"anim_s30_store.h"
+	)
+	endif()
+
 	if( ${LIB_NAME} STREQUAL "datacache_cl" )
 	add_sources( SOURCE_GROUP "Private"
 		"anim_desc.cpp"
@@ -35,7 +44,8 @@ macro( add_datacache_lib LIB_NAME )
 
 	if( ${LIB_NAME} STREQUAL "datacache_cl" )
 		target_compile_definitions( ${PROJECT_NAME} PRIVATE
-			"CLIENT_DLL"
+			"CLIENT_DLL"
+
 		)
 	endif()
 endmacro()

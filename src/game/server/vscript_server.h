@@ -187,11 +187,20 @@ inline bool (*v_Ray_t_InitStartEndMinsMaxsUp)(Ray_t* pRay, const Vector3D* pStar
 inline void (*v_sq_newstruct)(HSQUIRRELVM v, int nFields);
 inline void (*v_sq_setstructfield)(HSQUIRRELVM v, int nIndex);
 
-// CBaseEntity::EntityToWorldTransform: dirty-flag check @ +0x230 bit 0x800,
-// CalcAbsolutePosition, return m_rgflCoordinateFrame @ +0x450.
+// CBaseEntity::GetAbsOrigin: CalcAbsolutePosition when +0x230 bit 0x800 is set,
+// then returns m_vecAbsOrigin (+0x450).
 class CBaseEntity;
 struct matrix3x4_t;
-inline matrix3x4_t* (*v_CBaseEntity_EntityToWorldTransform)(CBaseEntity* pEnt);
+inline void* (*v_CBaseEntity_GetAbsOrigin)(CBaseEntity* pEnt);
+
+// m_rgflCoordinateFrame (+0x400), refreshed by the same CalcAbsolutePosition.
+inline const matrix3x4_t* CBaseEntity_EntityToWorld(CBaseEntity* const pEnt)
+{
+	if (!pEnt || !v_CBaseEntity_GetAbsOrigin)
+		return nullptr;
+	v_CBaseEntity_GetAbsOrigin(pEnt);
+	return reinterpret_cast<const matrix3x4_t*>(reinterpret_cast<uintptr_t>(pEnt) + 0x400);
+}
 
 // ScriptSetAimAssistAllowed. Unique via btr-bit-10 after the +0xD8 load.
 inline SQRESULT (*v_ScriptSetAimAssistAllowed)(HSQUIRRELVM v);
@@ -236,7 +245,7 @@ class VScriptServer : public IDetour
 		LogFunAdr("Ray_t::Init_StartEndMinsMaxsUp", v_Ray_t_InitStartEndMinsMaxsUp);
 		LogFunAdr("sq_newstruct", v_sq_newstruct);
 		LogFunAdr("sq_setstructfield", v_sq_setstructfield);
-		LogFunAdr("CBaseEntity::EntityToWorldTransform", v_CBaseEntity_EntityToWorldTransform);
+		LogFunAdr("CBaseEntity::GetAbsOrigin", v_CBaseEntity_GetAbsOrigin);
 		LogFunAdr("ScriptSetAimAssistAllowed", v_ScriptSetAimAssistAllowed);
 
 		LogFunAdr("Script_RegisterServerEntityClassFuncs", v_Script_RegisterServerEntityClassFuncs);
@@ -349,13 +358,13 @@ class VScriptServer : public IDetour
 			"45 8D 50 FE 41 FF C8 4D 03 D2 49 C1 E0 04")
 			.GetPtr(v_sq_setstructfield);
 
-		// CBaseEntity::EntityToWorldTransform. Dirty bit 0x800 at +0x230 + matrix
-		// at +0x450 pin the server entry.
+		// CBaseEntity::GetAbsOrigin. Dirty bit 0x800 at +0x230 + the +0x450 return
+		// pin the server entry.
 		Module_FindPattern(g_GameDll,
 			"40 53 48 83 EC 20 8B 81 30 02 00 00 48 8B D9 C1 E8 0B A8 01 74 12 "
 			"E8 ?? ?? ?? ?? 48 8D 83 50 04 00 00 48 83 C4 20 5B C3 "
 			"48 8D 81 50 04 00 00")
-			.GetPtr(v_CBaseEntity_EntityToWorldTransform);
+			.GetPtr(v_CBaseEntity_GetAbsOrigin);
 
 		Module_FindPattern(g_GameDll,
 			"40 53 48 83 EC 20 48 8D 54 24 38 48 8B D9 E8 ?? ?? ?? ?? 84 C0 74 ?? "

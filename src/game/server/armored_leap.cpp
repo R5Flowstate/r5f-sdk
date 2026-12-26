@@ -10,18 +10,26 @@
 //
 //=============================================================================//
 #include "core/stdafx.h"
+#include <atomic>
+#include "engine/server/server_bench.h"
 
 #include "tier1/cvar.h"
 #include "armored_leap.h"
+#include "pmove_sidefx_probe.h"
 #include "baseentity.h"
 #include "player.h"
 #include "trigger_cannon.h"
 #include "jumppad_parity.h"
 #include "player_stance.h"
 #include "jetdrive.h"
+#include "glide.h"
 #include "halfduck_zip_parity.h"
+#include "jump_rise_hold.h"
+#include "trigger_updraft.h"
 #include "game/shared/activity.h"
 #include "vscript_server.h"
+#include "vscript_server_natives.h"
+#include "script_error_guard.h"
 #include "game/shared/edict_dirty.h"
 #include "game/shared/sdk_entity_state.h"
 #include "game/shared/player_extend_sidecar.h"
@@ -42,8 +50,10 @@
 #include <cfloat>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 
-extern CGlobalVars* gpGlobals;
+#include "game/server/game_globals.h"
+#include "game/server/melee_lunge_probe.h"
 
 enum ArmoredLeapPhase_e
 {
@@ -182,6 +192,8 @@ struct ArmoredLeapState
 static SDKEntityMap<ArmoredLeapState> s_leapMap(ESide::Server, "armoredLeap.srv");
 // Players with a live phase; keeps the per-trace collision hook to one size test.
 static SDKEntityMap<uint8_t> s_leapActive(ESide::Server, "armoredLeap.active");
+// The same flag per edict for the movement trace filter, which can run off the game lock.
+static std::atomic<bool> s_leapActiveEdict[MAX_PLAYERS + 1];
 
 static void (*v_CGameMovement__PlayerMove)(void* ctx) = nullptr;
 static void (*v_CGameMovement__CategorizePosition)(void* ctx, bool bStayOnGround) = nullptr;
@@ -255,12 +267,8 @@ static inline float AL_Dist(const Vector3D& a, const Vector3D& b)
 // Column 0 of the entity-to-world transform.
 static Vector3D AL_Forward(void* pPlayer)
 {
-	if (v_CBaseEntity_EntityToWorldTransform)
-	{
-		if (const matrix3x4_t* const mat = v_CBaseEntity_EntityToWorldTransform(
-			reinterpret_cast<CBaseEntity*>(pPlayer)))
-			return Vector3D(mat->m_flMatVal[0][0], mat->m_flMatVal[1][0], mat->m_flMatVal[2][0]);
-	}
+	if (const matrix3x4_t* const mat = CBaseEntity_EntityToWorld(reinterpret_cast<CBaseEntity*>(pPlayer)))
+		return Vector3D(mat->m_flMatVal[0][0], mat->m_flMatVal[1][0], mat->m_flMatVal[2][0]);
 	return Vector3D(1.0f, 0.0f, 0.0f);
 }
 
@@ -314,6 +322,10 @@ static void AL_Mirror(void* pPlayer, const ArmoredLeapState& s)
 		s_leapActive[pPlayer] = 1;
 	else
 		s_leapActive.Erase(pPlayer);
+
+	const int nEdict = static_cast<int>(static_cast<const CPlayer*>(pPlayer)->GetEdict());
+	if (nEdict >= 1 && nEdict <= MAX_PLAYERS)
+		s_leapActiveEdict[nEdict].store(s.m_nPhase != AL_PHASE_NONE, std::memory_order_release);
 }
 
 // FindFunction allocates a handle per call; cache it per live VM.
@@ -350,7 +362,11 @@ static void AL_FirePhaseCallback(void* pPlayer, const int nNewPhase, const int n
 	args[0] = hPlayer;
 	args[1] = nNewPhase;
 	args[2] = nOldPhase;
-	if (g_pServerScript->ExecuteFunction(hFunc, args, 3, nullptr, nullptr) == SCRIPT_ERROR)
+	ScriptErrorGuard_s guard;
+	ScriptErrorGuard_Begin(guard);
+	const bool bStatusError = g_pServerScript->ExecuteFunction(hFunc, args, 3, nullptr, nullptr) == SCRIPT_ERROR;
+	const bool bPendingCleared = ScriptErrorGuard_End(guard);
+	if (bStatusError || bPendingCleared)
 		Warning(eDLL_T::SERVER, "[AL-PHASE] CodeCallback_ArmoredLeapPhaseChange SCRIPT_ERROR player=%p %d -> %d\n",
 			pPlayer, nOldPhase, nNewPhase);
 }
@@ -911,17 +927,23 @@ int ArmoredLeap_AnimActivity(const void* pPlayer)
 		"ACT_MP_ARMORED_LEAP_GROUND_DASH",
 		"ACT_MP_ARMORED_LEAP_GROUND_END",
 	};
+	// Animation updates run on job workers: the ids are filled before the generation is published.
 	static int s_nIds[AL_STATE_COUNT];
-	static int s_nGeneration = -1;
+	static std::atomic<int> s_nGeneration{ -1 };
+	static std::mutex s_idLock;
 	const int nGeneration = ActivityList_Generation();
-	if (nGeneration != s_nGeneration)
+	if (nGeneration != s_nGeneration.load(std::memory_order_acquire))
 	{
-		s_nGeneration = nGeneration;
-		for (int i = 0; i < AL_STATE_COUNT; ++i)
+		const std::lock_guard<std::mutex> lock(s_idLock);
+		if (nGeneration != s_nGeneration.load(std::memory_order_relaxed))
 		{
-			s_nIds[i] = s_pszActivities[i] ? FindActivityByName(s_pszActivities[i]) : -1;
-			if (s_pszActivities[i] && s_nIds[i] < 0)
-				Warning(eDLL_T::SERVER, "[AL-PHASE] %s is not registered -- that leap state keeps the default activity\n", s_pszActivities[i]);
+			for (int i = 0; i < AL_STATE_COUNT; ++i)
+			{
+				s_nIds[i] = s_pszActivities[i] ? FindActivityByName(s_pszActivities[i]) : -1;
+				if (s_pszActivities[i] && s_nIds[i] < 0)
+					Warning(eDLL_T::SERVER, "[AL-PHASE] %s is not registered -- that leap state keeps the default activity\n", s_pszActivities[i]);
+			}
+			s_nGeneration.store(nGeneration, std::memory_order_release);
 		}
 	}
 
@@ -983,8 +1005,45 @@ static void Hook_CGameMovement_CheckVelocity(void* ctx)
 	AL_Accel(ctx, s_moveFrame.flFrameTime);
 }
 
+static constexpr ptrdiff_t AL_OFF_TRAVERSAL_PROGRESS = 0x66EC; // m_traversalProgress
+static constexpr char AL_MOVETYPE_TRAVERSE = 12;
+
+static ConVar bridge_traversal_progress_decay("bridge_traversal_progress_decay", "1", FCVAR_RELEASE,
+	"Run the client's off-traverse decay of m_traversalProgress (one unit per second) "
+	"so a finished mantle does not hold 1.0 on the wire.");
+
+// The client's PlayerMove drains m_traversalProgress by the command's frametime
+// whenever the player is not traversing; without it every ack after a mantle
+// restores the held value and the replay drains it again.
+static void AL_DecayTraversalProgress(void* pPlayer)
+{
+	if (!pPlayer || !gpGlobals || !bridge_traversal_progress_decay.GetBool())
+		return;
+	if (AL_Field<char>(pPlayer, AL_OFF_MOVETYPE) == AL_MOVETYPE_TRAVERSE)
+		return;
+	float& flProgress = AL_Field<float>(pPlayer, AL_OFF_TRAVERSAL_PROGRESS);
+	if (flProgress <= 0.0f)
+		return;
+	flProgress = fmaxf(0.0f, flProgress - gpGlobals->frameTime);
+	MarkEntityEdictDirty(pPlayer);
+}
+
+static constexpr ptrdiff_t AL_OFF_BUTTONS_PRESSED = 0x60E0; // m_afButtonPressed
+static constexpr int AL_IN_SPEED = 0x8000;
+
+// S3 has no m_lastSprintPressTime; the client stamps curtime on every sprint
+// press (sticky-forward double-tap reads it), so the dedi does the same.
+static void AL_StampSprintPress(void* pPlayer)
+{
+	if (!pPlayer || !gpGlobals || !(AL_Field<int>(pPlayer, AL_OFF_BUTTONS_PRESSED) & AL_IN_SPEED))
+		return;
+	PlayerExtend_SetF32(pPlayer, offsetof(PlayerExtendWire, m_lastSprintPressTime), gpGlobals->curTime);
+	MarkEntityEdictDirty(pPlayer);
+}
+
 static void Hook_CGameMovement_PlayerMove(void* ctx)
 {
+	const CBenchScope bench(BENCH_MOVE);
 	if (ctx && armored_leap_disable_player_move_input.GetBool())
 	{
 		void* const pPlayer = *reinterpret_cast<void**>(AL_Bytes(ctx) + AL_CTX_OFF_PLAYER);
@@ -999,9 +1058,20 @@ static void Hook_CGameMovement_PlayerMove(void* ctx)
 			memset(mv + 0x84, 0, 12);
 		}
 	}
+	PMoveSideFx_Begin();
 	JumpPad_OnPlayerMoveBegin(ctx);
+	MeleeLunge_OnPlayerMoveBegin(ctx);
 	v_CGameMovement__PlayerMove(ctx);
+	MeleeLunge_OnPlayerMoveEnd(ctx);
 	JumpPad_OnPlayerMoveEnd(ctx);
+	if (ctx)
+	{
+		void* const pPlayer = *reinterpret_cast<void**>(AL_Bytes(ctx) + AL_CTX_OFF_PLAYER);
+		AL_DecayTraversalProgress(pPlayer);
+		AL_StampSprintPress(pPlayer);
+		Glide_PostMove(pPlayer);
+	}
+	PMoveSideFx_End();
 }
 
 void ArmoredLeap_BeforeDuck(void* ctx)
@@ -1045,7 +1115,10 @@ static void Hook_CGameMovement_CategorizePosition(void* ctx, bool bStayOnGround)
 {
 	void* const pPlayer = ctx ? *reinterpret_cast<void**>(AL_Bytes(ctx) + AL_CTX_OFF_PLAYER) : nullptr;
 	const int nPhase = AL_ActivePhase(pPlayer);
-	if (nPhase != AL_PHASE_PREP && nPhase != AL_PHASE_INTERRUPTED)
+	const bool bUpdraftAir = pPlayer && UpdraftBridge_CategorizeAirborneEnabled()
+		&& UpdraftBridge_IsInsideUpdraftTrigger(pPlayer);
+	if (nPhase != AL_PHASE_PREP && nPhase != AL_PHASE_INTERRUPTED
+		&& !JumpRiseHold_ShouldHold(ctx) && !bUpdraftAir)
 		return v_CGameMovement__CategorizePosition(ctx, bStayOnGround);
 
 	uint8_t& bAirborne = AL_Field<uint8_t>(pPlayer, AL_OFF_FORCEAIRBORNE);
@@ -1088,9 +1161,19 @@ static bool AL_EntityIsDeathBox(void* pEntity)
 }
 
 // A leaping player passes through other players and death boxes.
+static bool AL_IsActiveForTrace(const void* pPlayer)
+{
+	if (!pPlayer)
+		return false;
+	const int nEdict = static_cast<int>(static_cast<const CPlayer*>(pPlayer)->GetEdict());
+	return nEdict >= 1 && nEdict <= MAX_PLAYERS
+		&& s_leapActiveEdict[nEdict].load(std::memory_order_acquire)
+		&& !TitanGate_IsTitanPlayer(pPlayer);
+}
+
 static bool Hook_GameMovement_ShouldHitEntity(void* pMover, void* pHit)
 {
-	if (pHit && ArmoredLeap_IsActive(pMover) && (AL_EntityIsPlayer(pHit) || AL_EntityIsDeathBox(pHit)))
+	if (pHit && AL_IsActiveForTrace(pMover) && (AL_EntityIsPlayer(pHit) || AL_EntityIsDeathBox(pHit)))
 		return false;
 	return v_GameMovement_ShouldHitEntity(pMover, pHit);
 }
@@ -1101,8 +1184,13 @@ static bool Hook_GameMovement_ShouldHitEntity(void* pMover, void* pHit)
 static void* AL_ScriptPlayer(HSQUIRRELVM v)
 {
 	void* pEntity = nullptr;
-	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pEntity)))
+	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pEntity)) || !pEntity)
 		return nullptr;
+	if (!ServerScript_EntityIsPlayer(pEntity))
+	{
+		Warning(eDLL_T::SERVER, "[AL-PHASE] rejected non-player receiver\n");
+		return nullptr;
+	}
 	return pEntity;
 }
 
@@ -1433,6 +1521,8 @@ void ArmoredLeap_LevelShutdown(void)
 {
 	s_leapMap.Clear();
 	s_leapActive.Clear();
+	for (std::atomic<bool>& bActive : s_leapActiveEdict)
+		bActive.store(false, std::memory_order_relaxed);
 	s_hPhaseCallback = nullptr;
 	s_hPhaseCallbackVM = nullptr;
 	s_moveFrame = ArmoredLeapMoveFrame();

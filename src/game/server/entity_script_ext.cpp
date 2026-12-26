@@ -14,6 +14,7 @@
 #include "entitylist.h"
 #include "vscript_server.h"
 #include "trigger_cannon.h"
+#include "game/shared/dt_extend.h"
 #include "game/shared/edict_dirty.h"
 #include "game/shared/sdk_entity_state.h"
 #include "vscript/languages/squirrel_re/vsquirrel.h"
@@ -25,7 +26,7 @@
 #include <initializer_list>
 #include <utility>
 
-extern CGlobalVars* gpGlobals;
+#include "game/server/game_globals.h"
 
 // S21 SPF value; the dedi enum leaves bit 4 free and stores the flags unmasked.
 static constexpr int SPF_OBJECT_PLACEMENT_SPECIAL_IGNORE = 4;
@@ -134,9 +135,7 @@ Vector3D EntityScriptExt_AbsVelocityAtPoint(void* pEntity, const Vector3D& point
 		if (angVel.x != 0.0f || angVel.y != 0.0f || angVel.z != 0.0f)
 		{
 			TriggerPass_EnsureAbsOrigin(pCur);
-			const matrix3x4_t* const mat = v_CBaseEntity_EntityToWorldTransform
-				? v_CBaseEntity_EntityToWorldTransform(reinterpret_cast<CBaseEntity*>(pCur))
-				: nullptr;
+			const matrix3x4_t* const mat = CBaseEntity_EntityToWorld(reinterpret_cast<CBaseEntity*>(pCur));
 			const Vector3D& absAngles = pAccess->Diag_AbsRotation();
 
 			Vector3D offset;
@@ -226,8 +225,11 @@ static SQRESULT Script_Dissolve(HSQUIRRELVM v)
 static SQRESULT Script_SetLocalGravityStrength(HSQUIRRELVM v)
 {
 	void* const pPlayer = ESE_ScriptThis(v);
-	if (!pPlayer)
+	if (!pPlayer || !DTExtend_EntityHasSendTable(pPlayer, "DT_Player"))
+	{
+		Warning(eDLL_T::SERVER, "[LOCAL-GRAVITY] SetLocalGravityStrength refused: not a player\n");
 		return SQ_ERROR;
+	}
 	SQFloat flScale = 1.0f;
 	sq_getfloat(v, 2, &flScale);
 	if (!std::isfinite(flScale))
@@ -243,8 +245,11 @@ static SQRESULT Script_SetLocalGravityStrength(HSQUIRRELVM v)
 static SQRESULT Script_GetLocalGravityStrength(HSQUIRRELVM v)
 {
 	void* const pPlayer = ESE_ScriptThis(v);
-	if (!pPlayer)
+	if (!pPlayer || !DTExtend_EntityHasSendTable(pPlayer, "DT_Player"))
+	{
+		Warning(eDLL_T::SERVER, "[LOCAL-GRAVITY] GetLocalGravityStrength refused: not a player\n");
 		return SQ_ERROR;
+	}
 	const float flScale = *reinterpret_cast<const float*>(static_cast<uint8_t*>(pPlayer) + ESE_PLAYER_OFF_LOCALGRAVITY);
 	sq_pushfloat(v, flScale == 0.0f ? 1.0f : flScale);
 	SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
@@ -265,8 +270,11 @@ static void ESE_RemapSlotByte(int8_t* const pSlot, const int8_t a, const int8_t 
 static SQRESULT Script_SwapPrimaryWeaponsInSlots(HSQUIRRELVM v)
 {
 	void* const pPlayer = ESE_ScriptThis(v);
-	if (!pPlayer)
+	if (!pPlayer || !DTExtend_EntityHasSendTable(pPlayer, "DT_Player"))
+	{
+		Warning(eDLL_T::SERVER, "[WEAP-SWAP] SwapPrimaryWeaponsInSlots refused: not a player\n");
 		return SQ_ERROR;
+	}
 
 	SQInteger nSlotA = -1;
 	SQInteger nSlotB = -1;
@@ -314,8 +322,12 @@ static SQRESULT Script_SwapPrimaryWeaponsInSlots(HSQUIRRELVM v)
 static SQRESULT ESE_ChangeClassMod(HSQUIRRELVM v, const bool bAdd)
 {
 	void* const pPlayer = ESE_ScriptThis(v);
-	if (!pPlayer)
+	if (!pPlayer || !DTExtend_EntityHasSendTable(pPlayer, "DT_Player"))
+	{
+		Warning(eDLL_T::SERVER, "[CLASS-MOD] %s refused: not a player\n",
+			bAdd ? "AddPlayerClassMod" : "RemovePlayerClassMod");
 		return SQ_ERROR;
+	}
 
 	const SQChar* pszMod = nullptr;
 	if (SQ_FAILED(sq_getstring(v, 2, &pszMod)) || !pszMod || !pszMod[0])

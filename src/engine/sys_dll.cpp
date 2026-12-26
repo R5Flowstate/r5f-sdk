@@ -12,6 +12,13 @@
 #include "common/engine_launcher_api.h"
 #include "pluginsystem/pluginsystem.h"
 #include "pluginsystem/modsystem.h"
+#include "pluginsystem/pluginhost.h"
+#include "pluginsystem/engine_mod_host.h"
+#include "pluginsystem/engine_mod_hooks.h"
+#include "tier0/crashhandler.h"
+#include "thirdparty/detours/include/idetour.h"
+#include "game/shared/sdk_entity_state.h"
+#include "game/server/baseentity.h"
 #include "ebisusdk/EbisuSDK.h"
 #include "engine/cmodel_bsp.h"
 #include "engine/sys_engine.h"
@@ -26,6 +33,7 @@
 #include "engine/server/sv_main.h"
 #include "server/vengineserver_impl.h"
 #include "game/server/gameinterface.h"
+#include "game/server/entity_census.h"
 #endif // !CLIENT_DLL
 #ifndef DEDICATED
 #include "game/client/cliententitylist.h"
@@ -76,15 +84,111 @@ int CModAppSystemGroup::StaticMain(CModAppSystemGroup* pModAppSystemGroup)
 	return nRunResult;
 }
 
+#ifndef CLIENT_DLL
+static void* ServerEngineEntityResolve(uint32_t handle)
+{
+	return SDKEntityState_Resolve(SDKEntityHandle(handle), ESide::Server);
+}
+
+class EngineModClassNameAccess : public CBaseEntity
+{
+public:
+	using CBaseEntity::m_iClassname;
+};
+
+static int32_t ServerEngineEntityClassName(void* entity, char* out, uint32_t cap)
+{
+	if (!entity || !out || cap == 0)
+		return FLOWSTATE_ENGINE_BADARG;
+	const EngineModClassNameAccess* const pAccess = reinterpret_cast<const EngineModClassNameAccess*>(entity);
+	const char* const psz = STRING(pAccess->m_iClassname);
+	if (!psz || !psz[0])
+		return FLOWSTATE_ENGINE_NOTFOUND;
+	strncpy_s(out, cap, psz, _TRUNCATE);
+	return FLOWSTATE_ENGINE_OK;
+}
+
+extern void (*g_pfnNoteFunAdr)(const char* szFun, const void* pAdr);
+
+static void EngineMods_NoteName(const char* const szFun, const void* const pAdr)
+{
+	// After the attach pass the SDK holds a trampoline or the next hook, not the function.
+	EngineModHooks_NoteSdkFunction(szFun, Detour_ResolveTarget(const_cast<void*>(pAdr)));
+}
+
+static void EngineMods_CollectNames(void)
+{
+	g_pfnNoteFunAdr = &EngineMods_NoteName;
+	for (const IDetour* const pDetour : g_DetourVec)
+		pDetour->GetAdr();
+	g_pfnNoteFunAdr = nullptr;
+}
+
+static void EngineMods_LoadServer(void)
+{
+	if (PluginHost_HostRealm() != CAFE_REALM_SERVER)
+		return;
+	wchar_t rootW[1024] = {};
+	const DWORD n = GetModuleFileNameW(NULL, rootW, 1024);
+	if (!n || n >= 1024)
+		return;
+	wchar_t* slash = wcsrchr(rootW, L'\\');
+	if (!slash)
+		return;
+	slash[1] = 0;
+	EngineModHostOps_t ops;
+	ops.product = FLOWSTATE_ENGINE_PRODUCT_SERVER;
+	ops.exeTimestamp = g_GameDll.GetNTHeaders()->FileHeader.TimeDateStamp;
+	ops.sdkVersion = "r5flowstate-server";
+	ops.moduleBase = reinterpret_cast<void*>(g_GameDll.GetModuleBase());
+	ops.moduleSize = g_GameDll.GetModuleSize();
+	ops.entityResolve = &ServerEngineEntityResolve;
+	ops.entityClassName = &ServerEngineEntityClassName;
+	ops.installRoot = rootW;
+	EngineMods_SetOps(&ops);
+	EngineModHooks_SetNameSource(&EngineMods_CollectNames);
+	g_pfnEngineModGuard = &CrashHandler_GuardCall;
+	g_pfnCrashModLines = &EngineMods_CrashLinesFrames;
+	g_pfnCrashModSuspect = &EngineMods_CrashSuspect;
+	g_pfnCrashModded = &EngineMods_CrashModded;
+	std::vector<EngineModDir_t> dirs;
+	ModSystem()->LockModList();
+	FOR_EACH_VEC(ModSystem()->GetModList(), i)
+	{
+		const CModSystem::ModInstance_t* const pMod = ModSystem()->GetModList()[i];
+		if (!pMod || !pMod->IsEnabled())
+			continue;
+		std::string base = pMod->GetBasePath().String();
+		for (char& c : base)
+			if (c == '/')
+				c = '\\';
+		char full[2048];
+		char rootA[1024] = {};
+		WideCharToMultiByte(CP_ACP, 0, rootW, -1, rootA, 1024, NULL, NULL);
+		_snprintf_s(full, sizeof(full), _TRUNCATE, "%s%s", rootA, base.c_str());
+		EngineModDir_t e;
+		e.modId = pMod->id.String();
+		e.basePath = full;
+		dirs.push_back(e);
+	}
+	ModSystem()->UnlockModList();
+	EngineMods_Load(dirs.empty() ? nullptr : dirs.data(), static_cast<int>(dirs.size()));
+}
+
+#endif // !CLIENT_DLL
+
 //-----------------------------------------------------------------------------
 // Purpose: Initialize plugin system
 //-----------------------------------------------------------------------------
 static void PluginSystem_Init(CModAppSystemGroup* const pModAppSystemGroup)
 {
+	(void)pModAppSystemGroup;
 	PluginSystem()->Init();
-
-	CALL_PLUGIN_CALLBACKS(PluginSystem()->GetCreateCallbacks(), pModAppSystemGroup);
 	ModSystem()->Init();
+	ModSystem()->SetInitDone();
+#ifndef CLIENT_DLL
+	EngineMods_LoadServer();
+#endif // !CLIENT_DLL
 }
 
 //-----------------------------------------------------------------------------
@@ -92,9 +196,8 @@ static void PluginSystem_Init(CModAppSystemGroup* const pModAppSystemGroup)
 //-----------------------------------------------------------------------------
 static void PluginSystem_Shutdown(CModAppSystemGroup* const pModAppSystemGroup)
 {
+	(void)pModAppSystemGroup;
 	ModSystem()->Shutdown();
-	CALL_PLUGIN_CALLBACKS(PluginSystem()->GetDestroyCallbacks(), pModAppSystemGroup);
-
 	PluginSystem()->Shutdown();
 }
 
@@ -113,7 +216,6 @@ bool CModAppSystemGroup::StaticCreate(CModAppSystemGroup* pModAppSystemGroup)
 	EXPOSE_INTERFACE_FN((InstantiateInterfaceFn)FileSystem, CFileSystem_Stdio, FILESYSTEM_INTERFACE_VERSION);
 	EXPOSE_INTERFACE_FN((InstantiateInterfaceFn)KeyValuesSystem, CKeyValuesSystem, KEYVALUESSYSTEM_INTERFACE_VERSION);
 	EXPOSE_INTERFACE_FN((InstantiateInterfaceFn)SquirrelVMBridge, CSquirrelVMBridge, SQUIRRELVM_BRIDGE_INTERFACE_VERSION);
-	EXPOSE_INTERFACE_FN((InstantiateInterfaceFn)PluginSystem, CPluginSystem, INTERFACEVERSION_PLUGINSYSTEM);
 
 	PluginSystem_Init(pModAppSystemGroup);
 
@@ -171,6 +273,11 @@ int HSys_Error_Internal(char* fmt, va_list args)
 		shouldNewline = buffer[nLen - 1] != '\n';
 
 	Error(eDLL_T::ENGINE, NO_ERROR, shouldNewline ? "%s\n" : "%s", buffer);
+
+#ifndef CLIENT_DLL
+	if (strstr(buffer, "CreateEdict failed"))
+		EntityCensus_LogClasses(40);
+#endif // !CLIENT_DLL
 
 	///////////////////////////////////////////////////////////////////////////
 	return Sys_Error_Internal(fmt, args);

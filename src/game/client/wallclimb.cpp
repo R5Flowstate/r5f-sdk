@@ -26,7 +26,7 @@ static constexpr uint32_t WC_RVA_WALLRUN = 0x1831738;
 static constexpr uint32_t WC_RVA_ACCV = 0x182BA18;
 static constexpr uint32_t WC_RVA_MAXV = 0x1726618;
 static constexpr uint32_t WC_RVA_DIST = 0x1721D18;
-static constexpr uint32_t WC_SETTINGS_OFF_CAP = 0x100000u;
+static constexpr uint32_t WC_SETTINGS_OFF_CAP = 0x10000u;
 
 static ConVar bridge_wallclimb_tap("bridge_wallclimb_tap", "0", FCVAR_DEVELOPMENTONLY,
 	"[WALLCLIMB] attach/detach + every 8th on-wall FullWalkMove dump. Join on cmd=.");
@@ -54,7 +54,7 @@ static int WallClimb_ReadByte(const uint8_t* const pSettings, const uint32_t nOf
 
 static float WallClimb_ReadFloat(const uint8_t* const pSettings, const uint32_t nOff)
 {
-	if (!pSettings || nOff + 4 > WC_SETTINGS_OFF_CAP)
+	if (!pSettings || nOff >= WC_SETTINGS_OFF_CAP || nOff + 4 > WC_SETTINGS_OFF_CAP)
 		return -1.0f;
 	return *reinterpret_cast<const float*>(pSettings + nOff);
 }

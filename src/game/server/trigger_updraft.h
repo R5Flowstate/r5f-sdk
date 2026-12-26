@@ -54,8 +54,12 @@ bool UpdraftBridge_IsSkydiveFromUpdraft(const void* pPlayer);
 bool UpdraftBridge_IsSkydivingOutUpdraftTrigger(const void* pPlayer);
 
 // Per-tick pass. Called from Hook_JumpPad_ApplyLaunchPass after
-// TriggerGravity_ApplyPass.
+// TriggerGravity_ApplyPass. No-op for movement math while the AirMove slot is on.
 void UpdraftBridge_ApplyPass(void* pCtx);
+
+// AirMove publish -- tapstrafe's AirMove hook is the sole owner of that detour.
+void UpdraftBridge_AirMoveBegin(void* pCtx, float flFrameTime);
+void UpdraftBridge_AirMoveEnd(void);
 
 // Read by the dt_extend value proxies. Returns false when this player has no
 // slot or the wire lever is off; the caller then emits zeros, which IS the
@@ -70,6 +74,10 @@ bool UpdraftBridge_DiagEnabled(void);
 bool UpdraftBridge_SkydiveHandoffEnabled(void);
 // bridge_updraft_anticipate_latch -- hold landing pose for updraft dives.
 bool UpdraftBridge_AnticipateLatchEnabled(void);
+// bridge_updraft_categorize_airborne -- CategorizePosition force-airborne while inside.
+bool UpdraftBridge_CategorizeAirborneEnabled(void);
+// bridge_updraft_diag interval (0 = off).
+int  UpdraftBridge_DiagRate(void);
 
 // Standing pose speed for the FALLING horizontal bleed -- reads the player's
 // own settings block through the engine accessor. 0 when unresolved.
@@ -91,9 +99,10 @@ bool UpdraftBridge_IsStalled(const void* pPlayer, float flNow);
 // slot -- the caller must then leave the velocity alone rather than lift by 0.
 bool UpdraftBridge_GetLiftParams(const void* pPlayer, float* pflSpeed, float* pflAccel);
 
-// A dive started while the player is still inside the column. Latches the
-// from-updraft flag the S21 client's own skydive entry sets, and probes the mod once.
+// Probe fissure_updraft once per dive and cache it. One report per level.
 void UpdraftBridge_OnSkydiveStartedFromUpdraft(void* pPlayer);
+// Writes m_skydiveFromUpdraft. Creates the map slot only when bFromUpdraft is true.
+void UpdraftBridge_SetSkydiveFromUpdraft(void* pPlayer, bool bFromUpdraft);
 
 // True while the player holds the updraft class mod. Probed once per dive --
 // the engine accessor warns on an undefined mod name, so it is never per-command.
@@ -118,8 +127,8 @@ class VTriggerUpdraftBridge : public IDetour
 	virtual void GetFun(void) const;
 	virtual void GetVar(void) const { }
 	virtual void GetCon(void) const { }
-	// Touch path still rides VTriggerStartTouchDedupe; the movement pass still
-	// rides VJumpPadParity. This class owns the half-gravity gate.
+	// Touch path still rides VTriggerStartTouchDedupe. This class owns the
+	// half-gravity gate and AvoidPushawayProps.
 	virtual void Detour(const bool bAttach) const;
 };
 ///////////////////////////////////////////////////////////////////////////////

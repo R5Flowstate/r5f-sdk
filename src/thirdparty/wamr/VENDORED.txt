@@ -1,0 +1,4 @@
+WAMR-2.4.5
+source: https://github.com/bytecodealliance/wasm-micro-runtime/archive/refs/tags/WAMR-2.4.5.tar.gz
+tarball sha256: 1ab09d51099f276ca4a1d6629f6b589aab2bd0caa01445e05031a4bed22c199b
+subset: LICENSE ATTRIBUTIONS.md build-scripts core/{config.h,version.h} core/iwasm/{include,common,interpreter,aot} core/shared/{utils,mem-alloc,platform/{include,common,windows}}

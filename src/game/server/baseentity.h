@@ -516,6 +516,8 @@ public:
 	inline void            Diag_SetMaxSpeed(float v) { m_flMaxspeed = v; }
 	inline float           Diag_Friction(void)    const { return m_flFriction; }
 	inline const Vector3D& Diag_BaseVel(void)     const { return m_vecBaseVelocity; }
+	inline int             Diag_Health(void)      const { return m_iHealth; }
+	inline int             Diag_MaxHealth(void)   const { return m_iMaxHealth; }
 
 	// Collision-watch accessors ([COLL-WATCH]). The trace hull (OBB collision
 	// bounds the movement hull-sweep uses) and the ground entity the player is

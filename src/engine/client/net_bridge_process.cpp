@@ -6,7 +6,10 @@
 #include "core/stdafx.h"
 #include "engine/client/net_observer.h"
 #include "engine/client/net_bridge_internal.h"
-#include "engine/client/net_bridge_skip.h"
+#include "engine/client/listen_host.h"
+#include "engine/sendtable_account.h"
+#include "engine/shared/msg_skip.h"
+#include "engine/client/net_bridge_scripttext.h"
 #include "core/bridge_stats.h"
 #include "engine/client/bridge_join_auth.h"
 #include "engine/client/bridge_connect_password.h"
@@ -33,6 +36,9 @@
 #include "public/globalvars_base.h"
 
 #include <mutex>
+#include <string>
+#include <vector>
+#include <unordered_map>
 #include "tier1/cvar.h"
 #include "rtech/playlists/playlists.h"
 
@@ -42,8 +48,8 @@
 #include "game/client/c_baseentity.h"
 #include "game/client/mantle_boost.h"
 #if defined(SDK_WIP)
-#include "game/client/portal/portal_teleport.h"
-#include "game/shared/portal/portal_shared.h"
+#include "slop/portal/client/portal_teleport.h"
+#include "slop/portal/shared/portal_shared.h"
 #else
 // Matches portal_shared.h; the frame is still recognized and dropped.
 static constexpr uint32_t BRIDGE_S2C_PORTALLED_MAGIC = 0x504F5254u;
@@ -147,6 +153,13 @@ static void Bridge_RecordSkipTransfer(int s3cmd, int64_t bitsLeft)
 		total, totalBits / 8, detail);
 }
 static bool        s_dumpClassInventoryAfterClassInfo = false;
+
+// The native class install indexes m_pServerClasses with a signed id checked only against an
+// upper bound, and its reinstall branch has no per-write bound.
+static ConVar bridge_classinfo_index_guard("bridge_classinfo_index_guard", "1",
+	FCVAR_RELEASE | FCVAR_CLIENTDLL,
+	"1 = reject a ClassInfo message whose any class index is outside [0,count) before the native "
+	"install writes m_pServerClasses with it (default). 0 = off.");
 // One in-flight split per slot; a fragment lost on the wire must never pin
 // the reassembler to its request while every later split gets skipped.
 static SplitPacket s_splitSlots[4];
@@ -161,6 +174,88 @@ void S21Bridge_ResetSplitReassembly(void)
 static constexpr int S3_NETMSG_TYPE_MAX = 127;
 static void S21Bridge_CIDiag_WalkAndStubPatch(void);
 static void S21Bridge_CIDiag_WriteEmergencyDump(const char* tag, EXCEPTION_POINTERS* ep);
+
+// Validate every class id in a parsed (post-ReadFromBuffer) ClassInfo message before the native
+// Process installs it into m_pServerClasses. Returns true = safe to process, false = reject.
+// Message layout:
+//   handler   = *(void**)(netMsg + 24)                          (also used at the Process fail log)
+//   reinstall = handler && *(u64*)(handler + 1080 /*m_pServerClasses*/) != 0
+//   count     = reinstall ? *(int*)(netMsg + 72) : *(int*)(netMsg + 48)
+//   classArr  = *(void**)(netMsg + 40), 516-byte stride, class id = *(int*)entry
+// SEH-wrapped: a layout mismatch must not block a legitimate join, so fail OPEN on an unreadable
+// walk (the native's own upper guard + the Process SEH wrapper still apply) and fail CLOSED only
+// on a class id we positively read as out of range.
+static bool S21Bridge_ClassInfoIndicesOk(void* const netMsg)
+{
+	if (!bridge_classinfo_index_guard.GetBool() || !netMsg)
+		return true;
+	bool ok = true;
+	__try
+	{
+		const uintptr_t m = reinterpret_cast<uintptr_t>(netMsg);
+		void* const handler = *reinterpret_cast<void**>(m + 24);
+		const bool reinstall = handler &&
+			*reinterpret_cast<uint64_t*>(reinterpret_cast<uintptr_t>(handler) + 1080) != 0;
+		const int count = *reinterpret_cast<int*>(m + (reinstall ? 72 : 48));
+		const uintptr_t classArr = *reinterpret_cast<uintptr_t*>(m + 40);
+		// A count outside the sane server-class range (or a null array with a positive count) is
+		// itself hostile -- reject rather than let the native alloc/loop on it.
+		if (count < 0 || count > 0x4000 || (count > 0 && !classArr))
+		{
+			ok = false;
+		}
+		else
+		{
+			for (int i = 0; i < count; ++i)
+			{
+				const int classId = *reinterpret_cast<int*>(classArr + static_cast<uintptr_t>(i) * 516);
+				if (classId < 0 || classId >= count)
+				{
+					ok = false;
+					break;
+				}
+			}
+		}
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER)
+	{
+		ok = true; // layout mismatch -- do not block a legitimate join
+	}
+	return ok;
+}
+
+// The class-info build flattens one class root into fixed accumulators with no bound:
+// 2047 props per array and 512 exclude triples. Measure the same totals on the wire set
+// so a transfer that would overrun them is refused here instead of in the native frame.
+static ConVar bridge_sendtable_accum_guard("bridge_sendtable_accum_guard", "1",
+	FCVAR_RELEASE | FCVAR_CLIENTDLL,
+	"1 = reject a SendTable set whose per-class-root flatten or exclude total would exceed "
+	"the engine's fixed accumulators (default). 0 = off.");
+
+static CSendTableAccount s_stAccount;
+
+void S21Bridge_SendTableAccReset(void)
+{
+	s_stAccount.Reset();
+}
+
+static bool S21Bridge_SendTableAccFits(const char* pszTag)
+{
+	// Tables from this client's own in-process server are not hostile input.
+	if (!bridge_sendtable_accum_guard.GetBool() || ListenHost_IsOwnConnection())
+		return true;
+
+	CSendTableAccount::Report_t report;
+	const CSendTableAccount::Result_t eResult = s_stAccount.Measure(report);
+	if (eResult == CSendTableAccount::RESULT_OK)
+		return true;
+
+	Warning(eDLL_T::ENGINE,
+		"[BRIDGE-ST:%s] table '%s' %s (leaf=%d datatable=%d exclude=%d) -- refusing\n",
+		pszTag, report.table.c_str(), CSendTableAccount::ResultName(eResult),
+		report.nLeaf, report.nDatatable, report.nExclude);
+	return false;
+}
 
 // Structural SendTable verdict shared with the signon pre-scan, evaluated at
 // the point of use. Pure cursor over [nDataStart, nDataEnd): enforces every
@@ -190,7 +285,7 @@ static bool S21Bridge_ValidateSendTableBody(const uint8_t* pData, int nTotalBits
 	{
 		if (pos + 8 > nDataEnd)
 			return FailInjectTable(sTag, tbl, "unterminated table name");
-		const uint32_t ch = S21Bridge_Skip_PeekUBits(pData, nTotalBits, pos, 8);
+		const uint32_t ch = BridgeSkip_PeekUBits(pData, nTotalBits, pos, 8);
 		pos += 8;
 		tbl[i] = (char)ch;
 		if (ch == 0)
@@ -203,25 +298,28 @@ static bool S21Bridge_ValidateSendTableBody(const uint8_t* pData, int nTotalBits
 		return FailInjectTable(sTag, tbl, "unterminated table name");
 	if (pos + 10 > nDataEnd)
 		return FailInjectTable(sTag, tbl, "truncated nProps");
-	const uint32_t nProps = S21Bridge_Skip_PeekUBits(pData, nTotalBits, pos, 10);
+	const uint32_t nProps = BridgeSkip_PeekUBits(pData, nTotalBits, pos, 10);
 	pos += 10;
 	if (nProps > 1023)
 		return FailInjectTable(sTag, tbl, "nProps");
+	SendTableBody_t accBody;
 	for (uint32_t pi = 0; pi < nProps; pi++)
 	{
 		if (pos + 5 > nDataEnd)
 			return FailInjectTable(sTag, tbl, "truncated prop type");
-		const uint32_t pType = S21Bridge_Skip_PeekUBits(pData, nTotalBits, pos, 5);
+		const uint32_t pType = BridgeSkip_PeekUBits(pData, nTotalBits, pos, 5);
 		pos += 5;
 		if (pType >= 11)
 			return FailInjectTable(sTag, tbl, "prop type");
+		char propName[256] = {};
 		bool pNameTerm = false;
 		for (int i = 0; i < 256; i++)
 		{
 			if (pos + 8 > nDataEnd)
 				return FailInjectTable(sTag, tbl, "unterminated prop name");
-			const uint32_t ch = S21Bridge_Skip_PeekUBits(pData, nTotalBits, pos, 8);
+			const uint32_t ch = BridgeSkip_PeekUBits(pData, nTotalBits, pos, 8);
 			pos += 8;
+			propName[i] = (char)ch;
 			if (ch == 0)
 			{
 				pNameTerm = true;
@@ -232,17 +330,19 @@ static bool S21Bridge_ValidateSendTableBody(const uint8_t* pData, int nTotalBits
 			return FailInjectTable(sTag, tbl, "unterminated prop name");
 		if (pos + 16 + 8 > nDataEnd)
 			return FailInjectTable(sTag, tbl, "truncated prop flags");
-		const uint32_t pFlags = S21Bridge_Skip_PeekUBits(pData, nTotalBits, pos, 16);
+		const uint32_t pFlags = BridgeSkip_PeekUBits(pData, nTotalBits, pos, 16);
 		pos += 16 + 8;
 		if (pType == 10 || (pFlags & 0x40))
 		{
+			char dtName[256] = {};
 			bool dtTerm = false;
 			for (int i = 0; i < 256; i++)
 			{
 				if (pos + 8 > nDataEnd)
 					return FailInjectTable(sTag, tbl, "unterminated datatable name");
-				const uint32_t ch = S21Bridge_Skip_PeekUBits(pData, nTotalBits, pos, 8);
+				const uint32_t ch = BridgeSkip_PeekUBits(pData, nTotalBits, pos, 8);
 				pos += 8;
+				dtName[i] = (char)ch;
 				if (ch == 0)
 				{
 					dtTerm = true;
@@ -251,6 +351,7 @@ static bool S21Bridge_ValidateSendTableBody(const uint8_t* pData, int nTotalBits
 			}
 			if (!dtTerm)
 				return FailInjectTable(sTag, tbl, "unterminated datatable name");
+			accBody.AddProp(pType, pFlags, propName, dtName);
 		}
 		else if (pType == 5)
 		{
@@ -264,7 +365,12 @@ static bool S21Bridge_ValidateSendTableBody(const uint8_t* pData, int nTotalBits
 				return FailInjectTable(sTag, tbl, "truncated prop fields");
 			pos += 32 + 32 + 7;
 		}
+
+		if (pType != 10 && !(pFlags & 0x40))
+			accBody.AddProp(pType, pFlags, propName, nullptr);
 	}
+	if (bridge_sendtable_accum_guard.GetBool())
+		s_stAccount.Record(tbl, std::move(accBody));
 	return true;
 }
 
@@ -288,6 +394,7 @@ static bool S21Bridge_IsValidatorSkipType(uint32_t msgType)
 	case 12:
 	case 13:
 	case 16:
+	case 17:
 	case 22:
 	case 23:
 	case 24:
@@ -400,15 +507,15 @@ bool S21Bridge_PreprocessSendTablesInBuffer(uint8_t* data, int dataSize, const c
 	};
 
 	auto skipCappedString = [&](int maxLen) -> bool {
-		return S21Bridge_Skip_CappedString(data, totalBits, bitPos, maxLen);
+		return BridgeSkip_CappedString(data, totalBits, bitPos, maxLen);
 	};
 
 	auto skipCappedStringStrict = [&](int maxLen) -> bool {
-		return S21Bridge_Skip_CappedStringStrict(data, totalBits, bitPos, maxLen);
+		return BridgeSkip_CappedStringStrict(data, totalBits, bitPos, maxLen);
 	};
 
 	auto skipNonSendTable = [&](uint32_t msgType) -> bool {
-		return S21Bridge_SkipNonSendTable(data, totalBits, bitPos, msgType);
+		return BridgeSkip_NonSendTable(data, totalBits, bitPos, msgType);
 	};
 
 	int skippedNonST = 0;
@@ -857,6 +964,8 @@ static void S21Bridge_LerpDepth_OnCurrentTick(uint32_t curTick)
 static ConVar bridge_s2c_scriptremote_rate_max("bridge_s2c_scriptremote_rate_max", "600", FCVAR_RELEASE,
 	"[SEC] Max S2C ScriptRemote injects accepted per wall-second (native ~600 queue parity). "
 	"0 = unlimited (lab only). Fail closed when exceeded.");
+static ConVar bridge_s2c_scripttext_rate_max("bridge_s2c_scripttext_rate_max", "4000", FCVAR_RELEASE,
+	"[SEC] Max SDK text lines (" BRIDGE_S2C_SCRIPTTEXT_FN ") accepted per wall-second. 0 = unlimited (lab only).");
 // Optional explicit name allowlist. Empty = registered-local-entry only (default, product).
 static ConVar bridge_s2c_scriptremote_allow("bridge_s2c_scriptremote_allow", "", FCVAR_RELEASE,
 	"[SEC] Extra comma-separated S2C ScriptRemote name allowlist. Empty = registered "
@@ -1322,6 +1431,10 @@ static void S21Bridge_HandshakeTick()
         S21Bridge_OnConnAccept(pszMap, "");
         return;
     }
+
+    // Network half already sent. The queued 0x4A still has to reach the engine half.
+    if (s_hsStage == BridgeHsStage::ConnectSent && s_connAcceptDone)
+        return;
 
     SDK_Log("[NET-OBS] HANDSHAKE: stage %d timed out, resetting\n", (int)s_hsStage);
 
@@ -2196,9 +2309,63 @@ static BridgeS2CDeferred_t   s_s2cDefer[BRIDGE_S2C_DEFER_MAX];
 static std::atomic<uint32_t> s_s2cDeferHead{ 0 };   // next entry to consider running
 static std::atomic<uint32_t> s_s2cDeferTail{ 0 };   // next slot to fill
 
-// Signed backwards jump of this many snapshot ticks means the client tick
-// space restarted (changelevel); every held stamp is unreachable.
-static constexpr int32_t kS2CTickRestartBackJump = 64;
+static constexpr int BRIDGE_CHAT_DEFER_MAX = 64;
+
+struct BridgeChatDeferred_t
+{
+	int nBytes;
+	uint8_t data[kChatBuilderMaxWireBytes];
+};
+
+static BridgeChatDeferred_t s_chatDefer[BRIDGE_CHAT_DEFER_MAX];
+static std::atomic<uint32_t> s_chatDeferHead{ 0 };
+static std::atomic<uint32_t> s_chatDeferTail{ 0 };
+
+static void S21Bridge_QueueChatBuilder(const uint8_t* const pData, const int nBytes)
+{
+	if (!pData || nBytes < kChatBuilderStreamHeaderBytes || nBytes > kChatBuilderMaxWireBytes)
+		return;
+
+	const uint32_t tail = s_chatDeferTail.load(std::memory_order_relaxed);
+	const uint32_t head = s_chatDeferHead.load(std::memory_order_acquire);
+	if ((tail - head) >= static_cast<uint32_t>(BRIDGE_CHAT_DEFER_MAX))
+	{
+		Warning(eDLL_T::CLIENT, "[CHATBUILDER] hold queue full -- drop\n");
+		return;
+	}
+
+	BridgeChatDeferred_t& slot = s_chatDefer[tail % BRIDGE_CHAT_DEFER_MAX];
+	slot.nBytes = nBytes;
+	memcpy(slot.data, pData, static_cast<size_t>(nBytes));
+	s_chatDeferTail.store(tail + 1, std::memory_order_release);
+}
+
+static void S21Bridge_DrainChatBuilder(void)
+{
+	for (;;)
+	{
+		const uint32_t tail = s_chatDeferTail.load(std::memory_order_acquire);
+		const uint32_t head = s_chatDeferHead.load(std::memory_order_relaxed);
+		if (head == tail)
+			break;
+
+		const BridgeChatDeferred_t slot = s_chatDefer[head % BRIDGE_CHAT_DEFER_MAX];
+		s_chatDeferHead.store(head + 1, std::memory_order_release);
+		ChatBuilder_ApplyS2CPayload(slot.data, slot.nBytes);
+	}
+}
+
+// A signed backwards jump this long means the client tick space restarted
+// (changelevel); every held stamp is unreachable.
+static constexpr float kS2CTickRestartBackJumpSec = 3.2f;
+// Farther ahead than this, a stamp can never become due inside a level.
+static constexpr int32_t kS2CTickAheadMax = 256;
+
+static int32_t S21Bridge_S2CTickRestartBackJump(void)
+{
+	const float flInterval = S21Bridge_IntervalPerTick();
+	return static_cast<int32_t>(kS2CTickRestartBackJumpSec / (flInterval > 0.0f ? flInterval : 0.05f));
+}
 static uint32_t s_s2cLastDrainTick = 0;
 
 // Defined with the drain below -- the parse path must know whether anything will
@@ -2297,6 +2464,32 @@ static bool S21Bridge_S2CRateAllow(const char* name, uint32_t nameLen)
 		if (++s_rateDropLog <= 8 || (s_rateDropLog % 200) == 0)
 			Warning(eDLL_T::ENGINE, "[SEC][BRIDGE-S2C-SR] rate budget exceeded (%d/s) -- drop '%.*s'\n",
 				maxPerSec, (int)nameLen, name);
+		return false;
+	}
+	++s_winCount;
+	return true;
+}
+
+// [SEC] Budget for SDK text lines (catalog/stat pages), separate from game remotes.
+static bool S21Bridge_S2CTextRateAllow(void)
+{
+	const int maxPerSec = bridge_s2c_scripttext_rate_max.GetInt();
+	if (maxPerSec <= 0)
+		return true;
+
+	const ULONGLONG nowMs = GetTickCount64();
+	static ULONGLONG s_winStartMs = 0;
+	static int s_winCount = 0;
+	if (s_winStartMs == 0 || (nowMs - s_winStartMs) >= 1000ull)
+	{
+		s_winStartMs = nowMs;
+		s_winCount = 0;
+	}
+	if (s_winCount >= maxPerSec)
+	{
+		static uint32_t s_dropLog = 0;
+		if (++s_dropLog <= 8 || (s_dropLog % 200) == 0)
+			Warning(eDLL_T::ENGINE, "[SEC][BRIDGE-S2C-TEXT] rate budget exceeded (%d/s) -- drop\n", maxPerSec);
 		return false;
 	}
 	++s_winCount;
@@ -2512,47 +2705,23 @@ static void S21Bridge_SRFuncCache_DropDeadVM(CSquirrelVM* vm, HSQUIRRELVM hNow)
 	s_srFnCacheCount = kept;
 }
 
-static void S21Bridge_InjectScriptRemote(const char* name, uint32_t nameLen, uint8_t isUI,
+// [SEC] Wire args must match the name's local registration: argc, types, ranges.
+static bool S21Bridge_SR_MatchesRegistration(const char* name, uint32_t nameLen,
 	uint32_t argCount, const BridgeS2CScriptRemoteArg* args)
 {
-	static bool s_announced = false;
-	if (!s_announced)
-	{
-		s_announced = true;
-		Warning(eDLL_T::ENGINE, "[BRIDGE-S2C-SR] injector active (first call) -- name-carried "
-			"S->C ScriptRemote via CSquirrelVM::ExecuteFunction (bridge_s2c_scriptremote)\n");
-	}
-
-	// [SEC] Fail closed: denylist + optional extra allowlist, then registered+schema.
-	// Wire isUI does not pick the VM -- only compiled UI-allowlisted names do.
-	if (!S21Bridge_S2CAllowlistOk(name, nameLen))
-		return;
-	isUI = S21Bridge_S2CResolveIsUI(name, nameLen, isUI);
-
-	// Lazily resolve C_BaseEntity::GetScriptInstance; the SDK header still uses a stale dedi pattern.
-	if (!v_C_BaseEntity__GetScriptInstance)
-	{
-		Module_FindPattern(g_GameDll,
-			"48 89 5C 24 ?? 57 48 83 EC ?? 80 B9 ?? ?? ?? ?? ?? 48 8B F9 75 ?? 48 8B 01 FF 90 ?? ?? ?? ??")
-			.GetPtr(v_C_BaseEntity__GetScriptInstance);
-		if (v_C_BaseEntity__GetScriptInstance)
-			Warning(eDLL_T::ENGINE, "[BRIDGE-S2C-SR] resolved C_BaseEntity::GetScriptInstance @ %p (S21) -- entity args live\n",
-				reinterpret_cast<void*>(v_C_BaseEntity__GetScriptInstance));
-	}
-
 	void*    matchScriptHook = nullptr;
 	uint32_t matchParamCount = 0;
 	uint32_t matchArgSize = 0;
 	uint8_t  matchArgData[256] = {};
 	if (!S21Bridge_SR_ResolveLocalEntry(name, nameLen, &matchScriptHook, &matchParamCount, matchArgData, &matchArgSize))
-		return;
+		return false;
 
 	// [SEC] Schema/argc: wire argc must match registered param count (fail closed).
 	if (argCount != matchParamCount)
 	{
 		Warning(eDLL_T::ENGINE, "[SEC][BRIDGE-S2C-SR] arg count mismatch for '%.*s': wire=%u native=%u -- drop\n",
 			(int)nameLen, name, argCount, matchParamCount);
-		return;
+		return false;
 	}
 
 	uint8_t nativeTypes[16] = {};
@@ -2562,7 +2731,7 @@ static void S21Bridge_InjectScriptRemote(const char* name, uint32_t nameLen, uin
 		Warning(eDLL_T::ENGINE,
 			"[SEC][BRIDGE-S2C-SR] native arg schema unreadable for '%.*s' (argSize=%u argc=%u) -- drop\n",
 			(int)nameLen, name, matchArgSize, matchParamCount);
-		return;
+		return false;
 	}
 
 	for (uint32_t i = 0; i < argCount; ++i)
@@ -2572,7 +2741,7 @@ static void S21Bridge_InjectScriptRemote(const char* name, uint32_t nameLen, uin
 			Warning(eDLL_T::ENGINE,
 				"[SEC][BRIDGE-S2C-SR] arg type mismatch for '%.*s': arg[%u] wire=0x%02X native=0x%02X -- drop\n",
 				(int)nameLen, name, i, args[i].typeTag, nativeTypes[i]);
-			return;
+			return false;
 		}
 
 		const BridgeS2CScriptRemoteArg& a = args[i];
@@ -2606,9 +2775,70 @@ static void S21Bridge_InjectScriptRemote(const char* name, uint32_t nameLen, uin
 		{
 			Warning(eDLL_T::ENGINE, "[SEC][BRIDGE-S2C-SR] arg %u out of range for '%.*s' -- drop\n",
 				i, (int)nameLen, name);
-			return;
+			return false;
 		}
 	}
+	return true;
+}
+
+// [SEC] The SDK text callback has no registration; its schema is fixed: client VM,
+// (int >= 0, printable string).
+static bool S21Bridge_SR_IsScriptText(const char* name, uint32_t nameLen)
+{
+	return S21Bridge_ScriptTextIsName(name, nameLen);
+}
+
+static bool S21Bridge_SR_ScriptTextOk(uint8_t isUI, uint32_t argCount, const BridgeS2CScriptRemoteArg* args)
+{
+	if (isUI || argCount != 2
+		|| !S21Bridge_ScriptTextFieldsOk(args[0].typeTag, args[0].i, args[1].typeTag))
+	{
+		Warning(eDLL_T::ENGINE, "[SEC][BRIDGE-S2C-TEXT] bad schema (ui=%u argc=%u) -- drop\n", isUI, argCount);
+		return false;
+	}
+	if (!S21Bridge_ScriptTextPrintable(args[1].strBuf, args[1].strLen))
+	{
+		Warning(eDLL_T::ENGINE, "[SEC][BRIDGE-S2C-TEXT] non-printable text -- drop\n");
+		return false;
+	}
+	return true;
+}
+
+static void S21Bridge_InjectScriptRemote(const char* name, uint32_t nameLen, uint8_t isUI,
+	uint32_t argCount, const BridgeS2CScriptRemoteArg* args)
+{
+	static bool s_announced = false;
+	if (!s_announced)
+	{
+		s_announced = true;
+		Warning(eDLL_T::ENGINE, "[BRIDGE-S2C-SR] injector active (first call) -- name-carried "
+			"S->C ScriptRemote via CSquirrelVM::ExecuteFunction (bridge_s2c_scriptremote)\n");
+	}
+
+	// [SEC] Fail closed: denylist + optional extra allowlist, then registered+schema.
+	// Wire isUI does not pick the VM -- only compiled UI-allowlisted names do.
+	if (!S21Bridge_S2CAllowlistOk(name, nameLen))
+		return;
+	isUI = S21Bridge_S2CResolveIsUI(name, nameLen, isUI);
+
+	// Lazily resolve C_BaseEntity::GetScriptInstance; the SDK header still uses a stale dedi pattern.
+	if (!v_C_BaseEntity__GetScriptInstance)
+	{
+		Module_FindPattern(g_GameDll,
+			"48 89 5C 24 ?? 57 48 83 EC ?? 80 B9 ?? ?? ?? ?? ?? 48 8B F9 75 ?? 48 8B 01 FF 90 ?? ?? ?? ??")
+			.GetPtr(v_C_BaseEntity__GetScriptInstance);
+		if (v_C_BaseEntity__GetScriptInstance)
+			Warning(eDLL_T::ENGINE, "[BRIDGE-S2C-SR] resolved C_BaseEntity::GetScriptInstance @ %p (S21) -- entity args live\n",
+				reinterpret_cast<void*>(v_C_BaseEntity__GetScriptInstance));
+	}
+
+	if (S21Bridge_SR_IsScriptText(name, nameLen))
+	{
+		if (!S21Bridge_SR_ScriptTextOk(isUI, argCount, args))
+			return;
+	}
+	else if (!S21Bridge_SR_MatchesRegistration(name, nameLen, argCount, args))
+		return;
 
 	CSquirrelVM* const vm = isUI ? g_pUIScript : g_pClientScript;
 	if (!CSquirrelVM_IsAlive_S21(vm))
@@ -2669,12 +2899,14 @@ static void S21Bridge_InjectScriptRemote(const char* name, uint32_t nameLen, uin
 		hFunc = vm->FindFunction(name, nullptr, nullptr);
 		if (hFunc)
 		{
-			S21Bridge_SRFuncCacheEntry& e = s_srFnCache[s_srFnCacheCount++];
+			S21Bridge_SRFuncCacheEntry& e = s_srFnCache[s_srFnCacheCount];
 			V_strncpy(e.szName, name, sizeof(e.szName));
 			e.hFunc = hFunc;
 			e.pVm = vm;
 			e.hVM = hVMNow;
 			e.nGeneration = g_nS21ScriptVMGeneration;
+			MemoryBarrier();
+			++s_srFnCacheCount;
 		}
 		else
 		{
@@ -2757,7 +2989,6 @@ static void S21Bridge_InjectScriptRemote(const char* name, uint32_t nameLen, uin
 		}
 	}
 
-	(void)matchScriptHook; // registration gate only; the actual call uses the FindFunction handle
 	const ScriptStatus_t rv = S21Bridge_SR_CallExecute(vm, hFunc, svArgs, argCount, name, nameLen);
 	if (bridge_s2c_scriptremote_log.GetBool())
 		Msg(eDLL_T::ENGINE, "[S2C-SR-EXEC] '%.*s' argc=%u vm=%s rv=%d\n",
@@ -2997,30 +3228,81 @@ static bool Bridge_ReadSignonString(uint8_t* const s21buf, char* const pOut, con
 	return false;
 }
 
-// Held calls released per overflow. A batch keeps a long burst from paying the
-// release cost on every single call past the ceiling.
-#define BRIDGE_S2C_RELEASE_BATCH 32u
-
-// Inject the oldest held calls in send order, freeing room at the tail.
-static void S21Bridge_S2CReleaseOldest(uint32_t count)
+struct DeferredPortal_t
 {
-	const uint32_t tail = s_s2cDeferTail.load(std::memory_order_acquire);
-	uint32_t head = s_s2cDeferHead.load(std::memory_order_relaxed);
+	int nEntWire;
+	int nPortalWire;
+	float flOrg[3];
+	float flAng[3];
+	int nTick;
+};
 
-	for (uint32_t n = 0; n < count && head != tail; ++n)
+static DeferredPortal_t s_portalPending;
+static volatile LONG s_portalPendingValid = 0;
+
+static bool S21Bridge_PortalArgsFinite(const float flOrg[3], const float flAng[3])
+{
+	if (!flOrg || !flAng)
+		return false;
+	for (int i = 0; i < 3; ++i)
 	{
-		BridgeS2CDeferred_t& slot = s_s2cDefer[head % BRIDGE_S2C_DEFER_MAX];
-
-		// Advance before inject: a re-entrant drain must not re-run this entry.
-		s_s2cDeferHead.store(++head, std::memory_order_relaxed);
-
-		CSquirrelVM* const targetVm = slot.isUI ? g_pUIScript : g_pClientScript;
-		const HSQUIRRELVM hNow = CSquirrelVM_GetHVM_S21(targetVm);
-		if (!hNow || hNow != slot.hVM)
-			continue;
-
-		S21Bridge_InjectScriptRemote(slot.name, slot.nameLen, slot.isUI, slot.argCount, slot.args);
+		if (!std::isfinite(flOrg[i]) || !std::isfinite(flAng[i]))
+			return false;
 	}
+	return true;
+}
+
+static void S21Bridge_QueueDeferredPortal(int nEntWire, int nPortalWire,
+	const float flOrg[3], const float flAng[3], int nTick)
+{
+	if (!S21Bridge_PortalArgsFinite(flOrg, flAng))
+	{
+		static uint32_t s_nBad = 0;
+		if (++s_nBad <= 8)
+			Warning(eDLL_T::ENGINE, "[BRIDGE-S2C-PORTAL] non-finite origin/angles -- drop\n");
+		return;
+	}
+	if (s_portalPendingValid != 0)
+	{
+		static uint32_t s_nBusy = 0;
+		if (++s_nBusy <= 8)
+			Warning(eDLL_T::ENGINE, "[BRIDGE-S2C-PORTAL] portal already queued -- drop\n");
+		return;
+	}
+	s_portalPending.nEntWire = nEntWire;
+	s_portalPending.nPortalWire = nPortalWire;
+	memcpy(s_portalPending.flOrg, flOrg, sizeof(s_portalPending.flOrg));
+	memcpy(s_portalPending.flAng, flAng, sizeof(s_portalPending.flAng));
+	s_portalPending.nTick = nTick;
+	InterlockedExchange(&s_portalPendingValid, 1);
+}
+
+void S21Bridge_DropDeferredPortal(void)
+{
+	InterlockedExchange(&s_portalPendingValid, 0);
+}
+
+void PluginNet_Drain(void);
+void PluginNet_Ingest(uint32_t idHash, uint32_t prefix, const uint8_t* data, uint32_t len);
+void PluginNet_CountDrop(void);
+void PluginHost_BeginFrame(void);
+void PluginHost_OnFrame(void);
+
+void S21Bridge_DrainDeferredPortal(void)
+{
+	PluginHost_BeginFrame();
+	PluginNet_Drain();
+	PluginHost_OnFrame();
+#if defined(SDK_WIP)
+	if (InterlockedCompareExchange(&s_portalPendingValid, 2, 1) != 1)
+		return;
+	const DeferredPortal_t local = s_portalPending;
+	if (InterlockedCompareExchange(&s_portalPendingValid, 0, 2) != 2)
+		return;
+	PortalClient_OnPortalled(local.nEntWire, local.nPortalWire, local.flOrg, local.flAng, local.nTick);
+#else
+	InterlockedExchange(&s_portalPendingValid, 0);
+#endif
 }
 
 // Consumes exactly its own message body off s21buf; the caller continues after.
@@ -3035,14 +3317,14 @@ static void S21Bridge_HandleS2CScriptRemote(uint8_t* s21buf)
 		S21BR_SkipBits(s21buf, (int64_t)byteLen * 8);
 		return;
 	}
-	if (byteLen == 0 || byteLen > 1024)
+	if (byteLen == 0 || byteLen > (14u + 1024u))
 	{
 		Warning(eDLL_T::ENGINE, "[BRIDGE-S2C-SR] frame byteLen %u out of bounds -- skipping\n", byteLen);
 		S21BR_SkipBits(s21buf, (int64_t)byteLen * 8);
 		return;
 	}
 
-	uint8_t frame[1024];
+	uint8_t frame[14 + 1024];
 	for (uint32_t i = 0; i < byteLen; ++i)
 		frame[i] = (uint8_t)S21BR_ReadUBits(s21buf, 8);
 
@@ -3060,6 +3342,26 @@ static void S21Bridge_HandleS2CScriptRemote(uint8_t* s21buf)
 	uint32_t magic = 0, snapshotTick = 0;
 	uint8_t isUI = 0, replayMode = 0, nameLen = 0;
 	ok = ok && takeBytes(&magic, 4);
+
+	if (ok && magic == 0x31474C50u)
+	{
+		uint32_t idHash = 0;
+		uint32_t prefix = 0;
+		uint16_t inner = 0;
+		if (byteLen < 14 || !takeBytes(&idHash, 4) || !takeBytes(&prefix, 4) || !takeBytes(&inner, 2)
+			|| (uint32_t)inner + 14u != byteLen || inner > 1024 || S21BR_IsOverflowed(s21buf))
+		{
+			PluginNet_CountDrop();
+			return;
+		}
+		PluginNet_Ingest(idHash, prefix, frame + 14, inner);
+		return;
+	}
+	if (byteLen > 1024)
+	{
+		PluginNet_CountDrop();
+		return;
+	}
 
 	if (ok && magic == BRIDGE_S2C_MANTLEBOOST_MAGIC)
 	{
@@ -3085,7 +3387,7 @@ static void S21Bridge_HandleS2CScriptRemote(uint8_t* s21buf)
 			return;
 		}
 #if defined(SDK_WIP)
-		PortalClient_OnPortalled(nEntWire, nPortalWire, flOrg, flAng, nTick);
+		S21Bridge_QueueDeferredPortal(nEntWire, nPortalWire, flOrg, flAng, nTick);
 #endif // SDK_WIP
 		return;
 	}
@@ -3193,7 +3495,7 @@ static void S21Bridge_HandleS2CScriptRemote(uint8_t* s21buf)
 		return;
 	isUI = S21Bridge_S2CResolveIsUI(nameBuf, nameLen, isUI);
 
-	if (!S21Bridge_S2CRateAllow(nameBuf, nameLen))
+	if (S21Bridge_SR_IsScriptText(nameBuf, nameLen) ? !S21Bridge_S2CTextRateAllow() : !S21Bridge_S2CRateAllow(nameBuf, nameLen))
 		return;
 
 	if (!bridge_s2c_scriptremote_tickgate.GetBool() || !S21Bridge_S2CTickGateArmed())
@@ -3202,17 +3504,29 @@ static void S21Bridge_HandleS2CScriptRemote(uint8_t* s21buf)
 		return;
 	}
 
+	uint32_t nTickBase = 0;
+	if (s_s2cLastDrainTick != 0)
+		nTickBase = s_s2cLastDrainTick;
+	else if (s_s2cLastAcceptedValid)
+		nTickBase = s_s2cLastAcceptedTick;
+	if (nTickBase != 0 && static_cast<int32_t>(snapshotTick - nTickBase) > kS2CTickAheadMax)
+	{
+		static uint32_t s_nAhead = 0;
+		if (++s_nAhead <= 8)
+			Warning(eDLL_T::ENGINE, "[BRIDGE-S2C-SR] '%s' stamp %u is ahead of %u by %d -- drop\n",
+				nameBuf, snapshotTick, nTickBase,
+				static_cast<int>(static_cast<int32_t>(snapshotTick - nTickBase)));
+		return;
+	}
+
 	if (S21Bridge_S2CQueueDepth() >= BRIDGE_S2C_DEFER_MAX)
 	{
-		// Release the oldest held calls early rather than let this one overtake
-		// them. A burst that outruns the queue must still arrive in send order:
-		// a batch protocol whose header runs after its body reads as corrupt
-		// state, not as a late frame.
+		// Full: drop the new call. Injecting here runs script off the main thread.
 		static uint32_t s_nOverflow = 0;
 		if (++s_nOverflow <= 8)
-			Warning(eDLL_T::ENGINE, "[BRIDGE-S2C-SR] hold queue full (%d) -- releasing %u held call(s) early to keep '%s' in order\n",
-				BRIDGE_S2C_DEFER_MAX, BRIDGE_S2C_RELEASE_BATCH, nameBuf);
-		S21Bridge_S2CReleaseOldest(BRIDGE_S2C_RELEASE_BATCH);
+			Warning(eDLL_T::ENGINE, "[BRIDGE-S2C-SR] hold queue full (%d) -- drop '%s'\n",
+				BRIDGE_S2C_DEFER_MAX, nameBuf);
+		return;
 	}
 
 	CSquirrelVM* const targetVm = isUI ? g_pUIScript : g_pClientScript;
@@ -3252,7 +3566,7 @@ static void S21Bridge_DrainS2CScriptRemote(uint32_t snapshotTick)
 
 	// Tick space restarted (changelevel): held stamps can never be reached.
 	if (head != tail &&
-		static_cast<int32_t>(s_s2cLastDrainTick - snapshotTick) >= kS2CTickRestartBackJump)
+		static_cast<int32_t>(s_s2cLastDrainTick - snapshotTick) >= S21Bridge_S2CTickRestartBackJump())
 	{
 		const uint32_t n = tail - head;
 		s_s2cDeferHead.store(tail, std::memory_order_relaxed);
@@ -3278,6 +3592,15 @@ static void S21Bridge_DrainS2CScriptRemote(uint32_t snapshotTick)
 
 		if (!bDue)
 		{
+			if (static_cast<int32_t>(slot.snapshotTick - snapshotTick) > kS2CTickAheadMax)
+			{
+				static uint32_t s_nFar = 0;
+				if (++s_nFar <= 8)
+					Warning(eDLL_T::ENGINE, "[BRIDGE-S2C-SR] '%s' stamp %u is ahead of snapshot %u -- drop\n",
+						slot.name, slot.snapshotTick, snapshotTick);
+				s_s2cDeferHead.store(++head, std::memory_order_relaxed);
+				continue;
+			}
 			if (++slot.holdPasses < maxHold)
 				break;
 
@@ -3321,6 +3644,7 @@ static void __fastcall Hook_SR_ExecuteCallQueue(int64_t thisptr, int snapshotTic
 	}
 
 	S21Bridge_DrainS2CScriptRemote(releaseTick);
+	S21Bridge_DrainChatBuilder();
 	S21Bridge_LerpDepth_OnCurrentTick(engineTick);
 }
 
@@ -3665,7 +3989,7 @@ static bool S21Bridge_ProcessMessages_Locked(CNetChan* pChan, bf_read* s3buf)
 					break;
 				}
 
-				ChatBuilder_ApplyS2CPayload(payload, static_cast<int>(byteLen));
+				S21Bridge_QueueChatBuilder(payload, static_cast<int>(byteLen));
 				continue;
 			}
 
@@ -5153,6 +5477,7 @@ static bool S21Bridge_ProcessMessages_Locked(CNetChan* pChan, bf_read* s3buf)
 					s_signonSeqDidCL = true;
 					s_signonSawStateSinceCL = false;
 					s_dbSawSendTables = false;
+					S21Bridge_SendTableAccReset();
 					s_deferredSignon3 = false;
 					s_deferredSignon3Bits = 0;
 					s_deferredSignon3Spawn = -1;
@@ -5451,7 +5776,7 @@ static bool S21Bridge_ProcessMessages_Locked(CNetChan* pChan, bf_read* s3buf)
 				s3buf->Seek((int)S21BR_GetBitsRead(s21buf));
 				break;
 			}
-			if (S21Bridge_CstCountInvalid(static_cast<int>(cstNumEntries), static_cast<int>(cstMaxEntries)))
+			if (BridgeSkip_CstCountInvalid(static_cast<int>(cstNumEntries), static_cast<int>(cstMaxEntries)))
 			{
 				static int s_cstNumLog = 0;
 				if (++s_cstNumLog <= 8)
@@ -6242,24 +6567,6 @@ static bool S21Bridge_ProcessMessages_Locked(CNetChan* pChan, bf_read* s3buf)
 					sbT0 = __rdtsc();
 				}
 
-		// Signon-table gate at point of use: the pre-scan cannot prove every
-		// table was walked under interleave, so each table is structurally
-		// validated here before the native RFB parses it.
-		if (s3cmd == 8)
-		{
-			const int64_t gateTotal = (int64_t)s3TotalBytes * 8;
-			const uint32_t gateLen = S21Bridge_Skip_PeekUBits(baseData, (int)gateTotal, (int)(preReadBits + 1), 32);
-			const int64_t gateStart = preReadBits + 33;
-			const int64_t gateEnd = gateStart + (int64_t)gateLen;
-			if (preReadBits < 0 || gateStart >= gateTotal || gateEnd > gateTotal
-				|| !S21Bridge_ValidateSendTableBody(baseData, (int)gateTotal, (int)gateStart, (int)gateEnd, "PM"))
-			{
-				s3buf->Seek((int)S21BR_GetBitsRead(s21buf));
-				S21Bridge_RequestValidatorDisconnect("PM-TABLE");
-				return true;
-			}
-		}
-
 		bool readOk = false;
 				if (bridge_decode_seh.GetBool())
 				{
@@ -6524,6 +6831,24 @@ static bool S21Bridge_ProcessMessages_Locked(CNetChan* pChan, bf_read* s3buf)
 				return true;
 			}
 
+			// Signon-table gate at point of use: the pre-scan cannot prove every
+			// table was walked under interleave, so each table is structurally
+			// validated here before the native RFB parses it.
+			if (s3cmd == 8)
+			{
+				const int64_t gateTotal = (int64_t)s3TotalBytes * 8;
+				const uint32_t gateLen = BridgeSkip_PeekUBits(baseData, (int)gateTotal, (int)(preReadBits + 1), 32);
+				const int64_t gateStart = preReadBits + 33;
+				const int64_t gateEnd = gateStart + (int64_t)gateLen;
+				if (preReadBits < 0 || gateStart >= gateTotal || gateEnd > gateTotal
+					|| !S21Bridge_ValidateSendTableBody(baseData, (int)gateTotal, (int)gateStart, (int)gateEnd, "PM"))
+				{
+					s3buf->Seek((int)S21BR_GetBitsRead(s21buf));
+					S21Bridge_RequestValidatorDisconnect("PM-TABLE");
+					return true;
+				}
+			}
+
 			// S21: vtable[4] = ReadFromBuffer(msg, s21_bf_read*)
 			if (s3cmd == 9)
 				SDK_Log("[BRIDGE-PM] ClassInfo (S3:9->S21:13): ReadFromBuffer start bitsRead=%lld bitsLeft=%lld\n",
@@ -6595,6 +6920,25 @@ static bool S21Bridge_ProcessMessages_Locked(CNetChan* pChan, bf_read* s3buf)
 				SDK_Log("[BRIDGE-PM] ClassInfo (S3:9->S21:13): Processing (decoders + entity init)\n");
 				s_dumpClassInventoryAfterClassInfo = true;
 				S21Bridge_CIDiag_Gate("ClassInfo_Process_ENTER");
+			}
+
+			// The class install flattens every bound table into the engine's fixed
+			// accumulators; a set that would overrun them is refused before it runs.
+			if (s3cmd == 9 && !S21Bridge_SendTableAccFits("CLASSINFO"))
+			{
+				S21Bridge_RequestValidatorDisconnect("ST-ACCUM");
+				return true;
+			}
+
+			// A hostile dedi can put an out-of-range class id in ClassInfo; the native
+			// install (Process) would write m_pServerClasses + 32*id out of bounds. Validate the
+			// parsed message before Process runs; drop + disconnect on a bad index.
+			if (s3cmd == 9 && !S21Bridge_ClassInfoIndicesOk(netMsg))
+			{
+				Warning(eDLL_T::ENGINE,
+					"[CLASSINFO-GUARD] ClassInfo carries an out-of-range class index -- dropping and disconnecting\n");
+				S21Bridge_RequestValidatorDisconnect("CLASSINFO-GUARD");
+				return true;
 			}
 
 			// S21: vtable[3] = Process
@@ -7793,8 +8137,14 @@ static bool S21Bridge_QueueDataBlockForMainThread(const uint8_t* pData, const in
 		return false;
 	}
 
+	if (s_pendingSignonReady || s_dbPendingAckValid)
+		return false;
+
 	memcpy(s_pendingSignonBuf, pData, nSize);
 	s_pendingSignonSize = nSize;
+	s_dbPendingAckId = s_dbTransferId;
+	s_dbPendingAckNr = s_dbTransferNr;
+	InterlockedExchange(&s_dbPendingAckValid, 1);
 	s_pendingSignonReady = true;
 	return true;
 }
@@ -7836,6 +8186,11 @@ static bool S21Bridge_Handle0x4F(const uint8_t* data, int dataLen)
 		SDK_Log("[BRIDGE-DB] WARNING: blockNr=%d exceeds max %d\n", blockNr, BRIDGE_DB_MAX_FRAGMENTS);
 		return false;
 	}
+
+	// The completed transfer's id is still owed to the main-thread ACK.
+	// A new fragment must not reset that id out from under the ACK.
+	if (s_pendingSignonReady || s_dbPendingAckValid)
+		return true;
 
 	// Server retransmitting a completed transfer -- re-send our ACK.
 	// B2: while a deferred payload is still queued for the main thread
@@ -8011,7 +8366,7 @@ static bool S21Bridge_Handle0x4F(const uint8_t* data, int dataLen)
 
 bool S21Bridge_SignonHandoffBusy(void)
 {
-	return s_pendingSignonReady;
+	return s_pendingSignonReady || s_dbPendingAckValid != 0;
 }
 
 // A demo delivers the reassembled block exactly as the fragment path would.

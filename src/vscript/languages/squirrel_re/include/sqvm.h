@@ -63,8 +63,12 @@ struct SQVM : public CHAINABLE_OBJ
 	SQInteger _alloccallsstacksize;
 	SQInteger suspended_traps;
 };
+#if defined(CLIENT_DLL)
+static_assert(offsetof(SQVM, _top) == 0x68 && offsetof(SQVM, _sharedstate) == 0x50);
+#else
 static_assert(offsetof(SQVM, _top) == 0x78);
 static_assert(offsetof(SQVM, _nnativecalls) == 0x130);
+#endif // CLIENT_DLL
 
 #if defined(CLIENT_DLL)
 // S21: _stackbase +0x48, _stackdata +0x78, _top +0x68 (32-bit, not SQInteger), _bottom +0x44.

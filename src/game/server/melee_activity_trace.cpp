@@ -17,6 +17,7 @@
 #include "gameinterface.h"   // gpGlobals
 #include "melee_activity_trace.h"
 #include "weapon_custom_activity.h"
+#include "weapon_deferred_stop.h"
 
 static ConVar bridge_melee_trace("bridge_melee_trace", "0", FCVAR_DEVELOPMENTONLY,
 	"[MELEE-ACT] log custom-activity start/finish, PlayerMelee_EndAttack and "
@@ -186,7 +187,9 @@ static int64_t Hook_OnCustomActivityFinished(void* weapon)
 			static_cast<unsigned>(*reinterpret_cast<const uint8_t*>(pWeapon + kWeaponCustomFlags)),
 			static_cast<unsigned long long>(MeleeTrace_Rva(_ReturnAddress())));
 	}
-	return CWeaponX__OnCustomActivityFinished(weapon);
+	const int64_t result = CWeaponX__OnCustomActivityFinished(weapon);
+	WeaponDeferredStop_OnCustomActivityFinished(weapon);
+	return result;
 }
 
 static void Hook_PlayerMelee_EndAttack(void* player)

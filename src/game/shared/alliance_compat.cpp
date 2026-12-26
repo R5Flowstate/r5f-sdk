@@ -10,6 +10,10 @@
 #include "vscript/languages/squirrel_re/include/squirrel.h"
 #include "game/shared/vscript_gamedll_defs.h"
 #include "vscript/languages/squirrel_re/vsquirrel.h"
+#if !defined(CLIENT_DLL)
+#include "game/shared/deathfield_system.h"
+#include "game/shared/edict_dirty.h"
+#endif // !CLIENT_DLL
 
 //-----------------------------------------------------------------------------
 // Constants -- S21 TEAM_ALLIANCES_COUNT is 2; teams are 0..127.
@@ -20,6 +24,7 @@ static constexpr int kTeamMax          = 128;
 
 // team index -> alliance (0 or 1), or kAllianceNone
 static int s_teamAlliance[kTeamMax];
+static uint64_t s_teamMask[kAllianceMax][kTeamMax / 64];
 static bool s_matrixInited = false;
 
 static ConVar bridge_alliance_log("bridge_alliance_log", "0", FCVAR_DEVELOPMENTONLY,
@@ -54,6 +59,37 @@ bool AllianceCompat_AreTeamsInAlliance(int teamA, int teamB)
 	return a == b;
 }
 
+uint64_t AllianceCompat_GetTeamMaskWord(int alliance, int word)
+{
+	if (alliance < 0 || alliance >= kAllianceMax || word < 0 || word >= kTeamMax / 64)
+		return 0;
+	return s_teamMask[alliance][word];
+}
+
+// The client builds native friend/foe from these masks, so a matrix write must reach the wire.
+static void AllianceCompat_UpdateTeamMask(int team)
+{
+	const uint64_t nBit = 1ull << (team & 63);
+	bool bChanged = false;
+	for (int a = 0; a < kAllianceMax; ++a)
+	{
+		uint64_t& nWord = s_teamMask[a][team >> 6];
+		const uint64_t nWant = (s_teamAlliance[team] == a) ? (nWord | nBit) : (nWord & ~nBit);
+		bChanged = bChanged || nWant != nWord;
+		nWord = nWant;
+	}
+	if (!bChanged)
+		return;
+#if !defined(CLIENT_DLL)
+	if (g_ppWorldEntity && *g_ppWorldEntity)
+		MarkEntityEdictDirty(*g_ppWorldEntity);
+	static int s_nLogged = 0;
+	if (++s_nLogged <= 32)
+		Msg(eDLL_T::SERVER, "[ALLIANCE] masks: A=%016llx%016llx B=%016llx%016llx (team %d -> alliance %d)\n",
+			s_teamMask[0][1], s_teamMask[0][0], s_teamMask[1][1], s_teamMask[1][0], team, s_teamAlliance[team]);
+#endif // !CLIENT_DLL
+}
+
 void AllianceCompat_SetTeamIsInAlliance(int team, int alliance, bool inAlliance)
 {
 	AllianceCompat_EnsureInit();
@@ -66,6 +102,7 @@ void AllianceCompat_SetTeamIsInAlliance(int team, int alliance, bool inAlliance)
 		s_teamAlliance[team] = alliance;
 	else if (s_teamAlliance[team] == alliance)
 		s_teamAlliance[team] = kAllianceNone;
+	AllianceCompat_UpdateTeamMask(team);
 
 	if (bridge_alliance_log.GetInt() > 0)
 	{

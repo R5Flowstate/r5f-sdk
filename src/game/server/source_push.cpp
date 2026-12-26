@@ -41,8 +41,8 @@ static SourcePushVolumes_t s_volumes;
 static SDKEntityMap<SourcePushState_t> s_states(ESide::Server, "sourcePush.srv");
 
 // Movement runs one command at a time; this is the command in progress.
-static SourcePushMove_t s_move;
-static void* s_pMoveCtx = nullptr;
+static thread_local SourcePushMove_t s_move;
+static thread_local void* s_pMoveCtx = nullptr;
 static const float s_flNoPush[2] = { 0.0f, 0.0f };
 
 static int SourcePush_CmdNumber(const uint8_t* player)

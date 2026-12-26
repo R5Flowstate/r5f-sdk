@@ -13,6 +13,9 @@
 #include "../include/detours.h"
 #include "../../windows/peb.h"
 
+extern void Detour_RecordAttach(void* pRequested, void* pTarget, void* pDetour, void** ppPointer);
+extern void Detour_ForgetTarget(void* pFn, void* pDetour);
+
 #if DETOURS_VERSION != 0x4c0c1   // 0xMAJORcMINORcPATCH
 #error detours.h version mismatch
 #endif
@@ -2620,6 +2623,7 @@ LONG WINAPI DetourAttachEx(_Inout_ PVOID *ppPointer,
     o->dwPerm = dwOld;
     o->pNext = s_pPendingOperations;
     s_pPendingOperations = o;
+    Detour_RecordAttach(*ppPointer, pbTarget, pDetour, ppPointer);
 
     return NO_ERROR;
 }
@@ -2759,6 +2763,7 @@ LONG WINAPI DetourDetach(_Inout_ PVOID *ppPointer,
     o->dwPerm = dwOld;
     o->pNext = s_pPendingOperations;
     s_pPendingOperations = o;
+    Detour_ForgetTarget(pbTarget, pDetour);
 
     return NO_ERROR;
 }

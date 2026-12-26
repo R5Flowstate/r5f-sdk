@@ -50,6 +50,12 @@ static WhenTri_t Script_WhenEvalExpr(const char*& p, const char* const want, con
 
 static WhenTri_t Script_WhenEvalUnary(const char*& p, const char* const want, const int depth, bool& bOk)
 {
+	if (depth > 32)
+	{
+		bOk = false;
+		return WhenTri_t::MAYBE;
+	}
+
 	Script_WhenSkipSpace(p);
 	if (*p == '!')
 	{
@@ -123,6 +129,12 @@ static bool Script_WhenExprMatches(const char* const expr, const SQCONTEXT conte
 {
 	if (!expr || !expr[0])
 		return true;
+	int nLen = 0;
+	for (const char* q = expr; *q; ++q)
+	{
+		if (++nLen > 256)
+			return true;
+	}
 	const int idx = static_cast<int>(context);
 	const char* const want = (idx >= 0 && idx < 3) ? s_scriptContextNames[idx] : nullptr;
 	const char* p = expr;
@@ -271,6 +283,69 @@ static bool Script_ModRsonIsSafe(const RSON::Node_t* const rson)
 			return false;
 	}
 	return true;
+}
+
+static bool Script_CompileListPathOk(const char* const psz)
+{
+	if (!psz || !psz[0] || strlen(psz) > 128)
+		return false;
+	return ModSystem_IsSafeRelativePath(psz);
+}
+
+static bool Script_CompileListPathsSafe(const RSON::Node_t* const rson)
+{
+	if (!rson)
+		return false;
+
+	int safety = 0;
+	for (RSON::Field_t* key = rson->GetFirstSubKey(); key != nullptr; key = key->GetNextKey())
+	{
+		if (++safety > 4096 || !key->name)
+			return false;
+		if (_stricmp(key->name, "Scripts"))
+			continue;
+
+		const int type = key->node.type;
+		if (type == RSON::RSON_STRING)
+		{
+			if (!Script_CompileListPathOk(key->node.value.GetString()))
+				return false;
+			continue;
+		}
+		if (type != (RSON::RSON_ARRAY | RSON::RSON_STRING))
+			return false;
+		if (key->node.valueCount < 0 || key->node.valueCount > MAX_SCRIPT_FILES_TO_LOAD)
+			return false;
+		for (int i = 0; i < key->node.valueCount; ++i)
+		{
+			const RSON::Value_t* const val = key->node.GetArrayValue(i);
+			if (!val || !Script_CompileListPathOk(val->GetString()))
+				return false;
+		}
+	}
+	return true;
+}
+
+bool Script_SplicedCompileListIsSafe(const char* const text, const size_t nLen)
+{
+	if (!text || !RSON_LoadFromBuffer || !RSON_Free || !AlignedMemAlloc())
+		return false;
+	if (nLen == 0 || nLen > (4u * 1024u * 1024u))
+		return false;
+
+	char* const copy = static_cast<char*>(malloc(nLen + 2));
+	if (!copy)
+		return false;
+	memcpy(copy, text, nLen);
+	copy[nLen] = '\0';
+	copy[nLen + 1] = '\0';
+
+	RSON::Node_t* const node = RSON::LoadFromBuffer("scripts.rson", copy, RSON::eFieldType::RSON_OBJECT);
+	const bool ok = node && Script_ModRsonIsSafe(node) && Script_CompileListPathsSafe(node);
+	if (node)
+		RSON_Free(node, AlignedMemAlloc());
+	free(copy);
+	return ok;
 }
 
 static int Script_CountRsonScripts(const RSON::Node_t* const rson, const SQCONTEXT context)

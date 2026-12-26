@@ -145,7 +145,7 @@ extern CServerGameClients* g_pServerGameClients;
 extern CServerGameEnts* g_pServerGameEntities;
 extern CServerRandomStream* g_randomStream;
 
-extern CGlobalVars* gpGlobals;
+#include "game/server/game_globals.h"
 
 #if !defined(CLIENT_DLL)
 // Runs every SDK per-level reset (the non-vfunc body of

@@ -34,6 +34,7 @@
 #include "pluginsystem/modsystem.h"
 #include "engine/client/bridge_connect_password.h"
 #include "game/client/hud_basechat.h"
+#include "engine/client/demo_bridge.h"
 
 #include "vscript/vscript.h"
 #include "vscript/languages/squirrel_re/include/sqvm.h"
@@ -509,6 +510,26 @@ static SQRESULT UIScript_GetServerRegion(HSQUIRRELVM v)
     SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 }
 
+static SQRESULT UIScript_GetServerListTickRate(HSQUIRRELVM v)
+{
+    AUTO_LOCK(g_ServerListManager.m_Mutex);
+
+    SQInteger iServer = -1;
+    sq_getinteger(v, 2, &iServer);
+
+    if (!Script_ServerIndexValid(iServer))
+    {
+        sq_pushinteger(v, 0);
+        SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+    }
+
+    // Master-server data; anything outside a plausible rate reads as unknown.
+    const int nTickRate = g_ServerListManager.m_vServerList[iServer].tickRate;
+    sq_pushinteger(v, (nTickRate > 0 && nTickRate <= 1000) ? nTickRate : 0);
+
+    SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+}
+
 static SQRESULT UIScript_GetServerMissingMods(HSQUIRRELVM v)
 {
     AUTO_LOCK(g_ServerListManager.m_Mutex);
@@ -751,6 +772,7 @@ void Script_RegisterServerBrowserUI(CSquirrelVM* s)
 
         { "GetServerModsProfile",             (void*)UIScript_GetServerModsProfile,              "string",         "int index" },
         { "GetServerRegion",                  (void*)UIScript_GetServerRegion,                   "string",         "int index" },
+        { "GetServerListTickRate",            (void*)UIScript_GetServerListTickRate,               "int",            "int index" },
         { "GetServerMissingMods",             (void*)UIScript_GetServerMissingMods,              "string",         "int index" },
         { "ServerListHasRequiredMods",        (void*)UIScript_ServerListHasRequiredMods,         "bool",           "int index" },
         { "LauncherHandoff_IsAvailable",      (void*)UIScript_LauncherHandoffAvailable,          "bool",           "" },
@@ -840,6 +862,28 @@ void Script_RegisterChatMuteClient(CSquirrelVM* s)
         if (r == SQ_ERROR)
             Warning(eDLL_T::CLIENT, "[S21-REG] %s registration FAILED\n", n.name);
     }
+}
+
+//---------------------------------------------------------------------------------
+// Purpose: the connected server's tick rate in Hz (20 = original netcode).
+//---------------------------------------------------------------------------------
+static SQRESULT ClientScript_GetServerTickRate(HSQUIRRELVM v)
+{
+    const float flInterval = S21Bridge_IntervalPerTick();
+    sq_pushinteger(v, static_cast<SQInteger>(1.0f / flInterval + 0.5f));
+    SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+}
+
+void Script_RegisterNetInfoClient(CSquirrelVM* s)
+{
+    if (!s)
+    {
+        Warning(eDLL_T::CLIENT, "[S21-REG] Script_RegisterNetInfoClient: null CLIENT VM\n");
+        return;
+    }
+
+    if (Script_RegisterFuncTC_S21(s, "GetServerTickRate", (void*)ClientScript_GetServerTickRate, "int", "") == SQ_ERROR)
+        Warning(eDLL_T::CLIENT, "[S21-REG] GetServerTickRate registration FAILED\n");
 }
 
 //---------------------------------------------------------------------------------

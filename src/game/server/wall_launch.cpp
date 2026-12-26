@@ -265,6 +265,18 @@ static SQRESULT Script_HasUsedWallLaunch(HSQUIRRELVM v)
 	SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 }
 
+bool WallLaunch_HasUsed(void* pPlayer)
+{
+	const WallLaunchState_t* const pState = pPlayer ? s_wallLaunchMap.Find(pPlayer) : nullptr;
+	return pState && pState->m_bUsed;
+}
+
+bool WallLaunch_LastJumpWasHighJump(void* pPlayer)
+{
+	const WallLaunchState_t* const pState = pPlayer ? s_wallLaunchMap.Find(pPlayer) : nullptr;
+	return pState && pState->m_bEdgeAir;
+}
+
 void WallLaunch_RegisterScriptFunctions(ScriptClassDescriptor_t* playerStruct)
 {
 	if (!playerStruct)

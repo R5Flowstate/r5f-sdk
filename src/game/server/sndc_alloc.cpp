@@ -23,7 +23,7 @@ constexpr int SNDC_EXPANDED_CATS  = 7;
 constexpr int SNDC_NTYPES         = 5;
 
 // Per-category limits {Bool, Range, BigInt, Time, Entity}. A limit above the DT array overflows backing memory.
-static const int s_s21Limits[SNDC_EXPANDED_CATS][SNDC_NTYPES] = {
+static int s_s21Limits[SNDC_EXPANDED_CATS][SNDC_NTYPES] = {
 	{18, 34, 18, 26, 10}, // 0 GLOBAL 
 	{18, 30, 34, 14,  6}, // 1 PLAYER_GLOBAL 
 	{32, 30,  6, 10, 22}, // 2 PLAYER_EXCLUSIVE 
@@ -38,6 +38,10 @@ static const int s_s21Limits[SNDC_EXPANDED_CATS][SNDC_NTYPES] = {
 //-----------------------------------------------------------------------------
 	static uint8_t* g_pOrigClientCats = nullptr;   // engine client cat array
 static uint8_t* g_pExpandedCats   = nullptr;   // VirtualAlloc'd 7-entry copy
+
+// Bool defaults live this far past each category block (RelocateBoolDefaults).
+constexpr int kBoolDefaultsDistance = SNDC_EXPANDED_CATS * SNDC_CLI_STRIDE;
+static uint8_t* s_pBoolDefaults = nullptr;
 static uint8_t* g_pCatBoundSrv    = nullptr;
 static uint8_t* g_pCatBoundCli    = nullptr;
 
@@ -78,6 +82,9 @@ static __int64 __fastcall Hook_AllocInternalVarCli(__int64 catStruct, int type, 
 	if (count < max)
 	{
 		*pCount = count + 1;
+		// A new bool starts false; registration then stores any given default.
+		if (type == 0 && s_pBoolDefaults && cat >= 0 && cat < SNDC_EXPANDED_CATS && count < SNDC_CLI_STRIDE)
+			s_pBoolDefaults[cat * SNDC_CLI_STRIDE + count] = 0;
 		return count;
 	}
 
@@ -133,7 +140,7 @@ static uintptr_t FindNextMatch(uintptr_t after, const uint8_t* needle, size_t le
 //-----------------------------------------------------------------------------
 // VirtualAlloc a buffer near the module (within ~256 MB) for safe RIP-relative.
 //-----------------------------------------------------------------------------
-static uint8_t* AllocNearModule(size_t size)
+static uint8_t* AllocNearModule(size_t size, DWORD dwProtect = PAGE_READWRITE)
 {
 	uintptr_t base = g_GameDll.GetModuleBase();
 	for (int dir = -1; dir <= 1; dir += 2)
@@ -148,7 +155,7 @@ static uint8_t* AllocNearModule(size_t size)
 			if (VirtualQuery((void*)addr, &mbi, sizeof(mbi)) == sizeof(mbi)
 				&& mbi.State == MEM_FREE && mbi.RegionSize >= size)
 			{
-				void* p = VirtualAlloc((void*)addr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+				void* p = VirtualAlloc((void*)addr, size, MEM_COMMIT | MEM_RESERVE, dwProtect);
 				if (p) return (uint8_t*)p;
 			}
 		}
@@ -199,7 +206,108 @@ static int PatchLeaRefs(uint8_t* origBase, int origBytes, uint8_t* newBase)
 	return patched;
 }
 
+//-----------------------------------------------------------------------------
+// Bool defaults. A category block keeps 16 bool defaults at +0x28 and the range
+// defaults right after at +0x38, but the limits above allow up to 32 bools, so
+// bool defaults 16.. landed on the first range defaults (PLAYER_EXCLUSIVE's 18th
+// bool, true by default, made range 0 default to 0x0100). They move to their own
+// area after the 7 blocks, same stride, so a category's bool defaults sit
+// kBoolDefaultsDistance past its block. Registration writes them and the entity
+// initialiser reads them; nothing else addresses that field.
+//-----------------------------------------------------------------------------
+static bool PatchSiteToStub(uint8_t* pSite, int nSiteBytes, uint8_t*& pStub, const uint8_t* pInsn, int nInsn,
+	const uint8_t* pResume)
+{
+	uint8_t* const pStart = pStub;
+	memcpy(pStub, pInsn, nInsn);
+	pStub += nInsn;
+	const int32_t nDisp = kBoolDefaultsDistance;
+	memcpy(pStub, &nDisp, 4);
+	pStub += 4;
+	*pStub++ = 0xE9;
+	const int32_t nBack = static_cast<int32_t>(pResume - (pStub + 4));
+	memcpy(pStub, &nBack, 4);
+	pStub += 4;
+
+	uint8_t patch[8];
+	memset(patch, 0x90, sizeof(patch));
+	patch[0] = 0xE9;
+	const int32_t nTo = static_cast<int32_t>(pStart - (pSite + 5));
+	memcpy(patch + 1, &nTo, 4);
+	DWORD oldProt;
+	if (!VirtualProtect(pSite, nSiteBytes, PAGE_EXECUTE_READWRITE, &oldProt))
+		return false;
+	memcpy(pSite, patch, nSiteBytes);
+	VirtualProtect(pSite, nSiteBytes, oldProt, &oldProt);
+	FlushInstructionCache(GetCurrentProcess(), pSite, nSiteBytes);
+	return true;
+}
+
+static void RelocateBoolDefaults(void)
+{
+	// imul rdi, rax, 108h; xor r10, r11; lea rax, [cat array] -- the registrar; its bool-default store is +0x18E.
+	const CMemory registrar = Module_FindPattern(g_GameDll, "48 69 F8 08 01 00 00 4D 33 D3 48 8D 05");
+	// lea r14, [r15+28h]; add r14, rbx -- the entity initialiser's walk over a category's bool defaults.
+	const CMemory initWalk = Module_FindPattern(g_GameDll, "4D 8D 77 28 4C 03 F3 48 8B 06 8B D5");
+	if (!registrar || !initWalk)
+	{
+		Warning(eDLL_T::ENGINE, "[SNDC] bool defaults: a site was not found -- they stay over the range defaults\n");
+		return;
+	}
+	uint8_t* const pStore = registrar.RCast<uint8_t*>() + 0x18E;
+	static const uint8_t kStore[] = { 0x88, 0x4C, 0x3A, 0x28, 0xEB, 0x11 }; // mov [rdx+rdi+28h], cl; jmp short +0x11
+	if (memcmp(pStore, kStore, sizeof(kStore)))
+	{
+		Warning(eDLL_T::ENGINE, "[SNDC] bool defaults: registrar store bytes differ -- left alone\n");
+		return;
+	}
+	uint8_t* const pPage = AllocNearModule(0x1000, PAGE_EXECUTE_READWRITE);
+	if (!pPage)
+	{
+		Warning(eDLL_T::ENGINE, "[SNDC] bool defaults: no stub memory near the module -- left alone\n");
+		return;
+	}
+	uint8_t* pStub = pPage;
+	static const uint8_t kStoreDisp32[] = { 0x88, 0x8C, 0x3A };            // mov [rdx+rdi+disp32], cl
+	static const uint8_t kWalkDisp32[] = { 0x4D, 0x8D, 0xB4, 0x1F };       // lea r14, [r15+rbx+disp32]
+	uint8_t* const pWalk = initWalk.RCast<uint8_t*>();
+	// Reader first: until the store moves, the new area is zero and the old bytes still hold the defaults.
+	const bool bOk = PatchSiteToStub(pWalk, 7, pStub, kWalkDisp32, sizeof(kWalkDisp32), pWalk + 7)
+		&& PatchSiteToStub(pStore, 6, pStub, kStoreDisp32, sizeof(kStoreDisp32), pStore + 6 + 0x11);
+	FlushInstructionCache(GetCurrentProcess(), pPage, 0x1000);
+	if (bOk)
+		Msg(eDLL_T::ENGINE, "[SNDC] bool defaults moved past the category blocks (+0x%X)\n", kBoolDefaultsDistance);
+	else
+		Warning(eDLL_T::ENGINE, "[SNDC] bool defaults: patch incomplete -- check the sites\n");
+}
+
 } // namespace
+
+void SNDCAlloc_SetLimit(const int nCategory, const int nType, const int nLimit)
+{
+	if (nCategory < 0 || nCategory >= SNDC_EXPANDED_CATS || nType < 0 || nType >= SNDC_NTYPES)
+		return;
+	s_s21Limits[nCategory][nType] = nLimit;
+	if (g_pOrigClientCats && nCategory < SNDC_ORIG_CATS)
+		*(int*)(g_pOrigClientCats + nCategory * SNDC_CLI_STRIDE + 4 * nType) = nLimit;
+	if (g_pExpandedCats)
+		*(int*)(g_pExpandedCats + nCategory * SNDC_CLI_STRIDE + 4 * nType) = nLimit;
+}
+
+int SNDCAlloc_RegisteredCount(const int nCategory, const int nType)
+{
+	if (nCategory < 0 || nCategory >= SNDC_EXPANDED_CATS || nType < 0 || nType >= SNDC_NTYPES)
+		return 0;
+	const uint8_t* pCats = g_pExpandedCats;
+	if (!pCats && nCategory < SNDC_ORIG_CATS)
+		pCats = g_pOrigClientCats;
+	return pCats ? *(const int*)(pCats + nCategory * SNDC_CLI_STRIDE + 0x14 + 4 * nType) : 0;
+}
+
+bool SNDC_ClientCatsExpanded(void)
+{
+	return g_pExpandedCats != nullptr;
+}
 
 //-----------------------------------------------------------------------------
 void VSNDCAllocHook::GetAdr(void) const
@@ -251,11 +359,13 @@ void VSNDCAllocHook::Detour(const bool bAttach) const
 	if (bAttach && g_pOrigClientCats && !g_pExpandedCats)
 	{
 		const int expandedBytes = SNDC_EXPANDED_CATS * SNDC_CLI_STRIDE;
-		g_pExpandedCats = AllocNearModule(expandedBytes + (int)HeapCanary::kTailBytes);
+		const int allocBytes = expandedBytes + kBoolDefaultsDistance;
+		g_pExpandedCats = AllocNearModule(allocBytes + (int)HeapCanary::kTailBytes);
 		if (g_pExpandedCats)
 		{
-			memset(g_pExpandedCats, 0, expandedBytes);
-			HeapCanary::RegisterTail("sndc-cat-array", g_pExpandedCats, expandedBytes);
+			memset(g_pExpandedCats, 0, allocBytes);
+			HeapCanary::RegisterTail("sndc-cat-array", g_pExpandedCats, allocBytes);
+			s_pBoolDefaults = g_pExpandedCats + kBoolDefaultsDistance;
 			memcpy(g_pExpandedCats, g_pOrigClientCats, SNDC_ORIG_CATS * SNDC_CLI_STRIDE);
 			// Set S21 limits for ALL cats (0-6) -- SDK is the authority.
 			for (int c = 0; c < SNDC_EXPANDED_CATS; ++c)
@@ -268,6 +378,7 @@ void VSNDCAllocHook::Detour(const bool bAttach) const
 			Warning(eDLL_T::ENGINE,
 				"[SNDC] client cat array expanded: 5->7 @ 0x%p (near-alloc), %d LEA refs patched\n",
 				(void*)g_pExpandedCats, refs);
+			RelocateBoolDefaults();
 		}
 		else
 			Warning(eDLL_T::ENGINE, "[SNDC] FATAL: VirtualAlloc near module failed\n");
@@ -287,8 +398,10 @@ void VSNDCAllocHook::Detour(const bool bAttach) const
 			else
 				Warning(eDLL_T::ENGINE, "[SNDC] %s: unexpected 0x%02X\n", label, site[3]);
 		};
-		patchBound(g_pCatBoundSrv, "catBound srv");
-		patchBound(g_pCatBoundCli, "catBound cli");
+		if (g_pExpandedCats)
+			patchBound(g_pCatBoundCli, "catBound cli");
+		else
+			Warning(eDLL_T::ENGINE, "[SNDC] catBound cli left stock: expanded array was not allocated\n");
 	}
 
 	// --- Hook AllocateInternalVar (CLIENT) ---

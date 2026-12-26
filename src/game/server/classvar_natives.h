@@ -12,6 +12,7 @@ class CSquirrelVM;
 
 void Script_RegisterClassVarNatives(CSquirrelVM* s);
 void ClassVar_BindShipped(void);
+bool ClassVar_AllowScriptSet(const char* pszKey, const char* pszValue);
 
 ///////////////////////////////////////////////////////////////////////////////
 class VClassVarNatives : public IDetour

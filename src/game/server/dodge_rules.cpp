@@ -42,6 +42,25 @@ static uint8_t s_duckGateOrig[6] = {};
 static constexpr ptrdiff_t PLAYER_OFF_DUCKSTATE = 0x65F0;
 static constexpr ptrdiff_t PLAYER_OFF_SUITPOWER = 0x5AC8;
 
+static SRWLOCK s_jumpGate = SRWLOCK_INIT;
+static thread_local int s_nJumpGateDepth = 0;
+
+struct JumpGateLock
+{
+	JumpGateLock(void)
+	{
+		if (s_nJumpGateDepth++ == 0)
+			AcquireSRWLockExclusive(&s_jumpGate);
+	}
+	~JumpGateLock(void)
+	{
+		if (--s_nJumpGateDepth == 0)
+			ReleaseSRWLockExclusive(&s_jumpGate);
+	}
+	JumpGateLock(const JumpGateLock&) = delete;
+	JumpGateLock& operator=(const JumpGateLock&) = delete;
+};
+
 static void DodgeRules_Diag(const uintptr_t ctx, const DodgeRulesCall_t& st, const bool bFired)
 {
 	const uintptr_t player = *reinterpret_cast<uintptr_t*>(ctx + DODGE_CTX_OFF_PLAYER);
@@ -81,8 +100,22 @@ static char DodgeRules_TitanJump(void* const ctx, const CPlayer* const player)
 	return result;
 }
 
+static constexpr ptrdiff_t PLAYER_OFF_GROUNDENT = 0x3C4;
+
+bool DodgeRules_HasDodgedInAir(const void* pPlayer)
+{
+	if (!pPlayer || TitanGate_IsTitanPlayer(pPlayer))
+		return false;
+	const uintptr_t player = reinterpret_cast<uintptr_t>(pPlayer);
+	if (*reinterpret_cast<const int*>(player + PLAYER_OFF_GROUNDENT) != -1)
+		return false;
+	return *reinterpret_cast<const float*>(player + s_layout.plrLastDodgeTime)
+		> *reinterpret_cast<const float*>(player + s_layout.plrLastTouchedGround);
+}
+
 static char __fastcall Hook_CGameMovement_Jump(void* ctx)
 {
+	JumpGateLock gate;
 	const uintptr_t c = reinterpret_cast<uintptr_t>(ctx);
 	CPlayer* const player = *reinterpret_cast<CPlayer**>(c + DODGE_CTX_OFF_PLAYER);
 	if (player && TitanGate_IsTitanPlayer(player))

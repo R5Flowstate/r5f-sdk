@@ -2,8 +2,7 @@
 //
 // Purpose: prediction twin of the dedi's jump pad launch state
 // (game/server/jumppad_parity.cpp): flight slow-mo and the relaunch ground
-// reset the pad scripts apply server-side, on the command they happen, and the
-// live tick that keeps a new pad from launching before this side has it.
+// reset the pad scripts apply server-side, on the command they happen.
 //
 //=============================================================================//
 #ifndef CLIENT_JUMPPAD_PREDICT_H

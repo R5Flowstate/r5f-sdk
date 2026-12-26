@@ -7,6 +7,7 @@
 
 
 #include "jetdrive.h"
+#include "hover_vehicle.h"
 #include "player_launch.h"
 #include "bridge_cmd_chain.h"
 #include "player.h"
@@ -22,24 +23,28 @@
 #include "mathlib/mathlib.h"
 #include "public/edict.h"
 #include "vscript_server.h"
+#include "vscript_server_natives.h"
+#include "script_error_guard.h"
 #include "trigger_cannon.h"
 #include "halfduck_zip_parity.h"
 #include "trigger_slip_diag.h"
 #include "move_sim_trace.h"
 #include "wallclimb.h"
 #include "wall_launch.h"
+#include "slip_touch_wire.h"
 #include "slope_launch.h"
 #include "autobunnyhop.h"
 #include "source_push.h"
 #include "armored_leap.h"
-#include "slide_gate_launch.h"
+#include "game/server/slide_gate_launch.h"
+#include <cmath>
 #include <cstring>
 #include <unordered_map>
 #include <unordered_set>
 
 // gpGlobals is defined in the game module; declare locally -- same pattern
 // snapshot_diag.cpp / vscript_player.cpp use.
-extern CGlobalVars* gpGlobals;
+#include "game/server/game_globals.h"
 
 //-----------------------------------------------------------------------------
 // Networked DPT_Time: gpGlobals->curtime, not Plat_FloatTime.
@@ -88,6 +93,8 @@ static ConVar sdk_jetdrive_anim_diag("sdk_jetdrive_anim_diag", "0",
 
 // Duck-cancel: IN_DUCK (0x4) plus 0x4000000. No named constant for the high bit.
 static constexpr int JETDRIVE_DUCKCANCEL_BUTTON_MASK = 0x4000004;
+static constexpr float kJetDriveSpeedMax = 100000.0f;
+static constexpr float kJetDrivePosMax = 1000000.0f;
 // S21 JetDriveAccel tests CMoveData+0x2C & IN_JUMP (0x2).
 static constexpr int JETDRIVE_DOUBLEJUMP_BUTTON_MASK = IN_JUMP;
 
@@ -185,7 +192,12 @@ static void JetDrive_FireCallback(CPlayer* const player, const char* const funcN
 		nArgs = 2;
 	}
 
-	g_pServerScript->ExecuteFunction(hFunc, args, nArgs, nullptr, nullptr);
+	ScriptErrorGuard_s guard;
+	ScriptErrorGuard_Begin(guard);
+	const bool bStatusError = g_pServerScript->ExecuteFunction(hFunc, args, nArgs, nullptr, nullptr) == SCRIPT_ERROR;
+	const bool bPendingCleared = ScriptErrorGuard_End(guard);
+	if (bStatusError || bPendingCleared)
+		Warning(eDLL_T::SERVER, "[JETDRIVE] %s SCRIPT_ERROR\n", funcName);
 }
 
 //-----------------------------------------------------------------------------
@@ -371,6 +383,11 @@ void JetDrive_Begin(CPlayer* player, float speed, float accel,
 {
 	if (!player)
 		return;
+	if (!ServerScript_EntityIsPlayer(player))
+	{
+		Warning(eDLL_T::SERVER, "[JETDRIVE] Begin rejected non-player\n");
+		return;
+	}
 
 	JetDriveState& s = s_jetDriveMapServer[player];
 
@@ -401,6 +418,11 @@ void JetDrive_End(CPlayer* player)
 {
 	if (!player)
 		return;
+	if (!ServerScript_EntityIsPlayer(player))
+	{
+		Warning(eDLL_T::SERVER, "[JETDRIVE] End rejected non-player\n");
+		return;
+	}
 
 	JetDriveState* const s = s_jetDriveMapServer.Find(player);
 	if (!s)
@@ -520,7 +542,7 @@ static int JetDrive_ButtonsPressed(void* mv)
 
 static void JetDrive_WriteMoveVelocity(void* mv, const Vector3D& vel)
 {
-	if (!mv)
+	if (!mv || !vel.IsValid() || !vel.IsReasonable(kJetDriveSpeedMax))
 		return;
 	float* const out = reinterpret_cast<float*>(
 		reinterpret_cast<uintptr_t>(mv) + JD_MV_OFF_VELOCITY);
@@ -540,14 +562,11 @@ static Vector3D JetDrive_ReadMoveVelocity(void* mv, const Vector3D& fallback)
 
 static Vector3D JetDrive_PlayerUp(CPlayer* player)
 {
-	if (player && v_CBaseEntity_EntityToWorldTransform)
+	if (const matrix3x4_t* const mat = CBaseEntity_EntityToWorld(player))
 	{
-		if (const matrix3x4_t* const mat = v_CBaseEntity_EntityToWorldTransform(player))
-		{
-			const Vector3D up(mat->m_flMatVal[0][2], mat->m_flMatVal[1][2], mat->m_flMatVal[2][2]);
-			if (up.LengthSqr() > 0.25f && up.LengthSqr() < 4.0f)
-				return up.NormalizedSafe(Vector3D(0.0f, 0.0f, 1.0f));
-		}
+		const Vector3D up(mat->m_flMatVal[0][2], mat->m_flMatVal[1][2], mat->m_flMatVal[2][2]);
+		if (up.LengthSqr() > 0.25f && up.LengthSqr() < 4.0f)
+			return up.NormalizedSafe(Vector3D(0.0f, 0.0f, 1.0f));
 	}
 	return Vector3D(0.0f, 0.0f, 1.0f);
 }
@@ -567,28 +586,25 @@ static Vector3D JetDrive_ResolveTargetPos(const JetDriveState& s)
 	if (!targetEnt)
 		return s.m_jetDriveTargetPos;
 
-	// Script offset is world-space. VectorTransform only if the matrix
-	// translation is the live origin -- identity-at-0 sends dest to 0.
+	// Offset is in the target's frame. Skip the transform when the frame has
+	// not been computed yet (translation away from the live origin).
 	TriggerPass_EnsureAbsOrigin(targetEnt);
 	const Vector3D origin = targetEnt->Diag_AbsOrigin();
-	if (v_CBaseEntity_EntityToWorldTransform)
+	if (const matrix3x4_t* const mat = CBaseEntity_EntityToWorld(targetEnt))
 	{
-		if (const matrix3x4_t* const mat = v_CBaseEntity_EntityToWorldTransform(targetEnt))
+		const Vector3D matOrg(mat->m_flMatVal[0][3], mat->m_flMatVal[1][3], mat->m_flMatVal[2][3]);
+		if ((matOrg - origin).LengthSqr() < 1.0f)
 		{
-			const Vector3D matOrg(mat->m_flMatVal[0][3], mat->m_flMatVal[1][3], mat->m_flMatVal[2][3]);
-			if ((matOrg - origin).LengthSqr() < 1.0f)
-			{
-				Vector3D world;
-				VectorTransform(s.m_jetDriveTargetEntOffset, *mat, world);
-				return world;
-			}
+			Vector3D world;
+			VectorTransform(s.m_jetDriveTargetEntOffset, *mat, world);
+			return world;
 		}
 	}
 	return origin + s.m_jetDriveTargetEntOffset;
 }
 
 // ctx of the FullWalkMove whose in-move slot already ran the mover.
-static void* s_pJetDriveSlotCtx = nullptr;
+static thread_local void* s_pJetDriveSlotCtx = nullptr;
 
 static void JetDrive_AccelFromMoveCtx(void* ctx, float dt)
 {
@@ -870,9 +886,21 @@ static SQRESULT Script_JetDrive_Begin(HSQUIRRELVM v)
 	if (!targetPosVec || !targetEntOffsetVec)
 		return SQ_ERROR;
 
-	JetDrive_Begin(reinterpret_cast<CPlayer*>(pEntity), static_cast<float>(speed), static_cast<float>(accel),
-		Vector3D(targetPosVec->x, targetPosVec->y, targetPosVec->z), targetEnt,
-		Vector3D(targetEntOffsetVec->x, targetEntOffsetVec->y, targetEntOffsetVec->z), static_cast<float>(timeOut));
+	const float flSpeed = static_cast<float>(speed);
+	const float flAccel = static_cast<float>(accel);
+	const float flTimeOut = static_cast<float>(timeOut);
+	const Vector3D vTarget(targetPosVec->x, targetPosVec->y, targetPosVec->z);
+	const Vector3D vOffset(targetEntOffsetVec->x, targetEntOffsetVec->y, targetEntOffsetVec->z);
+	if (!std::isfinite(flSpeed) || !std::isfinite(flAccel) || !std::isfinite(flTimeOut)
+		|| fabsf(flSpeed) > kJetDriveSpeedMax || fabsf(flAccel) > kJetDriveSpeedMax
+		|| flTimeOut < 0.0f || flTimeOut > kJetDriveSpeedMax
+		|| !vTarget.IsValid() || !vTarget.IsReasonable(kJetDrivePosMax)
+		|| !vOffset.IsValid() || !vOffset.IsReasonable(kJetDrivePosMax))
+	{
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	}
+
+	JetDrive_Begin(reinterpret_cast<CPlayer*>(pEntity), flSpeed, flAccel, vTarget, targetEnt, vOffset, flTimeOut);
 
 	SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 }
@@ -1004,6 +1032,12 @@ void JetDrive_RegisterScriptFunctions(ScriptClassDescriptor_t* playerStruct)
 
 static __int64 __fastcall Hook_CGameMovement_FullWalkMove_JetDrive(void* ctx)
 {
+	void* const pMovePlayer = ctx
+		? *reinterpret_cast<void**>(static_cast<char*>(ctx) + 8)
+		: nullptr;
+	if (HoverVehicle_BeforeFullWalkMove(pMovePlayer))
+		return 0;
+
 	MoveSimTrace_BeforeFullWalkMove(ctx);
 	AutoBunnyHop_BeforeFullWalkMove(ctx);
 	SourcePush_BeforeFullWalkMove(ctx);
@@ -1011,7 +1045,7 @@ static __int64 __fastcall Hook_CGameMovement_FullWalkMove_JetDrive(void* ctx)
 	PlayerLaunch_BeginFullWalkMove(ctx);
 	WallClimb_BeforeFullWalkMove(ctx);
 	ArmoredLeap_BeginFullWalkMove(ctx);
-	SlideGateLaunch_BeginFullWalkMove(ctx);
+	SlideGateLaunchS21_BeginFullWalkMove(ctx);
 	s_pJetDriveSlotCtx = nullptr;
 	const __int64 ret = v_CGameMovement__FullWalkMove
 		? v_CGameMovement__FullWalkMove(ctx)
@@ -1037,6 +1071,7 @@ static __int64 __fastcall Hook_CGameMovement_FullWalkMove_JetDrive(void* ctx)
 	MoveSimTrace_AfterFullWalkMove(ctx);
 	WallClimb_AfterFullWalkMove(ctx);
 	WallLaunch_AfterFullWalkMove(ctx);
+	SlipTouchWire_AfterFullWalkMove(ctx);
 	return ret;
 }
 

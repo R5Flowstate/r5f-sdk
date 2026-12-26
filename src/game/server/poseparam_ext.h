@@ -18,7 +18,16 @@ void __fastcall PoseParamExt_WireProxy(void* pProp, void* pStruct,
 
 // Extended slots published on the wire (24 - 12).
 int PoseParamExt_GetWireSlotCount(void);
+
+// Native callers: the script accessors' behaviour (silent miss, script-space value).
+int PoseParamExt_Lookup(void* pEntity, const char* pszName);
+void PoseParamExt_Set(void* pEntity, int idx, float value);
+bool PoseParamExt_AuthorRiderMoveYaw(void* player, float flDt);
+void PoseParamExt_AuthorRiderAim(void* player, float yawDeg, float pitchDeg);
 void PoseParamExt_LevelShutdown(void);
+
+// Control values of slots 12..23 (12 floats); false and zeros when none were set.
+bool PoseParamExt_ReadExtended(const void* pEntity, float* pOut);
 
 ///////////////////////////////////////////////////////////////////////////////
 class VPoseParamExt : public IDetour

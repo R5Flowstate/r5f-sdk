@@ -1,6 +1,8 @@
 #ifndef IDETOUR_H
 #define IDETOUR_H
 
+#include <vector>
+
 //-----------------------------------------------------------------------------
 // Null-target / pre-attach accounting (see idetour.cpp). Phase C reads these
 // so a class is never reported "Hooked" after only null DetourSetup calls.
@@ -21,6 +23,18 @@ void Detour_NoteAttachTarget(void* pFn, void* pDetour, void** ppPointer);
 void Detour_LinkSharedTargets(void);
 // Call before the detach pass: gives each linked hook back its own trampoline.
 void Detour_UnlinkSharedTargets(void);
+
+// Runtime hook chain for engine mods: true when the attach pass claimed pFn.
+bool Detour_TargetClaimed(void* pFn);
+// Appends pDetour at the end of the target's chain (after the shared-target link pass).
+// ppNextStore and ppHead both receive the code pDetour continues with, before it goes live.
+bool Detour_AppendRuntimeHook(void* pFn, void* pDetour, void** ppNextStore, void** ppHead);
+// The hooked function an SDK "original" pointer stands for; p itself when it is not one.
+void* Detour_ResolveTarget(void* p);
+// Removes a runtime hook that was appended (not the SDK entry hook).
+bool Detour_RemoveRuntimeHook(void* pFn, void* pDetour);
+// Drops one claim after a detach so the target reads as unclaimed again.
+void Detour_ForgetTarget(void* pFn, void* pDetour);
 
 // Names the V-class in every report above. Set around each Detour(true) call.
 void Detour_SetAttachingClass(const char* pszClass);

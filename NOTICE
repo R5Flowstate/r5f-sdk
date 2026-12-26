@@ -1,8 +1,12 @@
-s21-r5sdk NOTICE
-================
+R5Flowstate SDK NOTICE
+======================
 
 This repository mixes material under different terms. Read this file
 before redistributing any part of it.
+
+This tree builds the R5Flowstate SDK products: the S21 client product
+(`client.dll`), the S30 client product (`client_s30.dll`), the S3 dedicated
+server product (`server.dll`), and the injection loader (`loader.dll`).
 
 
 1. VALVE SOURCE SDK TERMS
@@ -32,8 +36,8 @@ Vendored source this tree compiles is listed in
 license/thirdpartylegalnotices.txt. Valve requires that file in any SDK
 distribution.
 
-This product does not use FMOD (audio is Miles), Discord Game SDK, or
-NVIDIA NvAPI. None of them are linked.
+The SDK does not link FMOD (audio is Miles), the Discord Game SDK, or
+NVIDIA NvAPI.
 
 AMD FidelityFX Frame Generation is loaded at runtime from
 amd_fidelityfx_dx12.dll next to the game executable. That DLL is not in

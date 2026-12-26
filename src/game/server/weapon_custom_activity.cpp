@@ -6,9 +6,11 @@
 //=============================================================================//
 #include "core/stdafx.h"
 #include "weapon_custom_activity.h"
+#include "akimbo.h"
 #include "player.h"
 #include "game/server/util_server.h"
 #include "game/shared/edict_dirty.h"
+#include "game/shared/dt_extend.h"
 #include "game/shared/activity.h"
 #include "game/shared/sdk_entity_state.h"
 #include "game/shared/vscript_gamedll_defs.h"
@@ -53,6 +55,8 @@ static constexpr ptrdiff_t WEAPON_OFF_CUSTOMACT_END    = 0x1250; // m_customActi
 static constexpr ptrdiff_t WEAPON_OFF_CUSTOMACT_FLAGS  = 0x1254; // m_customActivityFlags (char)
 static constexpr ptrdiff_t VIEWMODEL_OFF_PLAYBACKRATE  = 0xFF4;  // m_flPlaybackRate
 static constexpr ptrdiff_t PLAYER_OFF_BUTTONS          = 0x60DC; // m_nButtons
+static constexpr ptrdiff_t PLAYER_OFF_LATEST_MELEE     = 0x1714; // m_latestMeleeWeapon
+static constexpr ptrdiff_t PLAYER_OFF_MELEE_ACTIVE     = 0x6ECC; // m_melee.attackActive
 static constexpr int kWeapStateCustomActivity = 12;
 static constexpr int kInJump = 2; // IN_JUMP
 
@@ -155,6 +159,18 @@ void WeaponCustomAct_LevelShutdown(void)
 	s_pScriptStartWeapon = nullptr;
 }
 
+static void* WeaponCustomAct_PlayerOwner(void* pWeapon)
+{
+	const uint32_t hOwner = WeaponField<uint32_t>(pWeapon, WEAPON_OFF_OWNER);
+	void* const pOwner = SDKEntityState_Resolve(SDKEntityHandle(hOwner), ESide::Server);
+	if (!pOwner)
+		return nullptr;
+	const int16_t edictIdx = WeaponField<int16_t>(pOwner, 0x58); // edict index
+	if (edictIdx < 1 || UTIL_PlayerByIndex(edictIdx) != reinterpret_cast<CPlayer*>(pOwner))
+		return nullptr;
+	return pOwner;
+}
+
 //-----------------------------------------------------------------------------
 // weapon.StartCustomActivity( activity, flags ) -- flags are S21 WCAF_*.
 //-----------------------------------------------------------------------------
@@ -188,6 +204,15 @@ static char Hook_StartCustomActivityScript(void* pWeapon, const char* pszActivit
 		MarkEntityEdictDirty(pWeapon);
 	}
 	s_wcafState[pWeapon] = WcafState_t{ static_cast<uint16_t>(flags), static_cast<uint8_t>(s3) };
+
+	// Offhand selection records the melee weapon. A held weapon skips that step,
+	// but the deferred hit event still reads it.
+	if (pszActivity && std::strncmp(pszActivity, "ACT_VM_MELEE_", sizeof("ACT_VM_MELEE_") - 1) == 0)
+	{
+		void* const pOwner = WeaponCustomAct_PlayerOwner(pWeapon);
+		if (pOwner && WeaponField<bool>(pOwner, PLAYER_OFF_MELEE_ACTIVE))
+			WeaponField<uint32_t>(pOwner, PLAYER_OFF_LATEST_MELEE) = SDKEntityState_GetHandle(pWeapon).Raw();
+	}
 
 	if (bridge_wcaf_trace.GetBool())
 		Msg(eDLL_T::SERVER, "[WCAF] start '%s' weapon=%p s21=0x%X s3=0x%X start=0x%X\n",
@@ -238,7 +263,12 @@ static __int64 Hook_WeaponFrame(void* pWeapon, void* pPlayer)
 				Msg(eDLL_T::SERVER, "[WCAF] melee raise on complete weapon=%p\n", pWeapon);
 		}
 	}
-	return v_WeaponX_WeaponFrame(pWeapon, pPlayer);
+	AkimboFrameMilestone_t saved;
+	const bool bBorrowed = AkimboBridge_BeginWeaponFrame(pWeapon, saved);
+	const __int64 nResult = v_WeaponX_WeaponFrame(pWeapon, pPlayer);
+	if (bBorrowed)
+		AkimboBridge_EndWeaponFrame(pWeapon, saved);
+	return nResult;
 }
 
 //-----------------------------------------------------------------------------
@@ -281,12 +311,8 @@ static void WeaponCustomAct_StartGesture(void* pWeapon, const char* pszGesture)
 
 	if (!v_Player_StartWeaponGesture)
 		return;
-	const uint32_t hOwner = WeaponField<uint32_t>(pWeapon, WEAPON_OFF_OWNER);
-	void* const pOwner = SDKEntityState_Resolve(SDKEntityHandle(hOwner), ESide::Server);
+	void* const pOwner = WeaponCustomAct_PlayerOwner(pWeapon);
 	if (!pOwner)
-		return;
-	const int16_t edictIdx = WeaponField<int16_t>(pOwner, 0x58); // edict index
-	if (edictIdx < 1 || UTIL_PlayerByIndex(edictIdx) != reinterpret_cast<CPlayer*>(pOwner))
 		return;
 
 	v_Player_StartWeaponGesture(pOwner, pWeapon, static_cast<unsigned int>(activity), -1, -1.0f, 1);
@@ -297,6 +323,13 @@ static SQRESULT Script_StartCustomActivityDetailed(HSQUIRRELVM v)
 	void* pWeapon = nullptr;
 	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pWeapon)) || !pWeapon)
 		return SQ_ERROR;
+	if (!DTExtend_EntityHasSendTable(pWeapon, "DT_WeaponX"))
+	{
+		static int s_nWarns = 0;
+		if (s_nWarns++ < 8)
+			Warning(eDLL_T::SERVER, "[WCAF] StartCustomActivityDetailed on a non-weapon entity -- ignored\n");
+		return SQ_ERROR;
+	}
 
 	const SQChar* pszActivity = nullptr;
 	SQInteger flags = 0;

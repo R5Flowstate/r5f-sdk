@@ -28,6 +28,8 @@ static constexpr const char* const kUnknownMaterialName = "<unknown>";
 
 // Allocated size of each loaded pak's slab buffers, by loadedPaks slot; bounds relation reads.
 static size_t s_pakSlabBufferSizes[PAK_MAX_LOADED_PAKS][PAK_SLAB_BUFFER_TYPES];
+static bool s_pakOpenedFromMod[PAK_MAX_LOADED_PAKS];
+static bool s_pakDecodeFailed[PAK_MAX_LOADED_PAKS];
 
 static const char* Pak_GetMaterialName(const PakAssetShort_s& assetInfo)
 {
@@ -427,11 +429,12 @@ static uint32_t Pak_ProcessRemainingPagePointers(PakFile_s* const pak)
 }
 
 // Page indices here are the loader's running count, which passes the page count once pages
-// wrap, so a stock pageEnd past it is real. Only a mod pak's is clamped: a mod-authored
-// pageEnd past its own pages would wait forever.
+// wrap, so a stock pageEnd past it is real. Only a pak opened from mods is clamped: a
+// mod-authored pageEnd past its own pages would wait forever.
 static uint32_t Pak_AssetPageEnd(const PakFile_s* const pak, const PakAsset_s* const pakAsset)
 {
-    if (Pak_IsModSourcedPath(pak->GetName()))
+    const int nSlot = pak->memoryData.pakId & PAK_MAX_LOADED_PAKS_MASK;
+    if (Pak_IsModSourcedPath(pak->GetName()) || s_pakOpenedFromMod[nSlot])
         return Min<uint32_t>(pakAsset->pageEnd, pak->GetPageCount());
     return pakAsset->pageEnd;
 }
@@ -536,6 +539,14 @@ static const int s_patchCmdToBytesToProcess[] = { CMD_INVALID, CMD_INVALID, CMD_
 //----------------------------------------------------------------------------------
 static bool Pak_ProcessPakFile(PakFile_s* const pak)
 {
+    const int nDecodeSlot = pak->memoryData.pakId & PAK_MAX_LOADED_PAKS_MASK;
+    if (s_pakDecodeFailed[nDecodeSlot])
+    {
+        if (g_pakGlobals)
+            g_pakGlobals->loadedPaks[nDecodeSlot].status = PakStatus_e::PAK_STATUS_ERROR;
+        return false;
+    }
+
     PakFileStream_s* const fileStream = &pak->fileStream;
     PakMemoryData_s* const memoryData = &pak->memoryData;
 
@@ -621,6 +632,8 @@ static bool Pak_ProcessPakFile(PakFile_s* const pak)
                     streamDesc->compressedSize - (streamDesc->dataOffset - sizeof(PakFileHeader_s)),
                     streamDesc->dataOffset - sizeof(PakFileHeader_s), sizeof(PakFileHeader_s), streamDesc->compressionMode);
 
+                pak->pakDecoder.fileSize = PAK_DECODE_OUT_RING_BUFFER_SIZE;
+
                 if (decompressedSize != streamDesc->decompressedSize)
                     Error(eDLL_T::RTECH, EXIT_FAILURE,
                         "Error reading pak file \"%s\" with decoder \"%s\" -- decompressed size %zu doesn't match expected value %zu\n",
@@ -650,6 +663,14 @@ static bool Pak_ProcessPakFile(PakFile_s* const pak)
                 {
                     DevMsg(eDLL_T::RTECH, "%s: pak '%s' decoded successfully\n", __FUNCTION__, pak->GetName());
                     pak->pakDecoder.zstreamContext = nullptr;
+                }
+                else if (pak->pakDecoder.decodeMode == PakDecodeMode_e::MODE_DISABLED)
+                {
+                    Warning(eDLL_T::RTECH, "[PAK-PARSE] decode failed for '%s'\n", pak->GetName());
+                    s_pakDecodeFailed[pak->memoryData.pakId & PAK_MAX_LOADED_PAKS_MASK] = true;
+                    if (g_pakGlobals)
+                        g_pakGlobals->loadedPaks[pak->memoryData.pakId & PAK_MAX_LOADED_PAKS_MASK].status = PakStatus_e::PAK_STATUS_ERROR;
+                    return false;
                 }
             }
         }
@@ -1081,7 +1102,7 @@ static bool Pak_ProcessAssets(PakLoadedInfo_s* const loadedInfo)
     return true;
 }
 
-static void Pak_StubInvalidAssetBinds(PakFile_s* const pak, PakSlabDescriptor_s* const desc)
+static bool Pak_StubInvalidAssetBinds(PakFile_s* const pak, PakSlabDescriptor_s* const desc)
 {
     for (uint32_t i = 0; i < pak->GetAssetCount(); ++i)
     {
@@ -1102,6 +1123,13 @@ static void Pak_StubInvalidAssetBinds(PakFile_s* const pak, PakSlabDescriptor_s*
             assetBinding->unloadAssetFunc = nullptr;
             assetBinding->replaceAssetFunc = nullptr;
             assetBinding->allocator = AlignedMemAlloc();
+            if (asset->headerSize > PAK_MAX_ASSET_HEADER)
+            {
+                Warning(eDLL_T::RTECH, "[PAK-SLAB] asset %u header %u exceeds %u in '%s'\n",
+                    i, asset->headerSize, PAK_MAX_ASSET_HEADER, pak->GetName());
+                return false;
+            }
+
             assetBinding->headerSize = asset->headerSize;
             assetBinding->structSize = asset->headerSize;
             // Nothing has validated headPtr yet; the asset pass that follows rejects a bad index.
@@ -1127,6 +1155,8 @@ static void Pak_StubInvalidAssetBinds(PakFile_s* const pak, PakSlabDescriptor_s*
             );
         }
     }
+
+    return true;
 }
 
 static bool Pak_StartLoadingPak(PakLoadedInfo_s* const loadedInfo)
@@ -1144,7 +1174,11 @@ static bool Pak_StartLoadingPak(PakLoadedInfo_s* const loadedInfo)
 
     PakSlabDescriptor_s slabDesc = {};
 
-    Pak_StubInvalidAssetBinds(pakFile, &slabDesc);
+    if (!Pak_StubInvalidAssetBinds(pakFile, &slabDesc))
+    {
+        loadedInfo->status = PakStatus_e::PAK_STATUS_ERROR;
+        return false;
+    }
 
     const uint32_t numAssets = pakFile->GetAssetCount();
 
@@ -1171,7 +1205,11 @@ static bool Pak_StartLoadingPak(PakLoadedInfo_s* const loadedInfo)
         return false;
     }
 
-    Pak_AlignSlabHeaders(pakFile, &slabDesc);
+    if (!Pak_AlignSlabHeaders(pakFile, &slabDesc))
+    {
+        loadedInfo->status = PakStatus_e::PAK_STATUS_ERROR;
+        return false;
+    }
     Pak_AlignSlabData(pakFile, &slabDesc);
 
     // allocate slab buffers with predetermined alignments; pages will be
@@ -1254,6 +1292,8 @@ static bool Pak_SetupBuffersAndLoad(const PakHandle_t pakId)
 {
     PakLoadedInfo_s* const loadedInfo = Pak_GetPakInfo(pakId);
     loadedInfo->status = PAK_STATUS_LOAD_STARTING;
+    s_pakOpenedFromMod[pakId & PAK_MAX_LOADED_PAKS_MASK] = false;
+    s_pakDecodeFailed[pakId & PAK_MAX_LOADED_PAKS_MASK] = false;
 
     const char* pakFilePath = loadedInfo->fileName;
     assert(pakFilePath);
@@ -1302,6 +1342,7 @@ static bool Pak_SetupBuffersAndLoad(const PakHandle_t pakId)
 
     loadedInfo->fileHandle = pakFileHandle;
     pakFilePath = actualLoadPath; // Update it to our actual load path.
+    s_pakOpenedFromMod[pakId & PAK_MAX_LOADED_PAKS_MASK] = Pak_IsModSourcedPath(pakFilePath);
 
     // File is truncated or corrupt.
     if (totalPakFileBufSize < sizeof(PakFileHeader_s))
@@ -1473,25 +1514,26 @@ static bool Pak_SetupBuffersAndLoad(const PakHandle_t pakId)
         return false;
     }
 
-    if (Pak_IsModSourcedPath(loadedInfo->fileName) && totalPakFileBufSize < pakHdr.compressedSize)
+    if (Pak_IsModSourcedPath(pakFilePath) && totalPakFileBufSize < pakHdr.compressedSize)
     {
         Warning(eDLL_T::RTECH, "[PAK-PARSE] mod pak '%s' is %zu bytes, header declares %llu; refused\n",
-            loadedInfo->fileName, totalPakFileBufSize, pakHdr.compressedSize);
+            pakFilePath, totalPakFileBufSize, pakHdr.compressedSize);
         loadedInfo->status = PakStatus_e::PAK_STATUS_ERROR;
         return false;
     }
 
     // Patch files are opened from the base install, which a mod cannot supply.
-    if (patchIndex && Pak_IsModSourcedPath(loadedInfo->fileName))
+    if (patchIndex && Pak_IsModSourcedPath(pakFilePath))
     {
         Warning(eDLL_T::RTECH, "[PAK-PARSE] mod pak '%s' declares %hu patches; refused\n",
-            loadedInfo->fileName, patchIndex);
+            pakFilePath, patchIndex);
         loadedInfo->status = PakStatus_e::PAK_STATUS_ERROR;
         return false;
     }
 
     const size_t streamingFilesBufSize = pakHdr.streamingFilesBufSize[STREAMING_SET_OPTIONAL] + pakHdr.streamingFilesBufSize[STREAMING_SET_MANDATORY];
     const size_t memPagePointersBufSize = 8 * memPageCount;
+    const size_t nOnDiskBytes = totalPakFileBufSize;
 
     totalPakFileBufSize = streamingFilesBufSize
         + (patchIndex != 0 ? 8 : 0)
@@ -1503,6 +1545,23 @@ static bool Pak_SetupBuffersAndLoad(const PakHandle_t pakId)
                 + 3 * memPageCount
                 + 2 * (uint64_t(pakHdr.pointerCount) + pakHdr.usesCount + 16i64 + 2 * (assetCount + patchIndex + 4 * assetCount + memSlabCount))))
         + v32;
+
+    if (Pak_IsModSourcedPath(pakFilePath))
+    {
+        const uint64_t nGuidBytes = sizeof(PakGuidDescriptor_s) * uint64_t(pakHdr.usesCount) + 8;
+        const uint64_t nBudget = nOnDiskBytes > (1ull << 20)
+            ? uint64_t(nOnDiskBytes) * 8
+            : (8ull << 20);
+
+        if (uint64_t(totalPakFileBufSize) > nBudget || nGuidBytes > nBudget)
+        {
+            Warning(eDLL_T::RTECH,
+                "[PAK-PARSE] mod pak '%s' header tables (%zu + %llu) exceed budget %llu for a %zu byte file\n",
+                pakFilePath, totalPakFileBufSize, nGuidBytes, nBudget, nOnDiskBytes);
+            loadedInfo->status = PakStatus_e::PAK_STATUS_ERROR;
+            return false;
+        }
+    }
 
     const __int64 v80 = 4 * assetCount;
     const uint64_t v90 = totalPakFileBufSize + 2080;
@@ -1530,7 +1589,7 @@ static bool Pak_SetupBuffersAndLoad(const PakHandle_t pakId)
         ringBufferOutSize = PAK_DECODE_IN_RING_BUFFER_SIZE;
     }
 
-    if (ringBufferOutSize > pakHdr.decompressedSize && !patchIndex)
+    if (!isCompressed && ringBufferOutSize > pakHdr.decompressedSize && !patchIndex)
         ringBufferOutSize = (pakHdr.decompressedSize + PAK_DECODE_IN_RING_BUFFER_SMALL_MASK) & 0xFFFFFFFFFFFFF000ui64;
 
     if (!isCompressed && ringBufferOutSize < PAK_DECODE_IN_RING_BUFFER_SIZE && pakHdr.compressedSize > ringBufferOutSize)
@@ -1729,6 +1788,8 @@ static constexpr const char* const kUnknownMaterialName = "<unknown>";
 
 // Allocated size of each loaded pak's slab buffers, by loadedPaks slot; bounds relation reads.
 static size_t s_pakSlabBufferSizes[PAK_MAX_LOADED_PAKS][PAK_SLAB_BUFFER_TYPES];
+static bool s_pakOpenedFromMod[PAK_MAX_LOADED_PAKS];
+static bool s_pakDecodeFailed[PAK_MAX_LOADED_PAKS];
 
 
 static const char* Pak_GetMaterialName(const PakAssetShort_s& assetInfo)
@@ -1956,9 +2017,8 @@ static bool Pak_ResolveAssetDependency(const PakFile_s* const pak, PakGuid_t cur
     UNREACHABLE();
 }
 
-// A relation slot must lie inside the slab buffer its page was copied into (pages are
-// checked against that buffer at copy time). The buffer type comes from the page's own
-// slab header, not from the address. Only a buffer that no longer exists is let through.
+// A relation slot must lie inside the slab its page was copied into. A missing
+// or zero-length slab is not in range.
 static bool Pak_RelationStaysInSlab(const PakFile_s* const pak, const uint32_t pageIndex, const uint32_t offset)
 {
     const uint32_t slabIndex = pak->memoryData.pageHeaders[pageIndex].slabIndex;
@@ -1970,10 +2030,10 @@ static bool Pak_RelationStaysInSlab(const PakFile_s* const pak, const uint32_t p
     const uint8_t* const slabBase = static_cast<const uint8_t*>(g_pakGlobals->loadedPaks[nSlot].slabBuffers[slabType]);
     const size_t slabSize = s_pakSlabBufferSizes[nSlot][slabType];
     if (!slabBase || !slabSize)
-        return true;
+        return false;
 
     const uint8_t* const pageBase = pak->memoryData.memPageBuffers[pageIndex];
-    if (pageBase < slabBase)
+    if (!pageBase || pageBase < slabBase)
         return false;
 
     return uint64_t(pageBase - slabBase) + offset + sizeof(void*) <= slabSize;
@@ -2123,7 +2183,13 @@ static uint32_t Pak_ProcessRemainingPagePointers(PakFile_s* const pak)
         if (ptr->index >= pak->GetPageCount())
             continue;
 
+        if (!Pak_RelationStaysInSlab(pak, ptr->index, ptr->offset))
+            continue;
+
         uint8_t* const tgtBuf = pak->memoryData.memPageBuffers[ptr->index];
+        if (!tgtBuf)
+            continue;
+
         ptr->ptr = tgtBuf + ptr->offset;
     }
 
@@ -2131,11 +2197,12 @@ static uint32_t Pak_ProcessRemainingPagePointers(PakFile_s* const pak)
 }
 
 // Page indices here are the loader's running count, which passes the page count once pages
-// wrap, so a stock pageEnd past it is real. Only a mod pak's is clamped: a mod-authored
-// pageEnd past its own pages would wait forever.
+// wrap, so a stock pageEnd past it is real. Only a pak opened from mods is clamped: a
+// mod-authored pageEnd past its own pages would wait forever.
 static uint32_t Pak_AssetPageEnd(const PakFile_s* const pak, const PakAsset_s* const pakAsset)
 {
-    if (Pak_IsModSourcedPath(pak->GetName()))
+    const int nSlot = pak->memoryData.pakId & PAK_MAX_LOADED_PAKS_MASK;
+    if (Pak_IsModSourcedPath(pak->GetName()) || s_pakOpenedFromMod[nSlot])
         return Min<uint32_t>(pakAsset->pageEnd, pak->GetPageCount());
     return pakAsset->pageEnd;
 }
@@ -2240,6 +2307,14 @@ static const int s_patchCmdToBytesToProcess[] = { CMD_INVALID, CMD_INVALID, CMD_
 //----------------------------------------------------------------------------------
 static bool Pak_ProcessPakFile(PakFile_s* const pak)
 {
+    const int nDecodeSlot = pak->memoryData.pakId & PAK_MAX_LOADED_PAKS_MASK;
+    if (s_pakDecodeFailed[nDecodeSlot])
+    {
+        if (g_pakGlobals)
+            g_pakGlobals->loadedPaks[nDecodeSlot].status = PakStatus_e::PAK_STATUS_ERROR;
+        return false;
+    }
+
     PakFileStream_s* const fileStream = &pak->fileStream;
     PakMemoryData_s* const memoryData = &pak->memoryData;
 
@@ -2325,6 +2400,8 @@ static bool Pak_ProcessPakFile(PakFile_s* const pak)
                     streamDesc->compressedSize - (streamDesc->dataOffset - sizeof(PakFileHeader_s)),
                     streamDesc->dataOffset - sizeof(PakFileHeader_s), sizeof(PakFileHeader_s), streamDesc->compressionMode);
 
+                pak->pakDecoder.fileSize = PAK_DECODE_OUT_RING_BUFFER_SIZE;
+
                 if (decompressedSize != streamDesc->decompressedSize)
                     Error(eDLL_T::RTECH, EXIT_FAILURE,
                         "Error reading pak file \"%s\" with decoder \"%s\" -- decompressed size %zu doesn't match expected value %zu\n",
@@ -2354,6 +2431,14 @@ static bool Pak_ProcessPakFile(PakFile_s* const pak)
                 {
                     DevMsg(eDLL_T::RTECH, "%s: pak '%s' decoded successfully\n", __FUNCTION__, pak->GetName());
                     pak->pakDecoder.zstreamContext = nullptr;
+                }
+                else if (pak->pakDecoder.decodeMode == PakDecodeMode_e::MODE_DISABLED)
+                {
+                    Warning(eDLL_T::RTECH, "[PAK-PARSE] decode failed for '%s'\n", pak->GetName());
+                    s_pakDecodeFailed[pak->memoryData.pakId & PAK_MAX_LOADED_PAKS_MASK] = true;
+                    if (g_pakGlobals)
+                        g_pakGlobals->loadedPaks[pak->memoryData.pakId & PAK_MAX_LOADED_PAKS_MASK].status = PakStatus_e::PAK_STATUS_ERROR;
+                    return false;
                 }
             }
         }
@@ -2785,7 +2870,7 @@ static bool Pak_ProcessAssets(PakLoadedInfo_s* const loadedInfo)
     return true;
 }
 
-static void Pak_StubInvalidAssetBinds(PakFile_s* const pak, PakSlabDescriptor_s* const desc)
+static bool Pak_StubInvalidAssetBinds(PakFile_s* const pak, PakSlabDescriptor_s* const desc)
 {
     for (uint32_t i = 0; i < pak->GetAssetCount(); ++i)
     {
@@ -2806,6 +2891,13 @@ static void Pak_StubInvalidAssetBinds(PakFile_s* const pak, PakSlabDescriptor_s*
             assetBinding->unloadAssetFunc = nullptr;
             assetBinding->replaceAssetFunc = nullptr;
             assetBinding->allocator = AlignedMemAlloc();
+            if (asset->headerSize > PAK_MAX_ASSET_HEADER)
+            {
+                Warning(eDLL_T::RTECH, "[PAK-SLAB] asset %u header %u exceeds %u in '%s'\n",
+                    i, asset->headerSize, PAK_MAX_ASSET_HEADER, pak->GetName());
+                return false;
+            }
+
             assetBinding->headerSize = asset->headerSize;
             assetBinding->structSize = asset->headerSize;
             // Nothing has validated headPtr yet; the asset pass that follows rejects a bad index.
@@ -2816,6 +2908,8 @@ static void Pak_StubInvalidAssetBinds(PakFile_s* const pak, PakSlabDescriptor_s*
 
         (void)assetBinding;
     }
+
+    return true;
 }
 
 static bool Pak_StartLoadingPak(PakLoadedInfo_s* const loadedInfo)
@@ -2833,7 +2927,11 @@ static bool Pak_StartLoadingPak(PakLoadedInfo_s* const loadedInfo)
 
     PakSlabDescriptor_s slabDesc = {};
 
-    Pak_StubInvalidAssetBinds(pakFile, &slabDesc);
+    if (!Pak_StubInvalidAssetBinds(pakFile, &slabDesc))
+    {
+        loadedInfo->status = PakStatus_e::PAK_STATUS_ERROR;
+        return false;
+    }
 
     const uint32_t numAssets = pakFile->GetAssetCount();
 
@@ -2860,7 +2958,11 @@ static bool Pak_StartLoadingPak(PakLoadedInfo_s* const loadedInfo)
         return false;
     }
 
-    Pak_AlignSlabHeaders(pakFile, &slabDesc);
+    if (!Pak_AlignSlabHeaders(pakFile, &slabDesc))
+    {
+        loadedInfo->status = PakStatus_e::PAK_STATUS_ERROR;
+        return false;
+    }
     Pak_AlignSlabData(pakFile, &slabDesc);
 
     // allocate slab buffers with predetermined alignments; pages will be
@@ -2980,6 +3082,8 @@ static bool Pak_SetupBuffersAndLoad(const PakHandle_t pakId)
 {
     PakLoadedInfo_s* const loadedInfo = Pak_GetPakInfo(pakId);
     loadedInfo->status = PAK_STATUS_LOAD_STARTING;
+    s_pakOpenedFromMod[pakId & PAK_MAX_LOADED_PAKS_MASK] = false;
+    s_pakDecodeFailed[pakId & PAK_MAX_LOADED_PAKS_MASK] = false;
 
     const char* pakFilePath = loadedInfo->fileName;
     assert(pakFilePath);
@@ -3028,6 +3132,7 @@ static bool Pak_SetupBuffersAndLoad(const PakHandle_t pakId)
 
     loadedInfo->fileHandle = pakFileHandle;
     pakFilePath = actualLoadPath; // Update it to our actual load path.
+    s_pakOpenedFromMod[pakId & PAK_MAX_LOADED_PAKS_MASK] = Pak_IsModSourcedPath(pakFilePath);
 
     // File is truncated or corrupt.
     if (totalPakFileBufSize < sizeof(PakFileHeader_s))
@@ -3149,25 +3254,26 @@ static bool Pak_SetupBuffersAndLoad(const PakHandle_t pakId)
         return false;
     }
 
-    if (Pak_IsModSourcedPath(loadedInfo->fileName) && totalPakFileBufSize < pakHdr.compressedSize)
+    if (Pak_IsModSourcedPath(pakFilePath) && totalPakFileBufSize < pakHdr.compressedSize)
     {
         Warning(eDLL_T::RTECH, "[PAK-PARSE] mod pak '%s' is %zu bytes, header declares %llu; refused\n",
-            loadedInfo->fileName, totalPakFileBufSize, pakHdr.compressedSize);
+            pakFilePath, totalPakFileBufSize, pakHdr.compressedSize);
         loadedInfo->status = PakStatus_e::PAK_STATUS_ERROR;
         return false;
     }
 
     // Patch files are opened from the base install, which a mod cannot supply.
-    if (patchIndex && Pak_IsModSourcedPath(loadedInfo->fileName))
+    if (patchIndex && Pak_IsModSourcedPath(pakFilePath))
     {
         Warning(eDLL_T::RTECH, "[PAK-PARSE] mod pak '%s' declares %hu patches; refused\n",
-            loadedInfo->fileName, patchIndex);
+            pakFilePath, patchIndex);
         loadedInfo->status = PakStatus_e::PAK_STATUS_ERROR;
         return false;
     }
 
     const size_t streamingFilesBufSize = pakHdr.streamingFilesBufSize[STREAMING_SET_OPTIONAL] + pakHdr.streamingFilesBufSize[STREAMING_SET_MANDATORY];
     const size_t memPagePointersBufSize = 8 * memPageCount;
+    const size_t nOnDiskBytes = totalPakFileBufSize;
 
     totalPakFileBufSize = streamingFilesBufSize
         + (patchIndex != 0 ? 8 : 0)
@@ -3179,6 +3285,23 @@ static bool Pak_SetupBuffersAndLoad(const PakHandle_t pakId)
                 + 3 * memPageCount
                 + 2 * (uint64_t(pakHdr.pointerCount) + pakHdr.usesCount + 16i64 + 2 * (assetCount + patchIndex + 4 * assetCount + memSlabCount))))
         + v32;
+
+    if (Pak_IsModSourcedPath(pakFilePath))
+    {
+        const uint64_t nGuidBytes = sizeof(PakGuidDescriptor_s) * uint64_t(pakHdr.usesCount) + 8;
+        const uint64_t nBudget = nOnDiskBytes > (1ull << 20)
+            ? uint64_t(nOnDiskBytes) * 8
+            : (8ull << 20);
+
+        if (uint64_t(totalPakFileBufSize) > nBudget || nGuidBytes > nBudget)
+        {
+            Warning(eDLL_T::RTECH,
+                "[PAK-PARSE] mod pak '%s' header tables (%zu + %llu) exceed budget %llu for a %zu byte file\n",
+                pakFilePath, totalPakFileBufSize, nGuidBytes, nBudget, nOnDiskBytes);
+            loadedInfo->status = PakStatus_e::PAK_STATUS_ERROR;
+            return false;
+        }
+    }
 
     const __int64 v80 = 4 * assetCount;
     const uint64_t v90 = totalPakFileBufSize + 2080;
@@ -3206,7 +3329,7 @@ static bool Pak_SetupBuffersAndLoad(const PakHandle_t pakId)
         ringBufferOutSize = PAK_DECODE_IN_RING_BUFFER_SIZE;
     }
 
-    if (ringBufferOutSize > pakHdr.decompressedSize && !patchIndex)
+    if (!isCompressed && ringBufferOutSize > pakHdr.decompressedSize && !patchIndex)
         ringBufferOutSize = (pakHdr.decompressedSize + PAK_DECODE_IN_RING_BUFFER_SMALL_MASK) & 0xFFFFFFFFFFFFF000ui64;
 
     if (!isCompressed && ringBufferOutSize < PAK_DECODE_IN_RING_BUFFER_SIZE && pakHdr.compressedSize > ringBufferOutSize)

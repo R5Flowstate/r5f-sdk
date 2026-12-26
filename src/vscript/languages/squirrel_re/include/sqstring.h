@@ -10,9 +10,9 @@
 struct SQString
 {
 	void* _vftable;
-	SQUnsignedInteger _uiRef;
-	SQUnsignedInteger pad0C;
 	SQObject* _weakref; // this is not an sqobject!
+	SQUnsignedInteger _uiRef;
+	SQUnsignedInteger _context;
 	SQSharedState* _sharedstate;
 	SQInteger _len;
 	char gap24[4];

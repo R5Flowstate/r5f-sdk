@@ -9,6 +9,7 @@
 #include "core/stdafx.h"
 #include "tier0/dbg.h"
 #include "tier0/module.h"
+#include "tier0/memory_patch.h"
 #include "tier0/commandline.h"
 #include "tier1/convar.h"
 #include "thirdparty/detours/include/idetour.h"
@@ -42,37 +43,6 @@ void PersistenceExt_ApplyItemsAllocatedRaise(void);
 bool PersistenceBvo_IsArmed(void)
 {
 	return s_bArmed;
-}
-
-//-----------------------------------------------------------------------------
-// Allocate a small executable thunk page within +-2 GB of `nearAddr`. Used
-// because the SDK DLL loads ~22 GB away from r5apex_ds.exe so a direct E8
-// CALL can't reach our Hook function -- we bounce through a thunk that does
-// `mov rax, imm64; jmp rax` (12 bytes).
-//-----------------------------------------------------------------------------
-static uint8_t* AllocateNearThunk(uintptr_t nearAddr, size_t size)
-{
-	for (int dir = 1; dir >= -1; dir -= 2)
-	{
-		uintptr_t scanAddr = (nearAddr + dir * 0x10000000ULL) & ~0xFFFFULL;
-		for (int attempt = 0; attempt < 4096; ++attempt)
-		{
-			const uintptr_t tryAddr = scanAddr + dir * attempt * 0x10000ULL;
-			const int64_t   dist    = (int64_t)tryAddr - (int64_t)nearAddr;
-			if (dist > 0x70000000LL || dist < -0x70000000LL) break;
-
-			MEMORY_BASIC_INFORMATION mbi{};
-			if (VirtualQuery((void*)tryAddr, &mbi, sizeof(mbi)) != sizeof(mbi))
-				continue;
-			if (mbi.State != MEM_FREE || mbi.RegionSize < size)
-				continue;
-
-			void* p = VirtualAlloc((void*)tryAddr, size,
-				MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-			if (p) return (uint8_t*)p;
-		}
-	}
-	return nullptr;
 }
 
 // AddVarToStruct: (pdef, struct_ptr, type, meta, name, array_spec) -> bool/char
@@ -230,7 +200,7 @@ void VPersistenceBaseVarOverflow::Detour(const bool bAttach) const
 		// Allocate a near-thunk so the 5-byte CALL can reach. Engine and SDK
 		// DLL can be > 2 GB apart so a direct E8 disp32 to our Hook function
 		// is out of range. The thunk does `mov rax, imm64; jmp rax`.
-		g_pMemmoveThunk = AllocateNearThunk((uintptr_t)pCall, 16);
+		g_pMemmoveThunk = Mem_AllocNearModule(g_GameDll, 16);
 		if (!g_pMemmoveThunk)
 		{
 			Warning(eDLL_T::ENGINE,
@@ -248,6 +218,17 @@ void VPersistenceBaseVarOverflow::Detour(const bool bAttach) const
 		*(uint64_t*)(g_pMemmoveThunk + 2) = (uint64_t)&Hook_BaseVarMemmove;
 		g_pMemmoveThunk[10] = 0xFF;
 		g_pMemmoveThunk[11] = 0xE0;
+		DWORD thunkProt = 0;
+		if (!VirtualProtect(g_pMemmoveThunk, 16, PAGE_EXECUTE_READ, &thunkProt))
+		{
+			Warning(eDLL_T::ENGINE, "[PDEF-BVO] VirtualProtect failed on near-thunk\n");
+			VirtualFree(g_pMemmoveThunk, 0, MEM_RELEASE);
+			g_pMemmoveThunk = nullptr;
+			std::free(g_pOverflowBuf);
+			g_pOverflowBuf = nullptr;
+			s_bArmed = false;
+			return;
+		}
 		FlushInstructionCache(GetCurrentProcess(), g_pMemmoveThunk, 12);
 
 		// Compute new disp from call site to thunk.
@@ -257,7 +238,7 @@ void VPersistenceBaseVarOverflow::Detour(const bool bAttach) const
 		{
 			Warning(eDLL_T::ENGINE,
 				"[PDEF-BVO] near-thunk at 0x%p still out of +-2GB from "
-				"call site 0x%p (disp=0x%llX) -- AllocateNearThunk bug\n",
+				"call site 0x%p (disp=0x%llX)\n",
 				(void*)g_pMemmoveThunk, (void*)pCall,
 				(long long)newDisp);
 			std::free(g_pOverflowBuf);

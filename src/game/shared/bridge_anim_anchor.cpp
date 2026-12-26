@@ -31,6 +31,7 @@ static int      s_aapLastSeq[MAX_EDICTS];
 static float    s_aapHeldStart[MAX_EDICTS];
 static float    s_aapHeldStartCyc[MAX_EDICTS];
 static float    s_aapPrevQCyc[MAX_EDICTS];
+static int      s_aapSeqParity[MAX_EDICTS];
 static uint32_t s_aapOccupant[MAX_EDICTS];
 static bool     s_aapInit = false;
 
@@ -83,6 +84,7 @@ static bool AnimAnchorProxy_Latch(const void* pStruct, const int objectID)
 			s_aapHeldStart[i]    = 0.0f;
 			s_aapHeldStartCyc[i] = 0.0f;
 			s_aapPrevQCyc[i]     = -1.0f;
+			s_aapSeqParity[i]    = -1;
 			s_aapOccupant[i]     = 0;
 			s_aapTimeShiftEnt[i] = 0.0f;
 			s_aapTimeShiftHaveEnt[i] = 0;
@@ -98,16 +100,30 @@ static bool AnimAnchorProxy_Latch(const void* pStruct, const int objectID)
 		s_aapHeldStart[objectID]    = 0.0f;
 		s_aapHeldStartCyc[objectID] = 0.0f;
 		s_aapPrevQCyc[objectID]     = -1.0f;
+		s_aapSeqParity[objectID]    = -1;
 	}
 
 	// pStruct is the entity base for DT_BaseAnimating leaf props:
-	// m_animSequence +0xFE0, m_animStartTime +0xFEC, m_animStartCycle +0xFF0.
+	// m_nNewSequenceParity +0xDA4, m_animSequence +0xFE0, m_animStartTime +0xFEC, m_animStartCycle +0xFF0.
 	const uint8_t* const ent = reinterpret_cast<const uint8_t*>(pStruct);
+	const int   parity = *reinterpret_cast<const int*>(ent + 0xDA4);
 	const int   seq  = *reinterpret_cast<const int*>(ent + 0xFE0);
 	const float nowT = *reinterpret_cast<const float*>(ent + 0xFEC);
 	const float qCyc = *reinterpret_cast<const float*>(ent + 0xFF0);
+	const float rate = *reinterpret_cast<const float*>(ent + 0xFF4); // m_animPlaybackRate
 
-	const bool seqChanged   = (seq != s_aapLastSeq[objectID]);
+	// Rate 0 means the cycle is set directly each tick (traversal, wall climb on the
+	// predicted first-person proxy): the live anchor is the pose, nothing extrapolates.
+	if (rate == 0.0f)
+	{
+		s_aapLastSeq[objectID] = -2;
+		s_aapPrevQCyc[objectID] = -1.0f;
+		return false;
+	}
+
+	// Replaying the same sequence from cycle 0 moves only the start time; the parity
+	// steps on every sequence reset and never on a per-tick re-anchor.
+	const bool seqChanged  = (seq != s_aapLastSeq[objectID]) || (parity != s_aapSeqParity[objectID]);
 	const bool cycleRestart = (s_aapPrevQCyc[objectID] >= 0.0f && qCyc < s_aapPrevQCyc[objectID] - 0.05f)
 	                       || (nowT < s_aapHeldStart[objectID]);
 	if (seqChanged || cycleRestart)
@@ -117,6 +133,7 @@ static bool AnimAnchorProxy_Latch(const void* pStruct, const int objectID)
 		s_aapLastSeq[objectID]      = seq;
 	}
 	s_aapPrevQCyc[objectID] = qCyc;
+	s_aapSeqParity[objectID] = parity;
 	MeleeActivityTrace_OnAnchorEncode(pStruct, objectID, seq, nowT, qCyc,
 		s_aapHeldStart[objectID], s_aapHeldStartCyc[objectID], seqChanged || cycleRestart);
 	return true;

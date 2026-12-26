@@ -131,6 +131,7 @@ uint8_t* g_pOrigPdataDef = nullptr;
 const size_t   kSdkPdefBufferSize    = ours::kBufferSize;
 const uint32_t kSdkPdefArrayBaseOff  = ours::kArrayBaseOff;
 const uint32_t kSdkPdefEntryCount    = ours::kEntryCount;
+const uint32_t kSdkPdefItemsCap      = ours::kItemsCap;
 const uint32_t kSdkPdefCounterOff    = ours::kCounterOff;
 const uint32_t kSdkPdefSubTableOff   = ours::kSubTableOff;
 

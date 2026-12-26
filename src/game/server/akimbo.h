@@ -23,7 +23,11 @@ bool AkimboBridge_IsDualWielding(void* pPlayer);
 void AkimboBridge_UpdateState(void* pPlayer);
 
 int AkimboBridge_GetDisabledFromPlayerData(const void* pPlayerData);
+int AkimboBridge_GetReloadStartedPairedFromPlayerData(const void* pPlayerData);
+bool AkimboBridge_AltHandUsesAttack(void);
 uint32_t AkimboBridge_GetModBitfieldDisabled(const void* pWeapon);
+bool Weapon_GetFireInterval(void* pWeapon, float& interval);
+bool Weapon_IsOffhand(const void* pWeapon);
 // Engine mod-name lookup on the weapon's WeaponInfo; -1 if absent or unresolved.
 int WeaponMods_FindBit(const void* pWeapon, const char* pszModName);
 
@@ -31,6 +35,17 @@ bool AkimboBridge_CanActivateAlthand(void* pPlayer, void* pWeapon);
 void AkimboBridge_OnSetActiveWeapon(void* pPlayer, unsigned int hand, void* pWeapon);
 void AkimboBridge_OnZiplineMountStart(void* pPlayer);
 void AkimboBridge_OnZiplineStop(void* pPlayer);
+// After a reload milestone anim event was applied to the weapon.
+void AkimboBridge_OnReloadMilestone(void* pWeapon);
+
+struct AkimboFrameMilestone_t
+{
+	int nOwn;
+	int nBorrowed;
+};
+// Around the engine's per-weapon frame. End only when Begin returned true.
+bool AkimboBridge_BeginWeaponFrame(void* pWeapon, AkimboFrameMilestone_t& saved);
+void AkimboBridge_EndWeaponFrame(void* pWeapon, const AkimboFrameMilestone_t& saved);
 void AkimboBridge_PostHolster(void* pWeapon, bool fastHolster, void* pCaller);
 void* AkimboBridge_PreDeploy(void* pWeapon);
 void AkimboBridge_PostDeploy(void* pWeapon, void* pRedeploy);

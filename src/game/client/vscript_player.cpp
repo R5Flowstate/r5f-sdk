@@ -36,10 +36,7 @@
 #include <unordered_map>
 #include <vector>
 
-// This translation unit is compiled into game_shared_static (linked into both client.dll
-// and dedicated). In dedicated, only the server-side gpGlobals symbol (CGlobalVars*)
-// is available, so we declare against CGlobalVars which inherits CGlobalVarsBase.
-extern CGlobalVars* gpGlobals;
+#include "game/server/game_globals.h"
 
 //=============================================================================
 // Player field offsets
@@ -64,13 +61,27 @@ static SDKEntityMap<bool> s_dediTeleportingPlayers(ESide::Server, "teleporting.s
 static constexpr int CPLAYER_M_SKYDIVESPEED_OFFSET       = 0x7B80;
 static constexpr int CPLAYER_M_SKYDIVEPLAYERYAW_OFFSET   = 0x7B9C;
 
+static CPlayer* Script_DediResolvePlayer(void* pEntity);
+
+static bool Script_DediRequirePlayer(void* pEntity)
+{
+	if (Script_DediResolvePlayer(pEntity))
+		return true;
+	static int s_nWarns = 0;
+	if (s_nWarns++ < 8)
+		Warning(eDLL_T::SERVER, "[PLAYER] receiver is not a player\n");
+	return false;
+}
+
 //=============================================================================
 // Skydive aliases (mapped to freefall fields)
 //=============================================================================
 static SQRESULT Script_Player_IsSkydiving(HSQUIRRELVM v)
 {
 	void* pPlayer = nullptr;
-	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)))
+	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)) || !pPlayer)
+		return SQ_ERROR;
+	if (!Script_DediRequirePlayer(pPlayer))
 		return SQ_ERROR;
 
 	int state = *(int*)((uintptr_t)pPlayer + CPLAYER_M_FREEFALLSTATE_OFFSET);
@@ -81,7 +92,9 @@ static SQRESULT Script_Player_IsSkydiving(HSQUIRRELVM v)
 static SQRESULT Script_Player_IsSkydiveAnticipating(HSQUIRRELVM v)
 {
 	void* pPlayer = nullptr;
-	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)))
+	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)) || !pPlayer)
+		return SQ_ERROR;
+	if (!Script_DediRequirePlayer(pPlayer))
 		return SQ_ERROR;
 
 	// 0 = not diving, 1 = diving, 2 = anticipating the landing.
@@ -93,7 +106,9 @@ static SQRESULT Script_Player_IsSkydiveAnticipating(HSQUIRRELVM v)
 static SQRESULT Script_Player_GetSkydiveStartTime(HSQUIRRELVM v)
 {
 	void* pPlayer = nullptr;
-	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)))
+	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)) || !pPlayer)
+		return SQ_ERROR;
+	if (!Script_DediRequirePlayer(pPlayer))
 		return SQ_ERROR;
 
 	float startTime = *(float*)((uintptr_t)pPlayer + CPLAYER_M_FREEFALLSTARTTIME_OFFSET);
@@ -110,6 +125,8 @@ static SQRESULT Script_Skydive_GetSpeed(HSQUIRRELVM v)
 	void* pPlayer = nullptr;
 	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)) || !pPlayer)
 		return SQ_ERROR;
+	if (!Script_DediRequirePlayer(pPlayer))
+		return SQ_ERROR;
 
 	sq_pushfloat(v, *reinterpret_cast<const float*>(
 		reinterpret_cast<uintptr_t>(pPlayer) + CPLAYER_M_SKYDIVESPEED_OFFSET));
@@ -124,6 +141,8 @@ static SQRESULT Script_Skydive_GetPlayerYaw(HSQUIRRELVM v)
 	void* pPlayer = nullptr;
 	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)) || !pPlayer)
 		return SQ_ERROR;
+	if (!Script_DediRequirePlayer(pPlayer))
+		return SQ_ERROR;
 
 	sq_pushfloat(v, *reinterpret_cast<const float*>(
 		reinterpret_cast<uintptr_t>(pPlayer) + CPLAYER_M_SKYDIVEPLAYERYAW_OFFSET));
@@ -137,6 +156,8 @@ static SQRESULT Script_DediPlayerLaunch(HSQUIRRELVM v)
 {
 	void* pPlayer = nullptr;
 	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)) || !pPlayer)
+		return SQ_ERROR;
+	if (!Script_DediRequirePlayer(pPlayer))
 		return SQ_ERROR;
 
 	const SQVector3D* launchVelocity = nullptr;
@@ -246,6 +267,8 @@ static bool Script_EntityLooksLikeVehicle(CBaseEntity* pEnt)
 	return Script_NameSuggestsVehicle(STRING(acc->m_iClassname));
 }
 
+static CPlayer* Script_DediResolvePlayer(void* pEntity);
+
 static SQRESULT Script_IsPlayerInAnyVehicle(HSQUIRRELVM v)
 {
 	void* pPlayer = nullptr;
@@ -255,7 +278,12 @@ static SQRESULT Script_IsPlayerInAnyVehicle(HSQUIRRELVM v)
 		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 	}
 
-	CPlayer* const pCPlayer = reinterpret_cast<CPlayer*>(pPlayer);
+	CPlayer* const pCPlayer = Script_DediResolvePlayer(pPlayer);
+	if (!pCPlayer)
+	{
+		sq_pushbool(v, false);
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	}
 
 	// Primary: driven/occupied vehicle handle on the player.
 	const EHANDLE& veh = pCPlayer->GetPlayerVehicle();
@@ -307,6 +335,10 @@ static void Script_DediWritePlayerTime(CPlayer* pPlayer, const int offset, const
 	MarkEntityEdictDirty(pPlayer);
 }
 
+// Self-inflicted damage (no attacker, or the victim itself, e.g. the Octane stim) delays regen
+// like any hit but must not read as player or NPC damage.
+static SDKEntityMap<float> s_lastTimeDamagedBySelf(ESide::Server, "player.lastTimeDamagedBySelf");
+
 static SQRESULT Script_DediUpdateLastTimeDamaged(HSQUIRRELVM v)
 {
 	void* pVictim = nullptr;
@@ -318,20 +350,23 @@ static SQRESULT Script_DediUpdateLastTimeDamaged(HSQUIRRELVM v)
 		v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pAttacker));
 
 	const float curTime = gpGlobals ? gpGlobals->curTime : 0.0f;
-	CPlayer* const pVictimPlayer = reinterpret_cast<CPlayer*>(pVictim);
+	CPlayer* const pVictimPlayer = Script_DediResolvePlayer(pVictim);
+	if (!pVictimPlayer)
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 	CPlayer* const pAttackerPlayer = Script_DediResolvePlayer(pAttacker);
 
-	if (pAttackerPlayer)
+	if (pAttackerPlayer && pAttackerPlayer != pVictimPlayer)
 	{
-		if (pAttackerPlayer != pVictimPlayer)
-		{
-			Script_DediWritePlayerTime(pVictimPlayer, CPLAYER_M_LASTTIMEDAMAGED_BYPLAYER_OFFSET, curTime);
-			Script_DediWritePlayerTime(pAttackerPlayer, CPLAYER_M_LASTTIMEDID_DAMAGE_TO_PLAYER_OFFSET, curTime);
-		}
+		Script_DediWritePlayerTime(pVictimPlayer, CPLAYER_M_LASTTIMEDAMAGED_BYPLAYER_OFFSET, curTime);
+		Script_DediWritePlayerTime(pAttackerPlayer, CPLAYER_M_LASTTIMEDID_DAMAGE_TO_PLAYER_OFFSET, curTime);
 	}
-	else if (pAttacker)
+	else if (pAttacker && !pAttackerPlayer)
 	{
 		Script_DediWritePlayerTime(pVictimPlayer, CPLAYER_M_LASTTIMEDAMAGED_BYNPC_OFFSET, curTime);
+	}
+	else
+	{
+		s_lastTimeDamagedBySelf[pVictim] = curTime;
 	}
 
 	SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
@@ -405,13 +440,17 @@ static SQRESULT Script_ClearConnectionQualityOverride(HSQUIRRELVM v)
 static SQRESULT Script_GetLastTimeDamaged(HSQUIRRELVM v)
 {
 	void* pPlayer = nullptr;
-	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)))
+	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)) || !pPlayer)
+		return SQ_ERROR;
+	if (!Script_DediRequirePlayer(pPlayer))
 		return SQ_ERROR;
 
 	uintptr_t base = reinterpret_cast<uintptr_t>(pPlayer);
 	float byPlayer = *(float*)(base + CPLAYER_M_LASTTIMEDAMAGED_BYPLAYER_OFFSET);
 	float byNPC = *(float*)(base + CPLAYER_M_LASTTIMEDAMAGED_BYNPC_OFFSET);
 	float result = (byPlayer > byNPC) ? byPlayer : byNPC;
+	if (const float* const pBySelf = s_lastTimeDamagedBySelf.Find(pPlayer))
+		result = (*pBySelf > result) ? *pBySelf : result;
 
 	sq_pushfloat(v, result);
 	SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
@@ -445,6 +484,9 @@ static SDKEntityMap<PlayerStanceStack_t>& GetStanceStacksMap(HSQUIRRELVM v)
 
 static void UpdateForceStanceField(void* pPlayer, PlayerStanceStack_t& ss)
 {
+	if (!Script_DediResolvePlayer(pPlayer))
+		return;
+
 	int engineValue = 0;
 	if (!ss.stack.empty())
 	{
@@ -459,8 +501,13 @@ static void UpdateForceStanceField(void* pPlayer, PlayerStanceStack_t& ss)
 static SQRESULT Script_PushForcedStance(HSQUIRRELVM v)
 {
 	void* pPlayer = nullptr;
-	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)))
+	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)) || !pPlayer)
 		return SQ_ERROR;
+	if (!Script_DediResolvePlayer(pPlayer))
+	{
+		sq_pushinteger(v, -1);
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	}
 
 	SQInteger stanceType;
 	sq_getinteger(v, 2, &stanceType);
@@ -488,8 +535,10 @@ static SQRESULT Script_PushForcedStance(HSQUIRRELVM v)
 static SQRESULT Script_RemoveForcedStance(HSQUIRRELVM v)
 {
 	void* pPlayer = nullptr;
-	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)))
+	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)) || !pPlayer)
 		return SQ_ERROR;
+	if (!Script_DediResolvePlayer(pPlayer))
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 
 	SQInteger handle;
 	sq_getinteger(v, 2, &handle);
@@ -610,7 +659,9 @@ static SQRESULT Script_IsConnectionActive(HSQUIRRELVM v)
 {
 	void* pPlayer = nullptr;
 
-	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)))
+	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)) || !pPlayer)
+		return SQ_ERROR;
+	if (!Script_DediRequirePlayer(pPlayer))
 		return SQ_ERROR;
 
 	const int playerFlags = *reinterpret_cast<int*>(
@@ -754,7 +805,9 @@ static SQRESULT Script_IsMostRecentShieldChangeFromSingleSource(HSQUIRRELVM v)
 static SQRESULT Script_TrySelectOffhand(HSQUIRRELVM v)
 {
 	void* pPlayer = nullptr;
-	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)))
+	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)) || !pPlayer)
+		return SQ_ERROR;
+	if (!Script_DediRequirePlayer(pPlayer))
 		return SQ_ERROR;
 
 	SQInteger offhandIndex;

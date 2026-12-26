@@ -12,6 +12,8 @@
 #include "tier0/module.h"
 #include "tier1/strtools.h"
 #include "pluginsystem/modsystem.h"
+#include "pluginsystem/pluginhost.h"
+#include "pluginsystem/mod_script_consts.h"
 #include "script_wraps.h"
 
 #include <algorithm>
@@ -577,6 +579,70 @@ struct ScriptWrapBufState_t
 	const char* bufPos;
 };
 
+static bool ScriptWraps_ConstTargetOn(const std::string& target)
+{
+	std::string pluginId;
+	if (ModConsts_IsPluginTarget(target, pluginId))
+		return PluginHost_IsLoaded(pluginId.c_str());
+	bool bOn = false;
+	if (ModSystem())
+	{
+		ModSystem()->LockModList();
+		FOR_EACH_VEC(ModSystem()->GetResolvedModList(), i)
+		{
+			const CModSystem::ModInstance_t* const mod = ModSystem()->GetResolvedModList()[i];
+			if (mod && mod->IsEnabled() && !_stricmp(mod->id.String(), target.c_str()))
+			{
+				bOn = true;
+				break;
+			}
+		}
+		ModSystem()->UnlockModList();
+	}
+	return bOn;
+}
+
+static bool ScriptWraps_AddModConstants(const char* const pszName, std::string& text)
+{
+	char szId[128];
+	if (!pszName || !ModSystem() || !ModSystem_ModIdForPath(pszName, szId, sizeof(szId)))
+		return false;
+	const CModSystem::ModInstance_t* pMod = nullptr;
+	std::vector<ModConstValue_t> vals;
+	std::string logNames;
+	ModSystem()->LockModList();
+	FOR_EACH_VEC(ModSystem()->GetResolvedModList(), i)
+	{
+		const CModSystem::ModInstance_t* const mod = ModSystem()->GetResolvedModList()[i];
+		if (mod && mod->IsEnabled() && !_stricmp(mod->id.String(), szId))
+		{
+			pMod = mod;
+			break;
+		}
+	}
+	if (pMod)
+	{
+		FOR_EACH_VEC(pMod->constants, i)
+		{
+			ModConstValue_t v;
+			v.name = pMod->constants[i].name.String();
+			v.value = ScriptWraps_ConstTargetOn(pMod->constants[i].target.String());
+			vals.push_back(v);
+			if (!logNames.empty())
+				logNames += ", ";
+			logNames += v.name + (v.value ? "=true" : "=false");
+		}
+	}
+	ModSystem()->UnlockModList();
+	std::string out;
+	if (!ModConsts_Rewrite(text, vals, szId, true, out))
+		return false;
+	text.swap(out);
+	Msg(eDLL_T::MODSYSTEM, "[MOD-CONST] %s: constants %s%s\n", pszName, logNames.c_str(),
+		logNames.empty() ? "(FLOWSTATE_MOD_ID)" : " + FLOWSTATE_MOD_ID");
+	return true;
+}
+
 static void(*v_SQCompiler_SetSource)(void* compiler, void* v, ScriptWrapBufState_t* bufState, const char* pszName) = nullptr;
 
 static void SQCompiler_SetSource(void* compiler, void* v, ScriptWrapBufState_t* bufState, const char* pszName)
@@ -587,11 +653,31 @@ static void SQCompiler_SetSource(void* compiler, void* v, ScriptWrapBufState_t* 
 		char* const pRewritten = ScriptWraps_RewriteSource(0, bufState->buf,
 			static_cast<size_t>(bufState->bufTail - bufState->buf), pszName, &nLen);
 
-		if (pRewritten)
+		std::string text;
+		char szId[128];
+		if (pszName && ModSystem_ModIdForPath(pszName, szId, sizeof(szId)))
+		{
+			text.assign(pRewritten ? pRewritten : bufState->buf, pRewritten ? nLen : static_cast<size_t>(bufState->bufTail - bufState->buf));
+			if (!ScriptWraps_AddModConstants(pszName, text))
+				text.clear();
+		}
+		if (pRewritten && text.empty())
 		{
 			bufState->buf = pRewritten;
 			bufState->bufTail = pRewritten + nLen;
 			bufState->bufPos = pRewritten;
+		}
+		else if (!text.empty())
+		{
+			char* const pCombined = static_cast<char*>(malloc(text.size() + 1));
+			if (pCombined)
+			{
+				memcpy(pCombined, text.c_str(), text.size() + 1);
+				s_wrapSources.push_back(pCombined);
+				bufState->buf = pCombined;
+				bufState->bufTail = pCombined + text.size();
+				bufState->bufPos = pCombined;
+			}
 		}
 	}
 

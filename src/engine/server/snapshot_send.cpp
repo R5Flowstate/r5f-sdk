@@ -4,6 +4,7 @@
 //
 //=============================================================================//
 #include "core/stdafx.h"
+#include "engine/server/server_bench.h"
 #include "engine/shared/s21_bridge_compat.h"
 #include "tier0/dbg.h"
 #include "tier0/module.h"
@@ -13,11 +14,15 @@
 #include "engine/client/client.h"
 #include "engine/net_chan.h"
 #include "engine/tick_budget.h"
+#include "engine/server/netmode.h"
 #include "snapshot_diag.h"
 #include "snapshot_send.h"
 #include "snapshot_ring.h"
+#include "snapshot_writer.h"
 #include "demo_record_sv.h"
+#include "snapshot_delta_share.h"
 #include "tier0/memvalidate.h"
+#include "pluginsystem/engine_mod_host.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -26,7 +31,7 @@
 #include <intrin.h>
 #pragma intrinsic(_ReturnAddress)
 
-extern CGlobalVars* gpGlobals;
+#include "game/server/game_globals.h"
 class CServerGameEnts;
 extern CServerGameEnts* g_pServerGameEntities;
 
@@ -37,10 +42,6 @@ ConVar sdk_bridge_activate_player("sdk_bridge_activate_player", "1",
 	FCVAR_RELEASE,
 	"[BRIDGE-ACTIVATE] One-shot: call CClient::ActivatePlayer for the bridge slot when "
 	"signonState >= 6. Fixes the server-side player-spawn callback the bridge skips. 1=on.");
-// One NoDelta FULL, then waitTick keepalive. Do not clear bSendSnapshots.
-static std::atomic<int>      s_pacedAwaitTick{ -1 };
-static std::atomic<uint64_t> s_pacedArmQpc{ 0 };
-static std::atomic<int>      s_pacedSkipRearm{ 0 };
 static std::atomic<uintptr_t> s_lastActivatedClient{ 0 };
 
 static ConVar sdk_bridge_full_pace("sdk_bridge_full_pace", "1",
@@ -66,8 +67,17 @@ struct EarlyPaceSlot_t
 	// Frozen means the ack has not moved for a wall-clock window.
 	std::atomic<int>      nLastAck{ -1 };
 	std::atomic<uint64_t> nLastAckQpc{ 0 };
+	// FULL-PACE: one NoDelta FULL, then waitTick keepalive until it is acked.
+	// Do not clear bSendSnapshots.
+	std::atomic<int>      nFullAwaitTick{ -1 };
+	std::atomic<uint64_t> nFullArmQpc{ 0 };
+	std::atomic<int>      nFullSkipRearm{ 0 };
+	// Set when the client reached signon FULL after its FULL went out: it dropped that
+	// baseline and asks for a new one, so the held tick will never be acked.
+	std::atomic<int>      nFullSignonRelease{ 0 };
 };
 static EarlyPaceSlot_t s_earlyPace[64];
+static std::atomic<int> s_nFullPaceHeld{ 0 }; // slots with a FULL awaiting its ack
 
 static ConVar bridge_full_pace_stale_ticks("bridge_full_pace_stale_ticks", "30",
 	FCVAR_RELEASE | FCVAR_GAMEDLL,
@@ -146,6 +156,28 @@ static constexpr ptrdiff_t SNAP_DELTA_OFF_TO_RAW = 0x20;   // wire nRawTick
 static std::atomic<int> s_bridgeWireTickBias{ 0 };
 static std::atomic<bool> s_bridgeWireTickSeen{ false };
 
+// Bench: encoded snapshot tick minus the pack tick {0, -1, other}.
+static std::atomic<int> s_nWireBias[3] = {};
+
+// gpGlobals->tickCount when the last SendClientMessages took its entity pack.
+static std::atomic<int> s_nPackTick{ 0 };
+
+// Each client's last executed usercmd number at that pack: the commands its payload contains.
+extern std::atomic<int> g_bridgeLastExecCmdNumber[MAX_PLAYERS];
+static std::atomic<int> s_packExecCmd[MAX_PLAYERS] = {};
+
+int SnapshotSend_PackExecCmd(const int nSlot)
+{
+	return (nSlot >= 0 && nSlot < MAX_PLAYERS) ? s_packExecCmd[nSlot].load(std::memory_order_relaxed) : 0;
+}
+
+void SnapshotSend_TakeWireBias(int* pnSame, int* pnPrev, int* pnOther)
+{
+	*pnSame = s_nWireBias[0].exchange(0, std::memory_order_relaxed);
+	*pnPrev = s_nWireBias[1].exchange(0, std::memory_order_relaxed);
+	*pnOther = s_nWireBias[2].exchange(0, std::memory_order_relaxed);
+}
+
 int Bridge_GetWireSnapshotTick(void)
 {
 	if (!gpGlobals)
@@ -176,9 +208,14 @@ static bool __fastcall Hook_SGE_BitpackDelta(int64_t thisptr, uint32_t slot,
 	// [S2C-SR-TICK] publish the wire<->tickCount bias for the S->C ScriptRemote stamp.
 	if (delta && gpGlobals)
 	{
+		// Against the tick the pack was taken at: a send encoding beside the next frame's
+		// start can already see tickCount moved on.
 		const int nWireRaw = *reinterpret_cast<const int*>(delta + SNAP_DELTA_OFF_TO_RAW);
-		const int nBias = nWireRaw - gpGlobals->tickCount;
+		const int nPackTick = s_nPackTick.load(std::memory_order_relaxed);
+		const int nBias = nWireRaw - (nPackTick > 0 ? nPackTick : gpGlobals->tickCount);
 		s_bridgeWireTickBias.store(nBias, std::memory_order_relaxed);
+		if (g_bBenchProfile.load(std::memory_order_relaxed))
+			s_nWireBias[nBias == 0 ? 0 : (nBias == -1 ? 1 : 2)].fetch_add(1, std::memory_order_relaxed);
 
 		if (!s_bridgeWireTickSeen.exchange(true, std::memory_order_relaxed))
 			Msg(eDLL_T::SERVER, "[S2C-SR-TICK] wire nRawTick=%d tickCount=%d bias=%d\n",
@@ -289,7 +326,159 @@ static void SnapPack_EnsureHooked()
 // from the job workers when the send is parallel, hence the atomic.
 static std::atomic<int> s_snapRecipients{ 0 };
 
-static int64_t Hook_CClient_SendSnapshot(int64_t a1, int64_t a2,
+// When the last SendClientMessages that sent snapshots handed its sends out.
+static std::atomic<uint64_t> s_nScmReturnTsc{ 0 };
+static std::atomic<bool>     s_bInScm{ false };
+
+//-----------------------------------------------------------------------------
+// The human slot's one-time activation runs engine and script callbacks and spawns
+// entities. A send on a job worker that finds it due sends a keepalive and queues
+// it; the next SendClientMessages runs it on the frame thread before its sends.
+//-----------------------------------------------------------------------------
+static std::atomic<int64_t> s_humanPrepareClient{ 0 };
+
+static void SnapSend_PrepareHumanClient(const int64_t a1);
+
+static bool SnapSend_HumanPrepareDue(const int64_t a1)
+{
+	extern ConVar sdk_bridge_activate_player;
+	const int signonState = *reinterpret_cast<int*>(a1 + 0x3B0);
+	if (signonState >= 6 && ObserverModeTrackersDue())
+		return true;
+	if (signonState >= 6 && sdk_bridge_activate_player.GetBool()
+		&& s_lastActivatedClient.load(std::memory_order_relaxed) != static_cast<uintptr_t>(a1))
+		return true;
+
+	const uintptr_t base = static_cast<uintptr_t>(g_GameDll.GetModuleBase());
+	const uint64_t structPtr = base ? *reinterpret_cast<const uint64_t*>(base + 0xD4EC368) : 0;
+	const uint64_t entTable = structPtr ? *reinterpret_cast<const uint64_t*>(structPtr + 0x78) : 0;
+	const uint64_t entPtr = entTable ? *reinterpret_cast<const uint64_t*>(entTable + 0x3C048) : 0;
+	return PlayerSettingsApplyDue(entPtr);
+}
+
+static void SnapSend_PrepareHumanClient(const int64_t a1)
+{
+	const int signonState = *reinterpret_cast<int*>(a1 + 0x3B0);
+
+	// CObserverMode trackers at handle_table+0xB10. Gated on signonState>=6.
+	if (signonState >= 6)
+		EnsureObserverModeTrackers();
+
+	// Signon skips ActivatePlayer; invoke it once per connection at signonState>=6.
+	extern ConVar sdk_bridge_activate_player;
+	if (signonState < 6)
+		s_lastActivatedClient.store(0, std::memory_order_relaxed);
+	if (signonState >= 6 && sdk_bridge_activate_player.GetBool())
+	{
+		const uintptr_t curClient = static_cast<uintptr_t>(a1);
+		if (s_lastActivatedClient.load(std::memory_order_relaxed) != curClient)
+		{
+			uintptr_t expected = s_lastActivatedClient.load(std::memory_order_relaxed);
+			if (s_lastActivatedClient.compare_exchange_strong(expected, curClient,
+				std::memory_order_acq_rel))
+			{
+				if (CClient__ActivatePlayer)
+				{
+					// Read server-side bridge entity field values BEFORE activation.
+					// Closed-form null chain; ActivatePlayer foreign call stays SEH-fenced.
+					uint8_t  pre0x35BA = 0xFF;
+					float    pre0x35BC = 0.0f;
+					uint32_t pre0x2DF8 = 0xCAFEBABEu;
+					uintptr_t entPtrSnap = 0;
+					{
+						const uintptr_t base =
+							static_cast<uintptr_t>(g_GameDll.GetModuleBase());
+						const uint64_t structPtr = base
+							? *reinterpret_cast<const uint64_t*>(base + 0xD4EC368)
+							: 0;
+						if (structPtr)
+						{
+							const uint64_t entTable =
+								*reinterpret_cast<const uint64_t*>(structPtr + 0x78);
+							if (entTable)
+							{
+								entPtrSnap = *reinterpret_cast<uintptr_t*>(
+									entTable + 8ULL * 0 + 0x3C048);
+								if (entPtrSnap)
+								{
+									pre0x35BA = *reinterpret_cast<const uint8_t*>(entPtrSnap + 0x35BA);
+									pre0x35BC = *reinterpret_cast<const float*>(entPtrSnap + 0x35BC);
+									pre0x2DF8 = *reinterpret_cast<const uint32_t*>(entPtrSnap + 0x2DF8);
+								}
+							}
+						}
+					}
+
+					Warning(eDLL_T::SERVER,
+						"[BRIDGE-ACTIVATE] PRE  client=0x%llX entity=0x%llX +0x35BA=%u +0x35BC=%.3f +0x2DF8=0x%08X signonState=%d\n",
+						(unsigned long long)a1, (unsigned long long)entPtrSnap,
+						pre0x35BA, pre0x35BC, pre0x2DF8, signonState);
+
+					__try
+					{
+						CClient__ActivatePlayer(reinterpret_cast<CClient*>(a1));
+					}
+					__except (EXCEPTION_EXECUTE_HANDLER)
+					{
+						Warning(eDLL_T::SERVER,
+							"[BRIDGE-ACTIVATE] EXCEPTION during ActivatePlayer\n");
+						s_lastActivatedClient.store(0, std::memory_order_release);
+						goto activateEnd;
+					}
+
+					// Read AFTER (the server-side fields should be populated now if
+					// ClientActive reached them).
+					uint8_t  post0x35BA = 0xFF;
+					float    post0x35BC = 0.0f;
+					uint32_t post0x2DF8 = 0xCAFEBABEu;
+					if (entPtrSnap)
+					{
+						post0x35BA = *reinterpret_cast<const uint8_t*>(entPtrSnap + 0x35BA);
+						post0x35BC = *reinterpret_cast<const float*>(entPtrSnap + 0x35BC);
+						post0x2DF8 = *reinterpret_cast<const uint32_t*>(entPtrSnap + 0x2DF8);
+					}
+
+					Warning(eDLL_T::SERVER,
+						"[BRIDGE-ACTIVATE] POST entity=0x%llX +0x35BA=%u (was %u) +0x35BC=%.3f (was %.3f) +0x2DF8=0x%08X (was 0x%08X)\n",
+						(unsigned long long)entPtrSnap,
+						post0x35BA, pre0x35BA,
+						post0x35BC, pre0x35BC,
+						post0x2DF8, pre0x2DF8);
+				}
+				else
+				{
+					Warning(eDLL_T::SERVER,
+						"[BRIDGE-ACTIVATE] CClient__ActivatePlayer is null -- detour not resolved\n");
+					s_lastActivatedClient.store(0, std::memory_order_release);
+				}
+			}
+		}
+	}
+activateEnd: ;
+
+	// Known module offsets + null chain; Ensure* is self-guarded.
+	{
+		const uintptr_t base =
+			static_cast<uintptr_t>(g_GameDll.GetModuleBase());
+		const uint64_t structPtr = base
+			? *reinterpret_cast<const uint64_t*>(base + 0xD4EC368)
+			: 0;
+		if (structPtr)
+		{
+			const uint64_t entTable =
+				*reinterpret_cast<const uint64_t*>(structPtr + 0x78);
+			if (entTable)
+			{
+				const uint64_t entPtr = *reinterpret_cast<uint64_t*>(
+					entTable + 8ULL * 0 + 0x3C048);
+				if (entPtr)
+					EnsurePlayerSettingsApplied(entPtr, "sendsnapshot-pre");
+			}
+		}
+	}
+}
+
+static int64_t CClient_SendSnapshotBody(int64_t a1, int64_t a2,
                                           int a3, int a4)
 {
 	const int clientSlot   = *reinterpret_cast<int*>(a1 + 0x10);
@@ -425,11 +614,7 @@ static int64_t Hook_CClient_SendSnapshot(int64_t a1, int64_t a2,
 				EarlyPace_HeldMs(st.nLastAckQpc.load(std::memory_order_relaxed));
 
 			const int frozen = st.nFrozenAck.load(std::memory_order_relaxed);
-			// FULL-PACE arms for slot 0 only, so its hold can only mask this one
-			// there. Consulting it for every slot disabled EARLY-PACE server-wide
-			// for the duration of any bridge-slot FULL.
-			const bool bFullPaceOwns = (clientSlot == 0)
-				&& s_pacedAwaitTick.load(std::memory_order_relaxed) >= 0;
+			const bool bFullPaceOwns = st.nFullAwaitTick.load(std::memory_order_relaxed) >= 0;
 
 			if (frozen >= 0 && entryDeltaAck > frozen)
 			{
@@ -493,126 +678,27 @@ static int64_t Hook_CClient_SendSnapshot(int64_t a1, int64_t a2,
 		}
 	}
 
-	// -1 sentinels pass NULL checks and AV on deref.
 	if (clientSlot == 0)
 	{
-		// CObserverMode trackers at handle_table+0xB10. Gated on signonState>=6.
-		if (signonState >= 6)
-		{
-			EnsureObserverModeTrackers();
-		}
-
-		// Signon skips ActivatePlayer; invoke it once per connection at signonState>=6.
-		extern ConVar sdk_bridge_activate_player;
-		if (signonState < 6)
+		if (ThreadInMainOrServerFrameThread())
+			SnapSend_PrepareHumanClient(a1);
+		else if (signonState < 6)
 			s_lastActivatedClient.store(0, std::memory_order_relaxed);
-		if (signonState >= 6 && sdk_bridge_activate_player.GetBool())
+		else if (SnapSend_HumanPrepareDue(a1))
 		{
-			const uintptr_t curClient = static_cast<uintptr_t>(a1);
-			if (s_lastActivatedClient.load(std::memory_order_relaxed) != curClient)
-			{
-				uintptr_t expected = s_lastActivatedClient.load(std::memory_order_relaxed);
-				if (s_lastActivatedClient.compare_exchange_strong(expected, curClient,
-					std::memory_order_acq_rel))
-				{
-					if (CClient__ActivatePlayer)
-					{
-						// Read server-side bridge entity field values BEFORE activation.
-						// Closed-form null chain; ActivatePlayer foreign call stays SEH-fenced.
-						uint8_t  pre0x35BA = 0xFF;
-						float    pre0x35BC = 0.0f;
-						uint32_t pre0x2DF8 = 0xCAFEBABEu;
-						uintptr_t entPtrSnap = 0;
-						{
-							const uintptr_t base =
-								static_cast<uintptr_t>(g_GameDll.GetModuleBase());
-							const uint64_t structPtr = base
-								? *reinterpret_cast<const uint64_t*>(base + 0xD4EC368)
-								: 0;
-							if (structPtr)
-							{
-								const uint64_t entTable =
-									*reinterpret_cast<const uint64_t*>(structPtr + 0x78);
-								if (entTable)
-								{
-									entPtrSnap = *reinterpret_cast<uintptr_t*>(
-										entTable + 8ULL * 0 + 0x3C048);
-									if (entPtrSnap)
-									{
-										pre0x35BA = *reinterpret_cast<const uint8_t*>(entPtrSnap + 0x35BA);
-										pre0x35BC = *reinterpret_cast<const float*>(entPtrSnap + 0x35BC);
-										pre0x2DF8 = *reinterpret_cast<const uint32_t*>(entPtrSnap + 0x2DF8);
-									}
-								}
-							}
-						}
-
-						Warning(eDLL_T::SERVER,
-							"[BRIDGE-ACTIVATE] PRE  client=0x%llX entity=0x%llX +0x35BA=%u +0x35BC=%.3f +0x2DF8=0x%08X signonState=%d\n",
-							(unsigned long long)a1, (unsigned long long)entPtrSnap,
-							pre0x35BA, pre0x35BC, pre0x2DF8, signonState);
-
-						__try
-						{
-							CClient__ActivatePlayer(reinterpret_cast<CClient*>(a1));
-						}
-						__except (EXCEPTION_EXECUTE_HANDLER)
-						{
-							Warning(eDLL_T::SERVER,
-								"[BRIDGE-ACTIVATE] EXCEPTION during ActivatePlayer\n");
-							s_lastActivatedClient.store(0, std::memory_order_release);
-							goto activateEnd;
-						}
-
-						// Read AFTER (the server-side fields should be populated now if
-						// ClientActive reached them).
-						uint8_t  post0x35BA = 0xFF;
-						float    post0x35BC = 0.0f;
-						uint32_t post0x2DF8 = 0xCAFEBABEu;
-						if (entPtrSnap)
-						{
-							post0x35BA = *reinterpret_cast<const uint8_t*>(entPtrSnap + 0x35BA);
-							post0x35BC = *reinterpret_cast<const float*>(entPtrSnap + 0x35BC);
-							post0x2DF8 = *reinterpret_cast<const uint32_t*>(entPtrSnap + 0x2DF8);
-						}
-
-						Warning(eDLL_T::SERVER,
-							"[BRIDGE-ACTIVATE] POST entity=0x%llX +0x35BA=%u (was %u) +0x35BC=%.3f (was %.3f) +0x2DF8=0x%08X (was 0x%08X)\n",
-							(unsigned long long)entPtrSnap,
-							post0x35BA, pre0x35BA,
-							post0x35BC, pre0x35BC,
-							post0x2DF8, pre0x2DF8);
-					}
-					else
-					{
-						Warning(eDLL_T::SERVER,
-							"[BRIDGE-ACTIVATE] CClient__ActivatePlayer is null -- detour not resolved\n");
-						s_lastActivatedClient.store(0, std::memory_order_release);
-					}
-				}
-			}
-		}
-activateEnd: ;
-
-		// Known module offsets + null chain; Ensure* is self-guarded.
-		{
-			const uintptr_t base =
-				static_cast<uintptr_t>(g_GameDll.GetModuleBase());
-			const uint64_t structPtr = base
-				? *reinterpret_cast<const uint64_t*>(base + 0xD4EC368)
-				: 0;
-			if (structPtr)
-			{
-				const uint64_t entTable =
-					*reinterpret_cast<const uint64_t*>(structPtr + 0x78);
-				if (entTable)
-				{
-					const uint64_t entPtr = *reinterpret_cast<uint64_t*>(
-						entTable + 8ULL * 0 + 0x3C048);
-					if (entPtr)
-						EnsurePlayerSettingsApplied(entPtr, "sendsnapshot-pre");
-				}
-			}
+			// waitTick > 0 makes the engine send a keepalive; put it back or the
+			// client is held on keepalives waiting for an ack of a tick it never got.
+			s_humanPrepareClient.store(a1, std::memory_order_release);
+			static std::atomic<int> s_nDeferred{ 0 };
+			if (s_nDeferred.fetch_add(1, std::memory_order_relaxed) == 120)
+				Warning(eDLL_T::SERVER, "[BRIDGE-ACTIVATE] slot 0 held on keepalives for 120 sends -- "
+					"its preparation stays due (signon=%d)\n", signonState);
+			const int nSavedWait = *pWaitTick;
+			if (nSavedWait <= 0)
+				*pWaitTick = 1;
+			const int64_t r = v_CClient_SendSnapshot(a1, a2, a3, a4);
+			*pWaitTick = nSavedWait;
+			return r;
 		}
 	}
 
@@ -645,6 +731,7 @@ activateEnd: ;
 	snapResult = v_CClient_SendSnapshot(a1, a2, a3, a4);
 	if (bDemoTap)
 		DemoSv_OnSnapshotEnd(clientSlot);
+	EngineMods_OnEvent(FLOWSTATE_ENGINE_EV_SNAPSHOT, reinterpret_cast<void*>(static_cast<intptr_t>(clientSlot)), nullptr);
 
 	if (clientSlot == 0 && !isFake && sdk_snap_tx_diag.GetBool())
 	{
@@ -672,15 +759,16 @@ activateEnd: ;
 
 	// FULL-PACING: arm after a NoDelta FULL. Hold/release lives in
 	// SendClientMessages so the inlined world-frame add does not run.
-	if (clientSlot == 0 && !isFake && sdk_bridge_full_pace.GetBool()
+	if (clientSlot >= 0 && clientSlot < 64 && !isFake && sdk_bridge_full_pace.GetBool()
 		&& (entryDeltaAck < 0 || bBaselineMiss)
-		&& s_pacedAwaitTick.load(std::memory_order_relaxed) < 0)
+		&& s_earlyPace[clientSlot].nFullAwaitTick.load(std::memory_order_relaxed) < 0)
 	{
-		if (s_pacedSkipRearm.exchange(0, std::memory_order_relaxed) != 0)
+		EarlyPaceSlot_t& fp = s_earlyPace[clientSlot];
+		if (fp.nFullSkipRearm.exchange(0, std::memory_order_relaxed) != 0)
 		{
 			Warning(eDLL_T::SERVER,
-				"[FULL-PACE] skip re-arm after safety-release (slot=0 a3=%d miss=%d)\n",
-				entryDeltaAck, bBaselineMiss ? 1 : 0);
+				"[FULL-PACE] skip re-arm after safety-release (slot=%d a3=%d miss=%d)\n",
+				clientSlot, entryDeltaAck, bBaselineMiss ? 1 : 0);
 		}
 		else
 		{
@@ -699,11 +787,12 @@ activateEnd: ;
 			{
 				LARGE_INTEGER armQpc;
 				QueryPerformanceCounter(&armQpc);
-				s_pacedArmQpc.store(static_cast<uint64_t>(armQpc.QuadPart), std::memory_order_relaxed);
-				s_pacedAwaitTick.store(sentTick, std::memory_order_relaxed);
+				fp.nFullArmQpc.store(static_cast<uint64_t>(armQpc.QuadPart), std::memory_order_relaxed);
+				if (fp.nFullAwaitTick.exchange(sentTick, std::memory_order_relaxed) < 0)
+					s_nFullPaceHeld.fetch_add(1, std::memory_order_relaxed);
 				Warning(eDLL_T::SERVER,
-					"[FULL-PACE] armed slot=0: sent NoDelta FULL tick=%d -- holding (keepalive) "
-					"until client acks it (deltas were storming before this)\n", sentTick);
+					"[FULL-PACE] armed slot=%d: sent NoDelta FULL tick=%d -- holding (keepalive) "
+					"until client acks it (deltas were storming before this)\n", clientSlot, sentTick);
 			}
 		}
 	}
@@ -745,38 +834,47 @@ static constexpr ptrdiff_t CLIENT_OFF_SLOT         = 0x10;
 static constexpr ptrdiff_t CLIENT_OFF_DELTAACKTICK = 0x3C8;
 static constexpr ptrdiff_t CLIENT_OFF_WAITTICK     = 0x59C;
 
-static int64_t FullPace_HeldMs(void)
+static int64_t FullPace_HeldMs(const EarlyPaceSlot_t& st)
 {
 	LARGE_INTEGER nowQpc, qpcFreq;
 	QueryPerformanceCounter(&nowQpc);
 	QueryPerformanceFrequency(&qpcFreq);
-	const uint64_t armQpc = s_pacedArmQpc.load(std::memory_order_relaxed);
+	const uint64_t armQpc = st.nFullArmQpc.load(std::memory_order_relaxed);
 	if (!armQpc || qpcFreq.QuadPart <= 0)
 		return 0;
 	return (int64_t)((nowQpc.QuadPart - (int64_t)armQpc) * 1000LL / qpcFreq.QuadPart);
 }
 
-static void FullPace_Release(int* pWaitTick, int awaiting, int ack, int64_t heldMs, bool bSafety)
+static void FullPace_Release(const int nSlot, int* pWaitTick, int awaiting, int ack, int64_t heldMs,
+	bool bSafety, bool bSignon = false)
 {
-	s_pacedAwaitTick.store(-1, std::memory_order_relaxed);
+	EarlyPaceSlot_t& st = s_earlyPace[nSlot];
+	if (st.nFullAwaitTick.exchange(-1, std::memory_order_relaxed) >= 0)
+		s_nFullPaceHeld.fetch_sub(1, std::memory_order_relaxed);
 	if (pWaitTick)
 		*pWaitTick = -1;
 	// The hold itself aged this ack behind the ring head. Make EARLY-PACE wait
 	// for the client to move past it rather than read that age as a stall.
 	if (ack >= 0)
-		s_earlyPace[0].nRearmBlockAck.store(ack, std::memory_order_relaxed);
-	if (bSafety)
+		st.nRearmBlockAck.store(ack, std::memory_order_relaxed);
+	if (bSignon)
 	{
-		s_pacedSkipRearm.store(1, std::memory_order_relaxed);
 		Warning(eDLL_T::SERVER,
-			"[FULL-PACE] safety-release slot=0: FULL tick=%d UNACKED after %lldms "
+			"[FULL-PACE] released slot=%d: client finished signon after FULL tick=%d went out "
+			"(a3=%d, held %lldms) -- sending a fresh FULL\n", nSlot, awaiting, ack, (long long)heldMs);
+	}
+	else if (bSafety)
+	{
+		st.nFullSkipRearm.store(1, std::memory_order_relaxed);
+		Warning(eDLL_T::SERVER,
+			"[FULL-PACE] safety-release slot=%d: FULL tick=%d UNACKED after %lldms "
 			"(a3=%d, cap=%dms) -- next FULL will not re-arm hold\n",
-			awaiting, (long long)heldMs, ack, sdk_bridge_full_pace_safety_ms.GetInt());
+			nSlot, awaiting, (long long)heldMs, ack, sdk_bridge_full_pace_safety_ms.GetInt());
 	}
 	else
 		Warning(eDLL_T::SERVER,
-			"[FULL-PACE] released slot=0: client acked FULL tick=%d (a3=%d, held %lldms) "
-			"-- deltas resume\n", awaiting, ack, (long long)heldMs);
+			"[FULL-PACE] released slot=%d: client acked FULL tick=%d (a3=%d, held %lldms) "
+			"-- deltas resume\n", nSlot, awaiting, ack, (long long)heldMs);
 }
 
 // sv_parallel_sendsnapshot only picks job vs inline SendSnapshot, not the entity pack.
@@ -815,10 +913,29 @@ void Bridge_ApplyParallelSendPolicy(void)
 			? "job workers" : "SERIAL on the frame thread");
 }
 
-static ConVar bridge_snap_sync_send("bridge_snap_sync_send", "1",
+static ConVar bridge_snap_shed_catchup("bridge_snap_shed_catchup", "1", FCVAR_RELEASE,
+	"When a frame runs a backlog of ticks, snapshot only its first and final tick. The middle "
+	"ones leave in the same burst and the client only uses the newest, so building them just "
+	"deepens the backlog. 0 = snapshot every tick (sv_snapshot_uniform_interval).");
+
+// SV_Frame's final-tick argument, stored before it calls SendClientMessages.
+static const uint8_t* s_pbFinalTick = nullptr;
+static int s_nNonFinalTicks = 0;
+
+static ConVar bridge_snap_sync_send("bridge_snap_sync_send", "-1",
 	FCVAR_RELEASE,
-	"Wait the snapshot pack/send jobs before SendClientMessages returns so the "
-	"payload is this tick's post-sim state. 0 = native async (one tick stale).");
+	"Wait the per-client snapshot send jobs before SendClientMessages returns. The entity pack is "
+	"taken inside SendClientMessages either way; the sends encode it on job workers. 1 = wait in-frame "
+	"(needed with stock sv_asyncSendSnapshot 0, where the sends only ran at the next SendClientMessages); "
+	"0 = sends run beside the next frame's start (120 Hz netmode: done ~0.5 ms after the return, same tick); "
+	"-1 = auto (0 in the 120 Hz netmode, else 1).",
+	true, -1.f, true, 1.f);
+
+static bool SnapSync_Wanted(void)
+{
+	const int n = bridge_snap_sync_send.GetInt();
+	return n < 0 ? !NetMode_Overhauled() : n != 0;
+}
 
 typedef void (__fastcall* PFN_JobWait)(unsigned int id, unsigned int a2, __int64 a3);
 
@@ -896,14 +1013,16 @@ static void SnapSync_ResolveOnce(void)
 
 bool Bridge_SnapSyncSendActive(void)
 {
-	if (!bridge_snap_sync_send.GetBool() || s_snapSyncFaulted)
+	if (!SnapSync_Wanted() || s_snapSyncFaulted)
 		return false;
 	if (s_snapSyncResolved && !s_snapSyncOk)
 		return false;
 	return true;
 }
 
-static void SnapSync_WaitJobs(int64_t thisptr)
+// The history merge job only feeds the next pack, so it is waited at the start of the next
+// SendClientMessages and overlaps the simulation in between; the client sends are waited in-frame.
+static void SnapSync_WaitJobs(int64_t thisptr, const bool bSends)
 {
 	if (s_snapSyncFaulted)
 		return;
@@ -914,7 +1033,7 @@ static void SnapSync_WaitJobs(int64_t thisptr)
 	__try
 	{
 		const uint32_t id1 = *s_pSnapSendJob;
-		if (id1 != 0)
+		if (bSends && id1 != 0)
 		{
 			s_pfnJobWait(id1, 0, -1LL);
 			*s_pSnapSendJob = 0;
@@ -923,7 +1042,7 @@ static void SnapSync_WaitJobs(int64_t thisptr)
 		// dedi CServer snapshot-manager offsets
 		const uint64_t mgr = *reinterpret_cast<uint64_t*>(
 			reinterpret_cast<char*>(thisptr) + 47855112);
-		if (Mem_IsReadable(reinterpret_cast<const void*>(mgr + 1084096), 4))
+		if (!bSends && mgr)
 		{
 			uint32_t* const pId2 = reinterpret_cast<uint32_t*>(mgr + 1084096);
 			const uint32_t id2 = *pId2;
@@ -945,35 +1064,76 @@ static void SnapSync_WaitJobs(int64_t thisptr)
 
 static int64_t Hook_CServer_SendClientMessages(int64_t thisptr, char bSendSnapshots)
 {
-	static std::atomic<int> s_holdStoreLog{ 0 };
-	const int awaiting = s_pacedAwaitTick.load(std::memory_order_relaxed);
-	if (bSendSnapshots && awaiting >= 0 && thisptr
-		&& *reinterpret_cast<int*>(thisptr + SERVER_OFF_CLIENT0 + CLIENT_OFF_SLOT) == 0)
-	{
-		int64_t pClient = thisptr + SERVER_OFF_CLIENT0;
-		const int ack = *reinterpret_cast<int*>(pClient + CLIENT_OFF_DELTAACKTICK);
-		int* const pWaitTick = reinterpret_cast<int*>(pClient + CLIENT_OFF_WAITTICK);
-		const int64_t heldMs = FullPace_HeldMs();
-		int ringNewest = -1;
-		SnapshotRing_HasTick(ack, nullptr, &ringNewest);
+	const CBenchScope bench(BENCH_SCM);
+	// Slot grows inside the merge defer their frees; the merge must be done before releasing them.
+	SnapSync_WaitJobs(thisptr, false);
+	SnapSlot_FrameReleaseDeferred();
+	SnapshotDeltaShare_NewTick();
+	if (const int64_t pPending = s_humanPrepareClient.exchange(0, std::memory_order_acq_rel))
+		SnapSend_PrepareHumanClient(pPending);
+	const bool bAnyFullHeld = s_nFullPaceHeld.load(std::memory_order_relaxed) > 0;
 
-		if (ack >= awaiting && (ringNewest < 0 || ack <= ringNewest))
+	if (s_pbFinalTick)
+	{
+		if (*s_pbFinalTick)
+			s_nNonFinalTicks = 0;
+		else if (++s_nNonFinalTicks > 1 && bSendSnapshots && !bAnyFullHeld && bridge_snap_shed_catchup.GetBool())
 		{
-			s_holdStoreLog.store(0, std::memory_order_relaxed);
-			FullPace_Release(pWaitTick, awaiting, ack, heldMs, false);
+			bSendSnapshots = 0;
+			if (g_bBenchProfile.load(std::memory_order_relaxed))
+				BenchProfile_Add(BENCH_SHED, 0);
 		}
-		else if (heldMs > sdk_bridge_full_pace_safety_ms.GetInt())
+	}
+
+	if (bSendSnapshots)
+		BenchProfile_SnapshotCensus();
+	static std::atomic<int> s_holdStoreLog{ 0 };
+	if (bSendSnapshots && bAnyFullHeld && thisptr)
+	{
+		CServer* const pServer = reinterpret_cast<CServer*>(thisptr);
+		for (int nSlot = 0; nSlot < 64 && nSlot < MAX_PLAYERS; ++nSlot)
 		{
-			s_holdStoreLog.store(0, std::memory_order_relaxed);
-			FullPace_Release(pWaitTick, awaiting, ack, heldMs, true);
-		}
-		else
-		{
-			// waitTick>0 so the FULL ack is not dropped. Do not clear bSendSnapshots.
-			*pWaitTick = (awaiting > 0) ? awaiting : 1;
-			if (s_holdStoreLog.fetch_add(1, std::memory_order_relaxed) == 0)
-				Warning(eDLL_T::SERVER,
-					"[FULL-PACE] hold: keepalive via waitTick -- ring keeps advancing\n");
+			EarlyPaceSlot_t& st = s_earlyPace[nSlot];
+			const int awaiting = st.nFullAwaitTick.load(std::memory_order_relaxed);
+			if (awaiting < 0)
+				continue;
+
+			const int64_t pClient = reinterpret_cast<int64_t>(pServer->GetClient(nSlot));
+			if (*reinterpret_cast<int*>(pClient + CLIENT_OFF_SLOT) != nSlot)
+				continue;
+			const int ack = *reinterpret_cast<int*>(pClient + CLIENT_OFF_DELTAACKTICK);
+			int* const pWaitTick = reinterpret_cast<int*>(pClient + CLIENT_OFF_WAITTICK);
+			const int64_t heldMs = FullPace_HeldMs(st);
+			int ringNewest = -1;
+			SnapshotRing_HasTick(ack, nullptr, &ringNewest);
+
+			if (ack >= awaiting && (ringNewest < 0 || ack <= ringNewest))
+			{
+				s_holdStoreLog.store(0, std::memory_order_relaxed);
+				st.nFullSignonRelease.store(0, std::memory_order_relaxed);
+				FullPace_Release(nSlot, pWaitTick, awaiting, ack, heldMs, false);
+			}
+			// Only -1 asks for a new baseline. An older ack means the FULL is still in
+			// flight, and a delta from that ack would be unusable once the FULL lands.
+			else if (ack < 0 && st.nFullSignonRelease.exchange(0, std::memory_order_relaxed) != 0)
+			{
+				s_holdStoreLog.store(0, std::memory_order_relaxed);
+				FullPace_Release(nSlot, pWaitTick, awaiting, ack, heldMs, false, true);
+			}
+			else if (heldMs > sdk_bridge_full_pace_safety_ms.GetInt())
+			{
+				s_holdStoreLog.store(0, std::memory_order_relaxed);
+				st.nFullSignonRelease.store(0, std::memory_order_relaxed);
+				FullPace_Release(nSlot, pWaitTick, awaiting, ack, heldMs, true);
+			}
+			else
+			{
+				// waitTick>0 so the FULL ack is not dropped. Do not clear bSendSnapshots.
+				*pWaitTick = (awaiting > 0) ? awaiting : 1;
+				if (s_holdStoreLog.fetch_add(1, std::memory_order_relaxed) == 0)
+					Warning(eDLL_T::SERVER,
+						"[FULL-PACE] hold slot=%d: keepalive via waitTick -- ring keeps advancing\n", nSlot);
+			}
 		}
 	}
 	else
@@ -1005,14 +1165,36 @@ static int64_t Hook_CServer_SendClientMessages(int64_t thisptr, char bSendSnapsh
 	if (bSendSnapshots && g_pfnSnapshotSend_BeforeClientSnapshots)
 		g_pfnSnapshotSend_BeforeClientSnapshots();
 
+	// Last tick's sends finish before this pack's stamps replace theirs (the engine waits them
+	// at its own entry anyway; in the 120 Hz netmode they are long done by now).
+	if (s_snapSyncOk && !s_snapSyncFaulted && s_pSnapSendJob && *s_pSnapSendJob)
+	{
+		const bool bProfile = g_bBenchProfile.load(std::memory_order_relaxed);
+		const uint64_t nWaitStart = bProfile ? __rdtsc() : 0;
+		s_pfnJobWait(*s_pSnapSendJob, 0, -1LL);
+		*s_pSnapSendJob = 0;
+		if (bProfile)
+			BenchProfile_Add(BENCH_SENDPENDING, __rdtsc() - nWaitStart);
+	}
+
+	if (bSendSnapshots && gpGlobals)
+	{
+		s_nPackTick.store(gpGlobals->tickCount, std::memory_order_relaxed);
+		for (int i = 0; i < MAX_PLAYERS; ++i)
+			s_packExecCmd[i].store(g_bridgeLastExecCmdNumber[i].load(std::memory_order_relaxed), std::memory_order_relaxed);
+	}
+	s_bInScm.store(true, std::memory_order_relaxed);
 	const int64_t r = v_CServer_SendClientMessages(thisptr, bSendSnapshots);
+	s_bInScm.store(false, std::memory_order_relaxed);
+	if (bSendSnapshots)
+		s_nScmReturnTsc.store(__rdtsc(), std::memory_order_relaxed);
 
 	if (bPhase || sbArm || bBudget)
 		QueryPerformanceCounter(&tAfterOrig);
 
-	const bool bDoSync = bSendSnapshots && bridge_snap_sync_send.GetBool() && !s_snapSyncFaulted;
+	const bool bDoSync = bSendSnapshots && SnapSync_Wanted() && !s_snapSyncFaulted;
 	if (bDoSync)
-		SnapSync_WaitJobs(thisptr);
+		SnapSync_WaitJobs(thisptr, true);
 
 	if (bPhase || bBudget)
 		QueryPerformanceCounter(&tAfterWait);
@@ -1071,10 +1253,78 @@ void VCClientSendSnapshotDiag::GetFun() const
 		"40 55 56 41 55 41 56 41 57 B8 B0 10 00 00 E8 ?? ?? ?? ?? "
 		"48 2B E0 0F 29 B4 24 90 10 00 00 0F B6 EA 48 8B F1")
 		.GetPtr(v_CServer_SendClientMessages);
+	// SV_Frame: mov eax, 88888889h; movzx ebp, r8b; mov byte [rip+final_tick], r8b
+	Module_FindPattern(g_GameDll, "B8 89 88 88 88 41 0F B6 E8 44 88 05 ?? ?? ?? ??")
+		.Offset(9).ResolveRelativeAddressSelf(3, 7).GetPtr(s_pbFinalTick);
+	if (!s_pbFinalTick)
+		Warning(eDLL_T::SERVER, "[SNAP-SEND] SV_Frame final-tick flag unresolved -- catch-up ticks keep their snapshots\n");
+
 	// Resolver must read pre-detour bytes.
 	s_snapSCMPristine = reinterpret_cast<const uint8_t*>(v_CServer_SendClientMessages);
 	SnapSync_ResolveOnce();
 
+}
+
+static ConVar bench_stress_recipients("bench_stress_recipients", "0", FCVAR_DEVELOPMENTONLY,
+	"Bots in the first N client slots get a real snapshot encode each send (dropped before the network, as the "
+	"engine does for a client without a channel), against a baseline bench_stress_ack_lag ticks old.",
+	true, 0.f, true, 128.f);
+static ConVar bench_stress_ack_lag("bench_stress_ack_lag", "6", FCVAR_DEVELOPMENTONLY,
+	"Ticks between a stress bot's delta baseline and the snapshot it is sent.", true, 1.f, true, 120.f);
+static ConVar bench_stress_ack_spread("bench_stress_ack_spread", "4", FCVAR_DEVELOPMENTONLY,
+	"Extra baseline age added per stress bot (slot modulo spread + 1), so their baselines differ like real clients'.",
+	true, 0.f, true, 60.f);
+
+int SnapshotSend_StressRecipients(void)
+{
+	return bench_stress_recipients.GetInt();
+}
+
+// A bot never acks, so the engine skips its encode. Give it a baseline from the
+// history ring at a client-like age.
+static int SnapSend_StressBaseline(const int64_t a1, const int64_t a2, const int a3)
+{
+	const int nSlot = *reinterpret_cast<const int*>(a1 + CLIENT_OFF_SLOT);
+	if (nSlot < 0 || nSlot >= bench_stress_recipients.GetInt() || !a2)
+		return a3;
+
+	const int nTick = *reinterpret_cast<const int*>(*reinterpret_cast<const int64_t*>(a2 + 8) + 4);
+	const int nAge = bench_stress_ack_lag.GetInt() + nSlot % (bench_stress_ack_spread.GetInt() + 1);
+	int nOldest = -1, nNewest = -1;
+	int nBaseline = nTick - nAge;
+	if (!SnapshotRing_HasTick(nBaseline, &nOldest, &nNewest))
+	{
+		if (nOldest <= 0 || nOldest >= nTick)
+			return a3;
+		nBaseline = nOldest;
+	}
+	*reinterpret_cast<int*>(a1 + CLIENT_OFF_DELTAACKTICK) = nBaseline;
+	return nBaseline;
+}
+
+// The body keeps its SEH guards; object unwinding for the census scope lives out here.
+static int64_t Hook_CClient_SendSnapshot(int64_t a1, int64_t a2, int a3, int a4)
+{
+	const bool bFake = *reinterpret_cast<const uint8_t*>(a1 + 0x5A0) != 0;
+	const bool bStress = bFake && bench_stress_recipients.GetInt() > 0;
+	if (bStress)
+		a3 = SnapSend_StressBaseline(a1, a2, a3);
+
+	// Fake clients pass through here too and return at once; time real and stress sends only.
+	const bool bTimed = g_bBenchProfile.load(std::memory_order_relaxed) && (!bFake || bStress);
+	const uint64_t nStart = bTimed ? __rdtsc() : 0;
+	const int64_t r = CClient_SendSnapshotBody(a1, a2, a3, a4);
+	if (bTimed)
+	{
+		const uint64_t nEnd = __rdtsc();
+		BenchProfile_Add(BENCH_SEND, nEnd - nStart);
+		const uint64_t nDispatched = s_nScmReturnTsc.load(std::memory_order_relaxed);
+		if (s_bInScm.load(std::memory_order_relaxed))
+			BenchProfile_Add(BENCH_SENDINSCM, 0);
+		else
+			BenchProfile_Add(BENCH_SENDLAG, nDispatched && nEnd > nDispatched ? nEnd - nDispatched : 0);
+	}
+	return r;
 }
 
 void VCClientSendSnapshotDiag::Detour(const bool bAttach) const
@@ -1125,13 +1375,34 @@ void VCClientSendSnapshotDiag::Detour(const bool bAttach) const
 void SnapshotSend_LevelShutdown(void)
 {
 	s_lastActivatedClient.store(0, std::memory_order_relaxed);
-	s_pacedAwaitTick.store(-1, std::memory_order_relaxed);
-	s_pacedArmQpc.store(0, std::memory_order_relaxed);
+	s_nFullPaceHeld.store(0, std::memory_order_relaxed);
 	for (EarlyPaceSlot_t& st : s_earlyPace)
 	{
+		st.nFullAwaitTick.store(-1, std::memory_order_relaxed);
+		st.nFullArmQpc.store(0, std::memory_order_relaxed);
+		st.nFullSkipRearm.store(0, std::memory_order_relaxed);
 		st.nFrozenAck.store(-1, std::memory_order_relaxed);
 		st.nArmQpc.store(0, std::memory_order_relaxed);
 		st.nRearmBlockAck.store(-1, std::memory_order_relaxed);
+		st.nFullSignonRelease.store(0, std::memory_order_relaxed);
+	}
+}
+
+void SnapshotSend_OnClientSignonState(const void* pChan, const int nState)
+{
+	constexpr int SIGNONSTATE_FULL = 8;
+	if (nState != SIGNONSTATE_FULL || !pChan || !g_pServer
+		|| s_nFullPaceHeld.load(std::memory_order_relaxed) == 0)
+		return;
+
+	for (int nSlot = 0; nSlot < 64 && nSlot < MAX_PLAYERS; ++nSlot)
+	{
+		if (g_pServer->GetClient(nSlot)->GetNetChan() != pChan)
+			continue;
+		EarlyPaceSlot_t& st = s_earlyPace[nSlot];
+		if (st.nFullAwaitTick.load(std::memory_order_relaxed) >= 0)
+			st.nFullSignonRelease.store(1, std::memory_order_relaxed);
+		return;
 	}
 }
 

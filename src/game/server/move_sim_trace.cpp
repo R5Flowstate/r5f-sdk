@@ -9,6 +9,7 @@
 
 
 #include "tier1/cvar.h"
+#include "game/server/player.h"
 #include "move_sim_trace.h"
 
 //-----------------------------------------------------------------------------
@@ -139,7 +140,7 @@ struct MoveTracePre_t
 	bool bValid;
 };
 
-static MoveTracePre_t s_moveTracePre = { };
+static thread_local MoveTracePre_t s_moveTracePre = { };
 
 void MoveSimTrace_BeforeFullWalkMove(void* ctx)
 {
@@ -151,7 +152,8 @@ void MoveSimTrace_BeforeFullWalkMove(void* ctx)
 	uint8_t* const player = MoveTrace_Player(ctx);
 	uint8_t* const mv = MoveTrace_MoveData(ctx);
 
-	if (!player || !mv)
+	// Bots have no client trace to join against.
+	if (!player || !mv || reinterpret_cast<const CPlayer*>(player)->IsBot())
 		return;
 
 	const int nGroundEnt = *reinterpret_cast<const int*>(player + MT_PLAYER_OFF_GROUNDENT);

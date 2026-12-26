@@ -1035,7 +1035,7 @@ bool DemoPlay_WantsCursor(void)
 }
 
 // While the controls are up the game must not hold the mouse: release the
-// input system's capture, keep the pointer inside the window and visible.
+// input system's capture and keep the pointer visible.
 static void DemoPlay_CursorPump(void)
 {
 	const bool bWant = DemoPlay_WantsCursor();
@@ -1047,7 +1047,6 @@ static void DemoPlay_CursorPump(void)
 			s_demo.bCursorOwned = true;
 			if (g_pInputSystem)
 				g_pInputSystem->DisableMouseCapture();
-			Input_ConfineCursorToWindow(hGame);
 		}
 		CURSORINFO ci = {};
 		ci.cbSize = sizeof(ci);

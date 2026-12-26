@@ -1,6 +1,6 @@
 //=============================================================================//
 //
-// Purpose: Client aim-assist magnet / pull / sniper-scope miss / look PLV.
+// Purpose: Client aim-assist PLV input filters, magnet input gate and miss.
 //
 //=============================================================================//
 #ifndef CLIENT_AIMASSIST_H

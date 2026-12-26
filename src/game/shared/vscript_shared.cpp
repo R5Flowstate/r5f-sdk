@@ -19,7 +19,7 @@
 #include "vscript/languages/squirrel_re/include/sqvm.h"
 #include "vscript_gamedll_defs.h"
 #include "vscript_shared.h"
-#include "pluginsystem/pluginsystem.h"
+#include "vscript/plugin_natives.h"
 #include "game/shared/pluginsystem/modsystem.h"
 #include "vstdlib/random.h"
 
@@ -279,12 +279,7 @@ void Script_RegisterCommonAbstractions(CSquirrelVM* s)
 
     Script_RegisterModSystemFunctions(s);
 
-    // NOTE: plugin functions must always come after SDK functions!
-    for (auto& callback : !PluginSystem()->GetRegisterSharedScriptFuncsCallbacks())
-    {
-        // Register script functions inside plugins.
-        callback.Function()(s);
-    }
+    PluginNatives_Replay(s, CAFE_VM_SERVER);
 }
 
 //---------------------------------------------------------------------------------

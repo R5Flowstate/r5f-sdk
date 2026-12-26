@@ -5,12 +5,14 @@
 //
 //=============================================================================//
 #include "core/stdafx.h"
+#include "game/server/parallel_movement.h"
 
 #include "tier1/cvar.h"
 #include "jetpack.h"
 #include "trigger_cannon.h"
 #include "trigger_gravity.h"
 #include "offhand_jump_toggle.h"
+#include "mantle_boost.h"
 #include "baseentity.h"
 #include "engine/server/snapshot_diag.h"
 #include "public/gametrace.h"
@@ -20,6 +22,7 @@
 #include "game/shared/edict_dirty.h"
 #include "game/shared/player_extend_sidecar.h"
 #include "game/shared/sdk_entity_state.h"
+#include "game/shared/dt_extend.h"
 #include "game/shared/vscript_gamedll_defs.h"
 #include "vscript/languages/squirrel_re/include/sqvm.h"
 #include "vscript/languages/squirrel_re/vsquirrel.h"
@@ -53,6 +56,11 @@ static SQRESULT Script_SetGlideMeter(HSQUIRRELVM v)
 	void* pPlayer = nullptr;
 	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)) || !pPlayer)
 		return SQ_ERROR;
+	if (!DTExtend_EntityHasSendTable(pPlayer, "DT_Player"))
+	{
+		Warning(eDLL_T::SERVER, "[JETS] SetGlideMeter rejected non-player\n");
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	}
 
 	SQFloat fl = 0.0;
 	sq_getfloat(v, 2, &fl);
@@ -110,6 +118,7 @@ static constexpr ptrdiff_t JP_PLAYER_OFF_MOVETYPE       = 0x308;
 static constexpr ptrdiff_t JP_PLAYER_OFF_ACTIVEWEAP_ALT = 0x16D0; // m_inventory.activeWeapons[1]
 static constexpr ptrdiff_t JP_PLAYER_OFF_ZOOMING        = 0x5A61; // m_bZooming
 static constexpr ptrdiff_t JP_PLAYER_OFF_JUMPPRESSTIME  = 0x5ABC; // m_Local.m_jumpPressTime
+static constexpr ptrdiff_t JP_PLAYER_OFF_LASTJUMPED     = 0x6218; // m_flTimeLastJumped
 static constexpr ptrdiff_t JP_PLAYER_OFF_ACTIVATETIME   = 0x5AC4; // m_Local.m_jetpackActivateTime
 static constexpr ptrdiff_t JP_PLAYER_OFF_BUTTONS        = 0x60DC; // m_nButtons
 static constexpr ptrdiff_t JP_PLAYER_OFF_PRESSED        = 0x60E0; // m_afButtonPressed
@@ -119,6 +128,10 @@ static constexpr ptrdiff_t JP_PLAYER_OFF_SIDEMOVE       = 0x60F8;
 static constexpr ptrdiff_t JP_PLAYER_OFF_GRAPPLEATTACH  = 0x6780;
 static constexpr ptrdiff_t JP_PLAYER_OFF_GRAPPLEACTIVE  = 0x67B8;
 static constexpr ptrdiff_t JP_PLAYER_OFF_ACTIVATEJET    = 0x695D; // m_activateJetpack
+static constexpr ptrdiff_t JP_PLAYER_OFF_LASTGROUND     = 0x6214; // m_flTimeLastTouchedGround
+static constexpr ptrdiff_t JP_PLAYER_OFF_LASTDODGE      = 0x6948; // m_lastDodgeTime
+static constexpr ptrdiff_t JP_PLAYER_OFF_SUITJUMPPOWER  = 0x5ACC; // m_Local.m_flSuitJumpPower
+static constexpr ptrdiff_t JP_PLAYER_OFF_SUPERJUMPSUSED = 0x5AB4; // m_Local.m_superJumpsUsed
 static constexpr ptrdiff_t JP_PLAYER_OFF_AFTERBURNER    = 0x695E;
 static constexpr ptrdiff_t JP_PLAYER_OFF_HOVERING       = 0x6968;
 static constexpr ptrdiff_t JP_ENT_VTBL_STATECHANGED     = 0x6F8;  // NetworkStateChanged( void* pVar )
@@ -177,6 +190,12 @@ enum JetpackField_e
 	JPF_RECHARGE_WHEN_FEET_ON_GROUND,
 	JPF_JUMPS_TO_ACTIVATE,
 	JPF_REPEATED_BOOSTS_SHORT,
+	JPF_BOOST_ON_GROUND_SAFETY,
+	JPF_DOUBLE_JUMP,
+	JPF_INNATE_DOUBLE_JUMP,
+	JPF_DOUBLE_JUMP_DRAIN_MIN,
+	JPF_SUPERJUMP_LIMIT,
+	JPF_DODGE,
 	JPF_COUNT
 };
 
@@ -221,6 +240,12 @@ static const JetpackFieldDesc_t s_jetpackFields[JPF_COUNT] =
 	{ "glideRechargeOnlyWhenFeetOnGround",           0.0f },
 	{ "jetpackJumpsToActivate",                      0.0f },
 	{ "boostRepeatedBoostsAreShort",                 0.0f },
+	{ "boostOnGroundSafety",                         0.0f },
+	{ "doubleJump",                                  0.0f },
+	{ "innateDoubleJump",                            0.0f },
+	{ "doubleJumpPowerDrainMin",                     0.0f },
+	{ "superjumpLimit",                              0.0f },
+	{ "dodge",                                       0.0f },
 };
 
 static uint32_t s_nFieldOff[JPF_COUNT];
@@ -285,6 +310,7 @@ struct JetpackState
 	bool  m_bPostGravity = false;     // m_flGravity holds the post-effect value written here
 	bool  m_bPostEffect = false;      // release post effect active this tick
 	float m_flDeactivateTime = -1.0f;
+	bool  m_bActivateAtCmdStart = false; // m_activateJetpack before this command's offhand frames ran
 };
 
 static SDKEntityMap<JetpackState> s_jetpackMap(ESide::Server, "jetpack.state");
@@ -307,9 +333,9 @@ static uint32_t* s_pRechargeGroundedFinder = nullptr;
 static uint8_t* s_pZeroVelOnActivationJz = nullptr;
 static uint8_t* s_pZeroVelOnDeactivationJz = nullptr;
 
-static const void* s_pForceCanUse = nullptr;
-static uint32_t s_nSavedAirDragOff = 0;
-static bool s_bAirDragSwapped = false;
+static thread_local const void* s_pForceCanUse = nullptr;
+static thread_local uint32_t s_nSavedAirDragOff = 0;
+static thread_local bool s_bAirDragSwapped = false;
 
 static ConVar* s_pGravityVar = nullptr;
 
@@ -419,13 +445,11 @@ static void Jetpack_Apply(uint8_t* pPlayer, float* vel,
 	if (pPlayer[JP_PLAYER_OFF_GRAPPLEACTIVE] && pPlayer[JP_PLAYER_OFF_GRAPPLEATTACH])
 		return Jetpack_Stop(pPlayer, vel, "grapple");
 
-	// S21 runs the jets' deactivate callback inside the releasing command's
-	// offhand frame; dedi defers it past movement, so read the holster here.
+	// S30 releases the jets in the offhand frame after movement, so the stop lands
+	// on the next command through the deactivate callback.
 	const bool bScript = Jetpack_B(pSet, JPF_SCRIPT_TO_ACTIVATE);
 	if (bScript && !pPlayer[JP_PLAYER_OFF_ACTIVATEJET])
 		return Jetpack_Stop(pPlayer, vel, "script");
-	if (bScript && OffhandJumpToggle_IsReleasing(pPlayer))
-		return Jetpack_Stop(pPlayer, vel, "release");
 
 	const float now = Jetpack_Now();
 	const int nButtons = *reinterpret_cast<const int*>(pPlayer + JP_PLAYER_OFF_BUTTONS);
@@ -651,32 +675,86 @@ static bool Jetpack_EnabledFor(const void* const pPlayer)
 	return Jetpack_Enabled() && !TitanGate_IsTitanPlayer(pPlayer);
 }
 
+// Script-activated start: m_activateJetpack alone, unless boosting, within 0.3 s of a
+// jump when the class double jumps, or within 0.3 s of a dodge when it dodges. An
+// activation from this command's offhand select waits a command (S30 starts the jets
+// after movement).
+static bool Jetpack_ScriptStartAllowed(const uint8_t* p)
+{
+	const JetpackState* const pState = s_jetpackMap.Find(p);
+	if (p[JP_PLAYER_OFF_JETPACK] || p[JP_PLAYER_OFF_BOOSTED] || !pState || !pState->m_bActivateAtCmdStart)
+		return false;
+
+	const uint8_t* const pSet = Jetpack_Settings(p);
+	const float now = Jetpack_Now();
+	if (Jetpack_B(pSet, JPF_DOUBLE_JUMP) && now <= *reinterpret_cast<const float*>(p + JP_PLAYER_OFF_LASTJUMPED) + 0.3f)
+		return false;
+	if (Jetpack_B(pSet, JPF_DODGE) && now <= *reinterpret_cast<const float*>(p + JP_PLAYER_OFF_LASTDODGE) + 0.3f)
+		return false;
+	return true;
+}
+
+// A double jump still available takes the press instead of the jetpack.
+static bool Jetpack_DoubleJumpAvailable(const uint8_t* p, const uint8_t* pSet)
+{
+	if (*reinterpret_cast<const float*>(p + JP_PLAYER_OFF_SUITJUMPPOWER) < Jetpack_F(pSet, JPF_DOUBLE_JUMP_DRAIN_MIN))
+		return false;
+	if (!Jetpack_B(pSet, JPF_DOUBLE_JUMP) && !Jetpack_B(pSet, JPF_INNATE_DOUBLE_JUMP))
+		return false;
+	const float flLimit = Jetpack_F(pSet, JPF_SUPERJUMP_LIMIT);
+	return flLimit < 0.0f || flLimit > static_cast<float>(*reinterpret_cast<const int*>(p + JP_PLAYER_OFF_SUPERJUMPSUSED));
+}
+
+static ConVar bridge_jetpack_canuse_log("bridge_jetpack_canuse_log", "32", FCVAR_DEVELOPMENTONLY,
+	"Log the first N script CanUseJetpack results taken on a jump press or that pass, with each clause (0 = off).");
+
 static bool Hook_Jetpack_CanUse(void* pPlayer, const float* vel)
 {
-	// A script-activated jetpack engages on m_activateJetpack alone; the script ran CanUseJetpack itself.
 	if (pPlayer && pPlayer == s_pForceCanUse)
-		return static_cast<const uint8_t*>(pPlayer)[JP_PLAYER_OFF_JETPACK] == 0
-			&& !OffhandJumpToggle_IsReleasing(pPlayer);
-	if (!v_Jetpack_CanUse(pPlayer, vel))
-		return false;
+		return Jetpack_ScriptStartAllowed(static_cast<const uint8_t*>(pPlayer));
+
+	// Stock covers jetpackEnabled, grapple, movetype, zipline, hover, glide, an active
+	// jetpack, the fuel test and boostOnGroundSafety against m_flTimeLastTouchedGround.
+	const bool bStock = v_Jetpack_CanUse(pPlayer, vel);
 	if (!pPlayer || !Jetpack_EnabledFor(pPlayer))
-		return true;
+		return bStock;
 
-	// S21 refuses within 0.1 s of the jump press before this one; the dedi player
-	// has no such field, so read the value the wire carries.
-	if (Jetpack_Now() - PlayerExtend_GetF32(pPlayer, offsetof(PlayerExtendWire, m_prevJumpPressTime)) <= 0.1f)
-		return false;
-
-	// S21 also wants the movement ability (IN_DODGE) pressed on this command when
-	// the jetpack takes more than one jump; dedi only waits out boostOnGroundSafety,
-	// so a held first jump would pass.
 	const uint8_t* const p = static_cast<const uint8_t*>(pPlayer);
 	const uint8_t* const pSet = Jetpack_Settings(p);
-	if (p[JP_PLAYER_OFF_BOOSTED] && p[JP_PLAYER_OFF_BOOSTED + 2] && Jetpack_B(pSet, JPF_REPEATED_BOOSTS_SHORT))
-		return true;
-	if (Jetpack_I(pSet, JPF_JUMPS_TO_ACTIVATE) <= 1)
-		return true;
-	return (*reinterpret_cast<const int*>(p + JP_PLAYER_OFF_PRESSED) & JP_IN_MOVEMENT) != 0;
+	const float now = Jetpack_Now();
+	const int nJumps = Jetpack_I(pSet, JPF_JUMPS_TO_ACTIVATE);
+	const bool bPressed = (*reinterpret_cast<const int*>(p + JP_PLAYER_OFF_PRESSED) & JP_IN_MOVEMENT) != 0;
+	const bool bRepeatBypass = p[JP_PLAYER_OFF_BOOSTED] && p[JP_PLAYER_OFF_BOOSTED + 2] && Jetpack_B(pSet, JPF_REPEATED_BOOSTS_SHORT);
+	const bool bGlideEnabled = Jetpack_B(pSet, JPF_GLIDE_ENABLED);
+	const bool bDoubleJump = Jetpack_DoubleJumpAvailable(p, pSet);
+	// The dedi player has no previous-press field; the wire carries it.
+	const float flSincePrevPress = now - PlayerExtend_GetF32(pPlayer, offsetof(PlayerExtendWire, m_prevJumpPressTime));
+
+	const char* pszReject = nullptr;
+	if (!bStock)
+		pszReject = "stock";
+	else if (bGlideEnabled)
+		pszReject = "glideEnabled";
+	else if (bDoubleJump)
+		pszReject = "doubleJump";
+	else if (!bRepeatBypass && nJumps > 1 && !bPressed)
+		pszReject = "notPressed";
+	else if (flSincePrevPress <= 0.1f)
+		pszReject = "prevPress";
+
+	static int s_nLogs = 0;
+	if ((bPressed || !pszReject) && Jetpack_B(pSet, JPF_ENABLED) && s_nLogs < bridge_jetpack_canuse_log.GetInt())
+	{
+		++s_nLogs;
+		const float flSafety = Jetpack_F(pSet, JPF_BOOST_ON_GROUND_SAFETY);
+		const float flSinceGround = now - *reinterpret_cast<const float*>(p + JP_PLAYER_OFF_LASTGROUND);
+		Msg(eDLL_T::SERVER, "[JETS-CANUSE] t=%.3f ret=%d why=%s jumps=%d glide=%d dj=%d pressed=%d bypass=%d "
+			"safety=%.3f sinceGround=%.3f sincePrevPress=%.3f meter=%.2f jetpack=%d\n",
+			now, pszReject ? 0 : 1, pszReject ? pszReject : "-", nJumps, bGlideEnabled ? 1 : 0, bDoubleJump ? 1 : 0,
+			bPressed ? 1 : 0, bRepeatBypass ? 1 : 0, flSafety, flSinceGround, flSincePrevPress,
+			*reinterpret_cast<const float*>(p + JP_PLAYER_OFF_GLIDEMETER), p[JP_PLAYER_OFF_JETPACK]);
+	}
+	return pszReject == nullptr;
 }
 
 static void Hook_Jetpack_Check(void* pPlayer, void* pUnused, float* vel)
@@ -705,6 +783,7 @@ static void Hook_Jetpack_Check(void* pPlayer, void* pUnused, float* vel)
 	Jetpack_SetFloat(p, JP_PLAYER_OFF_GRAVITY, 1.0f);
 	st.m_bPostGravity = false;
 	st.m_bPostEffect = false;
+	MantleBoost_OnAirAbilityStart(reinterpret_cast<const CPlayer*>(pPlayer));
 
 	if (bridge_jetpack_diag.GetInt() > 0)
 		Msg(eDLL_T::SERVER, "[JETPACK] start player=%p vz %.1f -> %.1f meter %.3f -> %.3f\n",
@@ -802,6 +881,8 @@ bool Jetpack_AirMoveBegin(void* pPlayer)
 	if (!pState || !pState->m_bPostEffect)
 		return false;
 
+	// The drag finder is shared; hold the game lock through the swapped AirMove.
+	ParallelMove_LockEnter();
 	s_nSavedAirDragOff = *s_pAirDragFinder;
 	*s_pAirDragFinder = s_nFieldOff[JPF_POSTEFFECT_DRAG];
 	s_bAirDragSwapped = true;
@@ -814,6 +895,7 @@ void Jetpack_AirMoveEnd(void)
 		return;
 	*s_pAirDragFinder = s_nSavedAirDragOff;
 	s_bAirDragSwapped = false;
+	ParallelMove_LockLeave();
 }
 
 static void Jetpack_FlightLevelShutdown(void)
@@ -936,4 +1018,52 @@ void VJetpackBridge::Detour(const bool bAttach) const
 
 	Jetpack_PatchJz(s_pZeroVelOnActivationJz, bAttach, "zero-velocity-on-activation");
 	Jetpack_PatchJz(s_pZeroVelOnDeactivationJz, bAttach, "zero-velocity-on-deactivation");
+}
+
+// The flight step runs only inside walk movement, so a death, a move parent or a
+// movement change mid-flight would leave m_jetpack set; the client keeps its 1P
+// jetpack loop until m_jetpack clears.
+static void Jetpack_EndOutsideFlightStep(uint8_t* pPlayer)
+{
+	if (!pPlayer[JP_PLAYER_OFF_JETPACK])
+		return;
+
+	const CBaseEntity* const pEnt = reinterpret_cast<const CBaseEntity*>(pPlayer);
+	const char* pszWhy = nullptr;
+	if (pEnt->Diag_LifeState() != 0)
+		pszWhy = "dead";
+	else if (pEnt->Diag_HasMoveParent())
+		pszWhy = "parented";
+	else if (pPlayer[JP_PLAYER_OFF_MOVETYPE] != JP_MOVETYPE_WALK)
+		pszWhy = "movetype";
+	else if (Jetpack_IsZiplining(pPlayer))
+		pszWhy = "zipline";
+	if (!pszWhy)
+		return;
+
+	Jetpack_SetByte(pPlayer, JP_PLAYER_OFF_JETPACK, 0);
+	JetpackState& st = s_jetpackMap[pPlayer];
+	st.m_flDeactivateTime = Jetpack_Now();
+	PlayerExtend_SetF32(pPlayer, offsetof(PlayerExtendWire, m_jetpackDeactivateTime), st.m_flDeactivateTime);
+	MarkEntityEdictDirty(pPlayer);
+
+	static float s_flLastLog = -1.0f;
+	if (bridge_jetpack_diag.GetInt() > 0 || Jetpack_Now() - s_flLastLog >= 0.5f)
+	{
+		s_flLastLog = Jetpack_Now();
+		Msg(eDLL_T::SERVER, "[JETPACK] stop outside flight step (%s) player=%p\n", pszWhy, pPlayer);
+	}
+}
+
+void Jetpack_PreRunCommand(void* pPlayer)
+{
+	if (!pPlayer || !Jetpack_EnabledFor(pPlayer))
+		return;
+	Jetpack_EndOutsideFlightStep(static_cast<uint8_t*>(pPlayer));
+	const bool bActivate = static_cast<const uint8_t*>(pPlayer)[JP_PLAYER_OFF_ACTIVATEJET] != 0;
+	JetpackState* const pState = s_jetpackMap.Find(pPlayer);
+	if (pState)
+		pState->m_bActivateAtCmdStart = bActivate;
+	else if (bActivate)
+		s_jetpackMap[pPlayer].m_bActivateAtCmdStart = true;
 }

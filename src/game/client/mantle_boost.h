@@ -29,6 +29,21 @@ inline float (*C_Player__GetPoseSpeed_Sprint)(uintptr_t pPlayer, int nPose) = nu
 // block at +5568; callers snapshot/restore that block.
 inline void (*C_PredictedFirstPersonProxy__GetTraversalViewPosition)(uintptr_t pProxy, float* pEyeOrigin, float* pEyeAngles) = nullptr;
 
+// Traversal forward dir in world space (ledge-local dir through the ledge entity).
+// TraversalMove dots the mv move input with it to decide "pushing forward".
+inline float* (*C_Player__GetTraversalForwardWorld)(uintptr_t pPlayer, float* pOut) = nullptr;
+
+// Wraps C_GameMovement::Duck: no crouch from a decided climb until it lands.
+struct MantleBoostDuckGate_t
+{
+	bool     m_bActive;
+	uint8_t  m_nSliding;
+	uint32_t m_nButtons;
+	uint32_t m_nOldButtons;
+};
+void MantleBoostClient_BeforeDuck(void* const ctx, MantleBoostDuckGate_t& gate);
+void MantleBoostClient_AfterDuck(void* const ctx, const MantleBoostDuckGate_t& gate);
+
 // DT_Player.m_mantleBoostState from snapshot decode. Local player only;
 // arriving value overrides prediction.
 void MantleBoostClient_OnAuthoritativeState(int nEntIndex, int nState);
@@ -80,6 +95,7 @@ class VMantleBoostClient : public IDetour
 		LogFunAdr("C_Player::GetPoseSpeed_Sprint", C_Player__GetPoseSpeed_Sprint);
 		LogFunAdr("C_PredictedFirstPersonProxy::GetTraversalViewPosition",
 			C_PredictedFirstPersonProxy__GetTraversalViewPosition);
+		LogFunAdr("C_Player::GetTraversalForwardWorld", C_Player__GetTraversalForwardWorld);
 	}
 	virtual void GetFun(void) const;
 	virtual void GetVar(void) const { }

@@ -1,3 +1,25 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+static void (*s_pfnCrashModuleNotify)(HMODULE) = NULL;
+
+void CrashHandler_SetModuleNotify(void (*fn)(HMODULE))
+{
+	s_pfnCrashModuleNotify = fn;
+}
+
+static thread_local int t_nGuardedCalls = 0;
+
+void CrashHandler_GuardCall(const bool bEnter)
+{
+	t_nGuardedCalls += bEnter ? 1 : -1;
+}
+
 #if defined(CLIENT_DLL)
 //=============================================================================//
 //
@@ -35,6 +57,21 @@ void CCrashHandler::FormatCrash()
 	FormatExceptionCode();
 
 	m_Buffer.Append("}\n");
+	if (g_pfnCrashModLines)
+	{
+		char szMods[2048];
+		const void* const pFault = m_pExceptionPointers ? m_pExceptionPointers->ExceptionRecord->ExceptionAddress : nullptr;
+		const void* frames[NUM_FRAMES_TO_CAPTURE];
+		int nFrames = 0;
+		for (; nFrames < m_nCapturedFrames && nFrames < NUM_FRAMES_TO_CAPTURE; ++nFrames)
+			frames[nFrames] = m_ppStackTrace[nFrames];
+		if (g_pfnCrashModLines(pFault, frames, nFrames, szMods, sizeof(szMods)) > 0)
+		{
+			m_Buffer.Append("engine_mods:\n{\n");
+			m_Buffer.Append(szMods);
+			m_Buffer.Append("}\n");
+		}
+	}
 }
 
 //-----------------------------------------------------------------------------
@@ -311,6 +348,9 @@ void CCrashHandler::FormatExceptionAddress(const LPCSTR pExceptionAddress)
 		m_nCrashMsgFlags = 0; // Display the "unknown DLL or EXE" message.
 		return;
 	}
+
+	if (s_pfnCrashModuleNotify)
+		s_pfnCrashModuleNotify(hCrashedModule);
 
 	const LPCSTR pModuleBase = reinterpret_cast<LPCSTR>(pExceptionAddress - reinterpret_cast<LPCSTR>(hCrashedModule));
 
@@ -624,6 +664,9 @@ bool g_bCrashHandlerNoFatal = false;
 //-----------------------------------------------------------------------------
 long __stdcall BottomLevelExceptionFilter(EXCEPTION_POINTERS* const pExceptionInfo)
 {
+	if (t_nGuardedCalls > 0)
+		return EXCEPTION_CONTINUE_SEARCH;
+
 	g_CrashHandler.Start();
 
 	// If the exception couldn't be handled, terminate the process
@@ -779,6 +822,21 @@ void CCrashHandler::FormatCrash()
 	FormatExceptionCode();
 
 	m_Buffer.Append("}\n");
+	if (g_pfnCrashModLines)
+	{
+		char szMods[2048];
+		const void* const pFault = m_pExceptionPointers ? m_pExceptionPointers->ExceptionRecord->ExceptionAddress : nullptr;
+		const void* frames[NUM_FRAMES_TO_CAPTURE];
+		int nFrames = 0;
+		for (; nFrames < m_nCapturedFrames && nFrames < NUM_FRAMES_TO_CAPTURE; ++nFrames)
+			frames[nFrames] = m_ppStackTrace[nFrames];
+		if (g_pfnCrashModLines(pFault, frames, nFrames, szMods, sizeof(szMods)) > 0)
+		{
+			m_Buffer.Append("engine_mods:\n{\n");
+			m_Buffer.Append(szMods);
+			m_Buffer.Append("}\n");
+		}
+	}
 }
 
 //-----------------------------------------------------------------------------
@@ -987,6 +1045,9 @@ void CCrashHandler::FormatExceptionAddress(const LPCSTR pExceptionAddress)
 		m_nCrashMsgFlags = 0; // Display the "unknown DLL or EXE" message.
 		return;
 	}
+
+	if (s_pfnCrashModuleNotify)
+		s_pfnCrashModuleNotify(hCrashedModule);
 
 	const LPCSTR pModuleBase = reinterpret_cast<LPCSTR>(pExceptionAddress - reinterpret_cast<LPCSTR>(hCrashedModule));
 
@@ -1299,6 +1360,19 @@ bool g_bCrashHandlerNoFatal = false;
 //-----------------------------------------------------------------------------
 long __stdcall BottomLevelExceptionFilter(EXCEPTION_POINTERS* const pExceptionInfo)
 {
+	if (t_nGuardedCalls > 0)
+		return EXCEPTION_CONTINUE_SEARCH;
+
+	// A hosted server shares its process with the client; client faults are not ours.
+	if (CModule::GetGameImageBase() != CModule::GetProcessEnvironmentBlock()->ImageBaseAddress)
+	{
+		const QWORD nFault = reinterpret_cast<QWORD>(pExceptionInfo->ExceptionRecord->ExceptionAddress);
+		const bool bInGame = nFault - g_GameDll.GetModuleBase() < g_GameDll.GetModuleSize();
+		const bool bInSdk = nFault - g_SDKDll.GetModuleBase() < g_SDKDll.GetModuleSize();
+		if (!bInGame && !bInSdk)
+			return EXCEPTION_CONTINUE_SEARCH;
+	}
+
 	g_CrashHandler.Start();
 
 	// If the exception couldn't be handled, terminate the process

@@ -21,16 +21,29 @@
 #include <cstddef>
 #include <cstring>
 
-extern CGlobalVars* gpGlobals;
+#include "game/server/game_globals.h"
 
+static constexpr ptrdiff_t kTrackEntHandle      = 0x6584; // m_hThirdPersonEnt
 static constexpr ptrdiff_t kTrackEntNv          = 0x6590;
+static constexpr ptrdiff_t kTrackEntFollowAngles= 0x65A4;
+static constexpr ptrdiff_t kTrackEntPitchFree   = 0x65A5; // 0 = orbit
+static constexpr ptrdiff_t kTrackEntYawFree     = 0x65A6; // 0 = orbit
+static constexpr ptrdiff_t kTrackEntUseFixedDist= 0x65A7;
+static constexpr ptrdiff_t kTrackEntClientOnly  = 0x65A8; // client writes the distance itself
 static constexpr ptrdiff_t kTrackEntBlendTotal  = 0x65AC;
 static constexpr ptrdiff_t kTrackEntBlendEaseIn = 0x65B0;
 static constexpr ptrdiff_t kTrackEntBlendEaseOut= 0x65B4;
 static constexpr ptrdiff_t kTrackEntFixedDist   = 0x65C0;
 static constexpr ptrdiff_t kTrackEntFixedHeight = 0x65C4;
+static constexpr ptrdiff_t kTrackEntMinYaw      = 0x65C8;
+static constexpr ptrdiff_t kTrackEntMaxYaw      = 0x65CC;
+static constexpr ptrdiff_t kTrackEntMinPitch    = 0x65D0;
+static constexpr ptrdiff_t kTrackEntMaxPitch    = 0x65D4;
+static constexpr ptrdiff_t kTrackEntSpringRate  = 0x65D8;
 
 static __int64 (__fastcall* v_CPlayer_ClearTrackEntitySettings)(void* pPlayer) = nullptr;
+// Sets m_hThirdPersonEnt and copies the target's m_vecViewOffset into the camera view offset.
+static void (__fastcall* v_CPlayer_SetTrackEntity)(void* pPlayer, void* pEnt) = nullptr;
 
 struct TrackEntitySlot
 {
@@ -65,6 +78,24 @@ static TrackEntitySlot* FindSlot(uint64_t key)
 	return nullptr;
 }
 
+static void TrackEntity_OnEntityDestroy(SDKEntityHandle h, void* /*pEnt*/, ESide /*side*/, void* /*userData*/)
+{
+	if (!h.IsValid())
+		return;
+
+	TrackEntitySlot* const slot = FindSlot(PackHandle(h));
+	if (!slot)
+		return;
+
+	InterlockedIncrement(&slot->seq);
+	slot->handleKey = 0;
+	InterlockedIncrement(&slot->seq);
+	InterlockedDecrement(&s_used);
+}
+
+static EntityDestroySubscription* const s_trackEntityDestroySub =
+	SDKEntityState_SubscribeDestroy(&TrackEntity_OnEntityDestroy, nullptr, ESide::Server);
+
 static TrackEntitySlot* EnsureSlot(uint64_t key)
 {
 	if (!key)
@@ -82,13 +113,10 @@ static TrackEntitySlot* EnsureSlot(uint64_t key)
 			break;
 		}
 	}
-	if (slot)
-		InterlockedIncrement(&s_used);
-	else
-	{
-		const LONG idx = (InterlockedIncrement(&s_cursor) - 1) & 127;
-		slot = &s_slots[idx];
-	}
+	if (!slot)
+		return nullptr;
+
+	InterlockedIncrement(&s_used);
 	slot->handleKey = 0;
 	InterlockedIncrement(&slot->seq);
 	memset(&slot->wire, 0, sizeof(slot->wire));
@@ -135,6 +163,7 @@ bool TrackEntity_GetWire(const void* pPlayer, TrackEntityWire* pOut)
 
 void TrackEntity_LevelShutdown(void)
 {
+	(void)s_trackEntityDestroySub;
 	InterlockedExchange(&s_used, 0);
 	memset(s_slots, 0, sizeof(s_slots));
 	InterlockedExchange(&s_cursor, 0);
@@ -620,9 +649,82 @@ static __int64 __fastcall Hook_CPlayer_ClearTrackEntitySettings(void* pPlayer)
 	return result;
 }
 
+static void TrackEnt_SetNativeByte(void* pPlayer, ptrdiff_t fieldOff, uint8_t value)
+{
+	uint8_t* const pField = reinterpret_cast<uint8_t*>(pPlayer) + fieldOff;
+	if (*pField == value)
+		return;
+	TrackEnt_NetworkStateChanged(pPlayer, fieldOff);
+	*pField = value;
+}
+
+static void* TrackEnt_TrackedEntity(const void* pPlayer)
+{
+	const uint32_t nHandle = *reinterpret_cast<const uint32_t*>(
+		reinterpret_cast<const char*>(pPlayer) + kTrackEntHandle);
+	if (nHandle == 0xFFFFFFFFu || nHandle == 0)
+		return nullptr;
+	return SDKEntityState_Resolve(SDKEntityHandle(nHandle), ESide::Server);
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: third-person camera on the Trident while driving. The client sets the
+//          distance (from its FOV), the height offset, the pitch clamp and the
+//          blend into third person itself; the server only has to put the player
+//          on the vehicle in client-distance orbit mode.
+//-----------------------------------------------------------------------------
+void TrackEntity_SetHoverDriverCamera(void* pPlayer, void* pVehicle)
+{
+	if (!pPlayer || !pVehicle)
+		return;
+	if (!v_CPlayer_SetTrackEntity)
+	{
+		static bool s_bWarned = false;
+		if (!s_bWarned)
+		{
+			s_bWarned = true;
+			Warning(eDLL_T::SERVER, "[TRACK-ENT] CPlayer::SetTrackEntity unresolved -- Trident driver has no third person camera\n");
+		}
+		return;
+	}
+
+	TrackEnt_SetNativeByte(pPlayer, kTrackEntUseFixedDist, 1);
+	TrackEnt_SetNativeByte(pPlayer, kTrackEntClientOnly, 1);
+	TrackEnt_SetNativeByte(pPlayer, kTrackEntFollowAngles, 0);
+	TrackEnt_SetNativeByte(pPlayer, kTrackEntPitchFree, 0);
+	TrackEnt_SetNativeByte(pPlayer, kTrackEntYawFree, 0);
+	TrackEnt_SetNativeFloat(pPlayer, kTrackEntMinYaw, -180.0f);
+	TrackEnt_SetNativeFloat(pPlayer, kTrackEntMaxYaw, 180.0f);
+	TrackEnt_SetNativeFloat(pPlayer, kTrackEntMinPitch, -20.0f);
+	TrackEnt_SetNativeFloat(pPlayer, kTrackEntMaxPitch, 40.0f);
+	TrackEnt_SetNativeFloat(pPlayer, kTrackEntFixedDist, 200.0f);
+	TrackEnt_SetNativeFloat(pPlayer, kTrackEntFixedHeight, 0.0f);
+	TrackEnt_SetNativeFloat(pPlayer, kTrackEntBlendTotal, 1.0f);
+	TrackEnt_SetNativeFloat(pPlayer, kTrackEntBlendEaseIn, 0.0f);
+	TrackEnt_SetNativeFloat(pPlayer, kTrackEntBlendEaseOut, 0.0f);
+	TrackEnt_SetNativeFloat(pPlayer, kTrackEntSpringRate, 0.0f);
+
+	TrackEntityWire wire;
+	memset(&wire, 0, sizeof(wire));
+	wire.m_blendOutDuration = 1.0f;
+	TrackEnt_Commit(pPlayer, wire);
+
+	v_CPlayer_SetTrackEntity(pPlayer, pVehicle);
+	MarkEntityEdictDirty(pPlayer);
+}
+
+void TrackEntity_ClearHoverDriverCamera(void* pPlayer, const void* pVehicle)
+{
+	if (!pPlayer || !pVehicle || TrackEnt_TrackedEntity(pPlayer) != pVehicle)
+		return;
+	Hook_CPlayer_ClearTrackEntitySettings(pPlayer);
+	MarkEntityEdictDirty(pPlayer);
+}
+
 void VTrackEntity::GetAdr(void) const
 {
 	LogFunAdr("CPlayer::ClearTrackEntitySettings", v_CPlayer_ClearTrackEntitySettings);
+	LogFunAdr("CPlayer::SetTrackEntity", v_CPlayer_SetTrackEntity);
 }
 
 void VTrackEntity::GetFun(void) const
@@ -637,6 +739,16 @@ void VTrackEntity::GetFun(void) const
 	if (!v_CPlayer_ClearTrackEntitySettings)
 		Warning(eDLL_T::SERVER,
 			"[TRACK-ENT] CPlayer::ClearTrackEntitySettings pattern unresolved -- sidecar will not reset with Clear\n");
+
+	// CPlayer::SetTrackEntity. The 6584h/6598h displacements pin the server half.
+	Module_FindPattern(g_GameDll,
+		"48 89 5C 24 ?? 57 48 83 EC ?? 48 8B D9 48 8B FA 48 81 C1 84 65 00 00 E8 ?? ?? ?? ?? "
+		"48 85 FF 0F 84 ?? ?? ?? ?? 48 81 C3 98 65 00 00")
+		.GetPtr(v_CPlayer_SetTrackEntity);
+
+	if (!v_CPlayer_SetTrackEntity)
+		Warning(eDLL_T::SERVER,
+			"[TRACK-ENT] CPlayer::SetTrackEntity pattern unresolved -- Trident driver camera disabled\n");
 }
 
 void VTrackEntity::Detour(const bool bAttach) const

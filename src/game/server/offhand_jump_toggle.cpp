@@ -16,9 +16,12 @@
 #include "weapon_kv_s21_ext.h"
 #include "energize.h"
 #include "vscript_server_natives.h"
+#include "script_error_guard.h"
 #include "baseentity.h"
 #include "engine/server/vengineserver_impl.h"
+#include "game/shared/dt_extend.h"
 #include "game/shared/edict_dirty.h"
+#include "public/globalvars_base.h"
 #include "game/shared/titan_gate.h"
 #include "game/shared/sdk_entity_state.h"
 #include "game/shared/weapon_script_vars.h"
@@ -60,12 +63,15 @@ static constexpr ptrdiff_t OJ_WEAPON_OFF_JUMPHOLDTIME   = 0x1A80; // offhand_act
 static constexpr ptrdiff_t OJ_WEAPON_OFF_GRAPPLE        = 0x2730;
 static constexpr ptrdiff_t OJ_WEAPON_OFF_FIREMODE       = 0x2750;
 static constexpr ptrdiff_t OJ_WEAPON_OFF_ACTIVESLOT     = 0x2754; // offhand_active_slot
+static constexpr ptrdiff_t OJ_WEAPON_OFF_LATESTSLOT     = 0x2930; // m_latestActiveInventorySlot
 
 static constexpr int      OJ_IN_MOVEMENT         = 0x10000000; // IN_DODGE; jump presses it unless +dodge is bound apart
 static constexpr int      OJ_IN_OFFHAND1         = 0x00200000; // tactical
+static constexpr int      OJ_IN_OFFHAND0         = 0x00100000; // offhand n presses OJ_IN_OFFHAND0 << n, n < 5
 static constexpr int      OJ_FIREMODE_INSTANT    = 2;
 static constexpr int      OJ_ACTIVESTATE_ACTIVE  = 2;
 static constexpr int      OJ_WEAPSTATE_HOLSTER   = 2;
+static constexpr int      OJ_WEAPSTATE_LOWER     = 4;
 static constexpr int      OJ_WEAPSTATE_CHARGE    = 5;
 static constexpr int      OJ_ACTIVE_SLOT_COUNT   = 3;
 static constexpr int      OJ_CONTEXT_ACTION_ZIPLINE = 9;
@@ -91,6 +97,8 @@ static void (*v_Player_SetSelectedOffhand)(void* pPlayer, int nSlot, void* pWeap
 static bool (*v_WeaponX_Lower)(void* pWeapon) = nullptr;
 static char (*v_Player_SwitchToOffhand)(void* pPlayer, int nSlot) = nullptr;
 static bool (*v_Player_IsOffhandButtonHeld)(void* pPlayer, void* pWeapon) = nullptr;
+static void (*v_Player_SwitchFromOffhand)(void* pPlayer, void* pWeapon) = nullptr;
+static void (*v_WeaponX_PostSwitchAttackTime)(void* pWeapon) = nullptr;
 static const void* s_pDispatchCanSwitchRet = nullptr; // candidate test of the offhand dispatcher
 static const void* s_pActiveFrameHeldRet = nullptr; // trigger-held test of the active offhand frame
 static const void* s_pBusyFrameHeldRet = nullptr;   // fast-holster release test of the busy frame
@@ -108,8 +116,16 @@ static inline T OJ_Read(const void* p, const ptrdiff_t off)
 	return *reinterpret_cast<const T*>(static_cast<const uint8_t*>(p) + off);
 }
 
+static bool OJ_IsWeapon(const void* pWeapon)
+{
+	return pWeapon && DTExtend_EntityHasSendTable(pWeapon, "DT_WeaponX");
+}
+
 static const WeaponKVS21Ext_t& OJ_WeaponKV(const void* pWeapon)
 {
+	static const WeaponKVS21Ext_t s_empty;
+	if (!OJ_IsWeapon(pWeapon))
+		return s_empty;
 	const char* const pszName = static_cast<const char*>(pWeapon) + OJ_WEAPON_OFF_CLASSNAME;
 	return WeaponKVS21Ext_Get(pszName);
 }
@@ -151,26 +167,6 @@ static bool OJ_TriggerReleased(const void* pPlayer, const WeaponKVS21Ext_t& kv)
 		: (nButtons & OJ_IN_MOVEMENT) == 0;
 }
 
-bool OffhandJumpToggle_IsReleasing(const void* pPlayer)
-{
-	if (!pPlayer || !bridge_offhand_jump.GetBool() || TitanGate_IsTitanPlayer(pPlayer))
-		return false;
-
-	const void* const pMain = OJ_ActiveWeapon(pPlayer, 0);
-	if (!pMain)
-		return false;
-	const WeaponKVS21Ext_t& kv = OJ_WeaponKV(pMain);
-	if (!kv.bOffhandJumpToggle)
-		return false;
-	const int nState = OJ_Read<int>(pMain, OJ_WEAPON_OFF_WEAPSTATE);
-	if (nState == OJ_WEAPSTATE_HOLSTER)
-		return true;
-	// dedi runs the active offhand frame after movement; S21 releases before it.
-	return nState == OJ_WEAPSTATE_CHARGE
-		&& OJ_Read<int>(pMain, OJ_WEAPON_OFF_ACTIVESTATE) == OJ_ACTIVESTATE_ACTIVE
-		&& OJ_TriggerReleased(pPlayer, kv);
-}
-
 static bool OJ_WeaponHasMod(HSCRIPT hWeapon, const char* pszMod, bool* pbOut)
 {
 	if (!g_pServerScript || !hWeapon)
@@ -193,9 +189,15 @@ static bool OJ_WeaponHasMod(HSCRIPT hWeapon, const char* pszMod, bool* pbOut)
 	sq_pushobject(v, closureObj);
 	sq_pushobject(v, weaponObj);
 	sq_pushstring(v, pszMod, -1);
-	if (SQ_FAILED(sq_call(v, 2, SQTrue, SQTrue)))
+	ScriptErrorGuard_s guard;
+	ScriptErrorGuard_Begin(guard);
+	const bool bFailed = SQ_FAILED(sq_call(v, 2, SQTrue, SQTrue));
+	const bool bPendingCleared = ScriptErrorGuard_End(guard);
+	if (bFailed || bPendingCleared)
 	{
 		sq_pop(v, 1);
+		if (bPendingCleared)
+			Warning(eDLL_T::SERVER, "[OFFHAND-JUMP] HasMod SCRIPT_ERROR\n");
 		return false;
 	}
 
@@ -295,12 +297,129 @@ static void OJ_TrySelect(void* pWeapon, void* pPlayer, const WeaponKVS21Ext_t& k
 		OJ_DiagInput("select", pWeapon, pPlayer);
 }
 
+//-----------------------------------------------------------------------------
+// offhand_can_interrupt_itself: pressing the offhand's button again while it is
+// the active weapon reactivates it. The client lowers it and selects it again in
+// the same command (Octane's Stim Surge, pressed during the stim's charge); the
+// dedi predates the key and ignores the press.
+//-----------------------------------------------------------------------------
+static void* OJ_OwnerPlayer(const void* pWeapon);
+
+// Offhands lowered by a self re-press, put away and activated again once the lower ends.
+static void* s_apPendingReactivation[16] = {};
+
+void OffhandJump_LevelShutdown(void)
+{
+	for (void*& pSlot : s_apPendingReactivation)
+		pSlot = nullptr;
+}
+
+static void OJ_SetPendingReactivation(void* pWeapon)
+{
+	for (void*& pSlot : s_apPendingReactivation)
+		if (pSlot == pWeapon)
+			return;
+	for (void*& pSlot : s_apPendingReactivation)
+		if (!pSlot)
+		{
+			pSlot = pWeapon;
+			return;
+		}
+}
+
+static bool OJ_TakePendingReactivation(void* pWeapon)
+{
+	for (void*& pSlot : s_apPendingReactivation)
+		if (pSlot == pWeapon)
+		{
+			pSlot = nullptr;
+			return true;
+		}
+	return false;
+}
+
+static void OJ_TryReactivateSelf(void* pWeapon, void* pPlayer, const unsigned int nOffhand)
+{
+	if (nOffhand >= 5 || !(OJ_Read<int>(pPlayer, OJ_PLAYER_OFF_PRESSED) & (OJ_IN_OFFHAND0 << nOffhand)))
+		return;
+	if (OJ_Read<int>(pWeapon, OJ_WEAPON_OFF_ACTIVESTATE) != OJ_ACTIVESTATE_ACTIVE)
+		return;
+	if (!WeaponKVS21Ext_GetBool(pWeapon, WeaponS21Bool_e::OFFHAND_CAN_INTERRUPT_ITSELF))
+		return;
+
+	const int nSlot = OJ_Read<int>(pWeapon, OJ_WEAPON_OFF_ACTIVESLOT);
+	if (nSlot < 0 || nSlot >= OJ_ACTIVE_SLOT_COUNT || OJ_ActiveWeapon(pPlayer, nSlot) != pWeapon)
+		return;
+	if (v_Player_IsSlotDisabled(pPlayer, nSlot) || !OJ_CanSwitchToOffhand(pWeapon))
+		return;
+
+	v_Player_SetSelectedOffhand(pPlayer, nSlot, pWeapon, 0);
+	OJ_ClearSelectedWeapon(pPlayer, nSlot);
+	const bool bLowering = v_WeaponX_Lower(pWeapon);
+	if (bLowering)
+		OJ_SetPendingReactivation(pWeapon);
+	else if (OJ_Read<int>(pWeapon, OJ_WEAPON_OFF_WEAPSTATE) == OJ_WEAPSTATE_LOWER)
+		v_Player_SwitchToOffhand(pPlayer, nSlot); // no lower animation: the S30 select switches at once
+
+	static int s_nLogged = 0;
+	if (s_nLogged < 32)
+	{
+		++s_nLogged;
+		Msg(eDLL_T::SERVER, "[OFFHAND-REACTIVATE] '%.64s' pressed again while active: %s\n",
+			reinterpret_cast<const char*>(pWeapon) + OJ_WEAPON_OFF_CLASSNAME, bLowering ? "lowering" : "no lower animation, switched at once");
+	}
+}
+
+//-----------------------------------------------------------------------------
+// The S30 offhand think ends a finished lower like a holster: the offhand is put away
+// (SwitchFromOffhand) and, selected again, activated afresh. The dedi think only does
+// that for holster and attack and resumes a lowered offhand, keeping its charge.
+//-----------------------------------------------------------------------------
+bool OffhandJumpToggle_OnOffhandThink(void* pWeapon)
+{
+	if (!pWeapon || !gpGlobals || !v_Player_SwitchFromOffhand || !v_WeaponX_PostSwitchAttackTime)
+		return false;
+	if (OJ_Read<int>(pWeapon, OJ_WEAPON_OFF_WEAPSTATE) != OJ_WEAPSTATE_LOWER
+		|| gpGlobals->curTime < OJ_Read<float>(pWeapon, OJ_WEAPON_OFF_NEXTREADYTIME)
+		|| !OJ_TakePendingReactivation(pWeapon))
+		return false;
+
+	void* const pPlayer = OJ_OwnerPlayer(pWeapon);
+	const int nSlot = OJ_Read<int>(pWeapon, OJ_WEAPON_OFF_LATESTSLOT);
+	if (!pPlayer || nSlot < 0 || nSlot >= OJ_ACTIVE_SLOT_COUNT || OJ_ActiveWeapon(pPlayer, nSlot) != pWeapon)
+		return false;
+
+	v_Player_SwitchFromOffhand(pPlayer, pWeapon);
+	v_WeaponX_PostSwitchAttackTime(pWeapon);
+
+	const bool bReselect = !v_Player_IsSlotDisabled(pPlayer, nSlot) && OJ_CanSwitchToOffhand(pWeapon);
+	if (bReselect)
+	{
+		v_Player_SetSelectedOffhand(pPlayer, nSlot, pWeapon, 0);
+		OJ_ClearSelectedWeapon(pPlayer, nSlot);
+		v_Player_SwitchToOffhand(pPlayer, nSlot);
+	}
+
+	static int s_nLogged = 0;
+	if (s_nLogged < 32)
+	{
+		++s_nLogged;
+		Msg(eDLL_T::SERVER, "[OFFHAND-REACTIVATE] '%.64s' lowered: put away, %s (state %d active %d)\n",
+			reinterpret_cast<const char*>(pWeapon) + OJ_WEAPON_OFF_CLASSNAME, bReselect ? "activated again" : "reselect refused",
+			OJ_Read<int>(pWeapon, OJ_WEAPON_OFF_WEAPSTATE), OJ_Read<int>(pWeapon, OJ_WEAPON_OFF_ACTIVESTATE));
+	}
+	return true;
+}
+
 static int64_t Hook_WeaponX_OffhandFrame(void* pWeapon, void* pPlayer, unsigned int nOffhand)
 {
 	const int64_t result = v_WeaponX_OffhandFrame(pWeapon, pPlayer, nOffhand);
 
 	if (!pWeapon || !pPlayer || !bridge_offhand_jump.GetBool())
 		return result;
+
+	if (bridge_offhand_switch_rules.GetBool() && !TitanGate_IsTitanPlayer(pPlayer))
+		OJ_TryReactivateSelf(pWeapon, pPlayer, nOffhand);
 
 	const WeaponKVS21Ext_t& kv = OJ_WeaponKV(pWeapon);
 	if (!kv.bOffhandJumpToggle || TitanGate_IsTitanPlayer(pPlayer) || !OJ_FrameReachesJumpBranch(pWeapon, pPlayer))
@@ -360,8 +479,13 @@ static bool Hook_Player_IsOffhandButtonHeld(void* pPlayer, void* pWeapon)
 
 void OffhandJumpToggle_OnHolster(void* pWeapon, const bool bFast, const void* pCaller)
 {
-	if (!pWeapon || !bridge_offhand_jump_diag.GetBool() || !OJ_WeaponKV(pWeapon).bOffhandJumpToggle)
+	// Default-on for the first holsters of a session: the caller names what ended a glide.
+	static int s_nHolsterLogs = 0;
+	if (!OJ_IsWeapon(pWeapon) || !OJ_WeaponKV(pWeapon).bOffhandJumpToggle)
 		return;
+	if (!bridge_offhand_jump_diag.GetBool() && s_nHolsterLogs >= 200)
+		return;
+	++s_nHolsterLogs;
 
 	const uint32_t hOwner = OJ_Read<uint32_t>(pWeapon, OJ_WEAPON_OFF_OWNER);
 	void* const pPlayer = hOwner != OJ_INVALID_HANDLE
@@ -377,6 +501,8 @@ void OffhandJumpToggle_OnHolster(void* pWeapon, const bool bFast, const void* pC
 
 static void* OJ_OwnerPlayer(const void* pWeapon)
 {
+	if (!OJ_IsWeapon(pWeapon))
+		return nullptr;
 	const uint32_t hOwner = OJ_Read<uint32_t>(pWeapon, OJ_WEAPON_OFF_OWNER);
 	void* const pOwner = hOwner != OJ_INVALID_HANDLE
 		? SDKEntityState_Resolve(SDKEntityHandle(hOwner), ESide::Server) : nullptr;
@@ -437,7 +563,21 @@ static bool OJ_CanSwitchToOffhand(void* pWeapon)
 		&& OJ_IsActiveInAnyHand(pPlayer, pWeapon))
 		return OJ_CanSwitchSkippingReadyTime(pWeapon);
 
-	if (!v_WeaponX_CanSwitchToOffhand(pWeapon))
+	// offhand_script_activate_ignores_ready_check: once the script callback approves, the ready
+	// time and energy do not gate the switch (Octane's Stim Surge on the stim's input mod).
+	const bool bIgnoreReady = WeaponKVS21Ext_GetBool(pWeapon, WeaponS21Bool_e::OFFHAND_SCRIPT_ACTIVATE_IGNORES_READY_CHECK);
+	const bool bStock = bIgnoreReady ? OJ_CanSwitchSkippingReadyTime(pWeapon) : v_WeaponX_CanSwitchToOffhand(pWeapon);
+	if (bIgnoreReady)
+	{
+		static int s_nLogged = 0;
+		if (s_nLogged < 32)
+		{
+			++s_nLogged;
+			Msg(eDLL_T::SERVER, "[OFFHAND-READY] '%.64s' script activation ignores the ready check: %s\n",
+				reinterpret_cast<const char*>(pWeapon) + OJ_WEAPON_OFF_CLASSNAME, bStock ? "allowed" : "refused by script or rules");
+		}
+	}
+	if (!bStock)
 		return false;
 
 	if (OJ_Read<int>(pPlayer, OJ_PLAYER_OFF_CONTEXTACTION) == OJ_CONTEXT_ACTION_ZIPLINE
@@ -461,6 +601,8 @@ static bool Hook_WeaponX_CanSwitchToOffhand(void* pWeapon)
 {
 	if (!pWeapon)
 		return v_WeaponX_CanSwitchToOffhand(pWeapon);
+	if (!OJ_IsWeapon(pWeapon))
+		return false;
 
 	const bool bCan = OJ_CanSwitchToOffhand(pWeapon);
 	if (!bCan || _ReturnAddress() != s_pDispatchCanSwitchRet || !bridge_offhand_jump.GetBool())
@@ -618,7 +760,7 @@ void OffhandJumpToggle_PostSwitchToOffhand(void* pPlayer, void* pOffhand)
 
 void OffhandJumpToggle_OnBusyFrame(void* pWeapon)
 {
-	if (!pWeapon || !bridge_offhand_jump.GetBool() || !v_WeaponX_HolsterInternal)
+	if (!OJ_IsWeapon(pWeapon) || !bridge_offhand_jump.GetBool() || !v_WeaponX_HolsterInternal)
 		return;
 	if (OJ_Read<int>(pWeapon, OJ_WEAPON_OFF_WEAPSTATE) != OJ_WEAPSTATE_CHARGE)
 		return;
@@ -695,6 +837,18 @@ void VOffhandJumpToggle::GetFun(void) const
 		lower.Offset(0x05).FollowNearCall().GetPtr(v_WeaponX_Lower);
 		lower.Offset(0x17).FollowNearCall().GetPtr(v_Player_SwitchToOffhand);
 	}
+
+	// Offhand think, holster/attack branch: selected offhand, SwitchToOffhand or SwitchFromOffhand, attack time.
+	const CMemory doneBranch = Module_FindPattern(g_GameDll,
+		"41 8B 96 30 29 00 00 49 8B CF E8 ?? ?? ?? ?? 48 85 C0 74 21 49 3B C6 74 1C 41 8B 96 30 29 00 00 "
+		"49 8B CF E8 ?? ?? ?? ?? 49 8B CE E8 ?? ?? ?? ?? E9 ?? ?? ?? ?? 49 8B D6 49 8B CF E8");
+	if (doneBranch)
+	{
+		doneBranch.Offset(0x3B).FollowNearCall().GetPtr(v_Player_SwitchFromOffhand);
+		doneBranch.Offset(0x43).FollowNearCall().GetPtr(v_WeaponX_PostSwitchAttackTime);
+	}
+	else
+		Warning(eDLL_T::SERVER, "[OFFHAND-JUMP] offhand think done branch unresolved -- offhand_can_interrupt_itself keeps the charge\n");
 
 	Module_FindPattern(g_GameDll,
 		"48 89 5C 24 08 45 33 C0 4C 8D 89 B4 16 00 00 45 33 D2 48 8D 1D ?? ?? ?? ?? 4C 8B D9")

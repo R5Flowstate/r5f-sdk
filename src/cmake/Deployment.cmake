@@ -1,3 +1,3 @@
-# S21 Client SDK - Deployment
-# No Discord SDK DLLs needed for standalone S21 client
-# The S21 client runs with -noorigin and doesn't need these runtime deps
+# R5 SDK - Deployment
+# The standalone S21 and S30 clients need no Discord SDK DLLs
+# Both clients run with -noorigin and don't need these runtime deps

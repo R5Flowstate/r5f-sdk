@@ -17,11 +17,16 @@
 // Input: *pBase64NetKey - 
 // bUseDefaultOnFailure - 
 //-----------------------------------------------------------------------------
+void CNetConBase::DropAcceptedSockets(void)
+{
+	m_Socket.CloseAllAcceptedSockets();
+}
+
 void CNetConBase::SetKey(const char* pBase64NetKey, const bool bUseDefaultOnFailure/* = false*/)
 {
 	// Drop all connections as they would be unable to decipher the message
 	// frames once the key has been swapped.
-	m_Socket.CloseAllAcceptedSockets();
+	DropAcceptedSockets();
 
 	bool parseInput = pBase64NetKey && *pBase64NetKey;
 	bool genRandom = !parseInput;

@@ -16,6 +16,5 @@ void WeaponSelectMirror_GetAdr(void);
 void WeaponSelectMirror_Detour(const bool bAttach);
 
 inline __int64(__fastcall* v_SetActiveWeapon)(void*, unsigned int, __int64) = nullptr;
-inline __int16(__fastcall* v_WeaponDirectSelect)(void*, unsigned __int16) = nullptr;
 
 #endif // WEAPON_SELECT_MIRROR_H

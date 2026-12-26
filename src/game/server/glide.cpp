@@ -14,6 +14,7 @@
 #include "tier1/cvar.h"
 #include "glide.h"
 #include "jetpack.h"
+#include "mantle_boost.h"
 #include "offhand_jump_toggle.h"
 #include "baseentity.h"
 #include "engine/server/snapshot_diag.h"
@@ -24,6 +25,8 @@
 #include "game/shared/titan_gate.h"
 #include "game/shared/player_extend_sidecar.h"
 #include "game/shared/sdk_entity_state.h"
+#include "game/shared/dt_extend.h"
+#include "script_error_guard.h"
 #include "game/shared/vscript_gamedll_defs.h"
 #include "vscript/languages/squirrel_re/include/sqvm.h"
 #include "vscript/languages/squirrel_re/vsquirrel.h"
@@ -34,7 +37,7 @@
 #include <cstring>
 #include <initializer_list>
 
-extern CGlobalVars* gpGlobals;
+#include "game/server/game_globals.h"
 
 // Server CPlayer layout.
 static constexpr ptrdiff_t GL_OFF_FLAGS           = 0x234;  // m_fFlags
@@ -50,6 +53,7 @@ static constexpr ptrdiff_t GL_OFF_FORWARDMOVE     = 0x60F4;
 static constexpr ptrdiff_t GL_OFF_SIDEMOVE        = 0x60F8;
 static constexpr ptrdiff_t GL_OFF_TOUCHEDGROUND   = 0x6214; // m_flTimeLastTouchedGround
 static constexpr ptrdiff_t GL_OFF_LASTJUMPED      = 0x6218; // m_flTimeLastJumped
+static constexpr ptrdiff_t GL_OFF_JUMPEDSINCEGROUND = 0x6230; // m_bHasJumpedSinceTouchedGround
 static constexpr ptrdiff_t GL_OFF_GRAPPLEATTACH   = 0x6780;
 static constexpr ptrdiff_t GL_OFF_GRAPPLEACTIVE   = 0x67B8;
 static constexpr ptrdiff_t GL_OFF_ZIPDETACHTIME   = 0x67DC; // m_lastZiplineDetachTime
@@ -102,10 +106,12 @@ enum GlideField_e
 	GLF_TIGHTNESS_UP,
 	GLF_TIGHTNESS_DOWN,
 	GLF_UPBOOST_ENABLED,
-	GLF_UPBOOST_DURATION,
-	GLF_UPBOOST_FINISH_VELOCITY,
-	GLF_UPBOOST_FALL_SPEED,
-	GLF_UPBOOST_ONCE_PER_GLIDE,
+	GLF_UPBOOST_DURATION_SCALE,
+	GLF_UPBOOST_MAX_THRUST,
+	GLF_UPBOOST_INTENSITY_SCALE,
+	GLF_UPBOOST_MAX_DURATION,
+	GLF_MIN_DECAY_THRUST,
+	GLF_THRUST_DECAY_SHARPNESS,
 	GLF_STRAFE_FORWARD,
 	GLF_STRAFE_SIDEWAYS,
 	GLF_STRAFE_FORWARD_TAPER_START,
@@ -113,7 +119,7 @@ enum GlideField_e
 	GLF_STRAFE_SIDEWAYS_TAPER_START,
 	GLF_STRAFE_SIDEWAYS_TAPER_FINISH,
 	GLF_MAX_SPEED,
-	GLF_DECEL_TO_MAX,
+	GLF_SPEED_DECAY_TO_MAX,
 	GLF_JETPACK_SCRIPT_TO_ACTIVATE,
 	GLF_DURATION,
 	GLF_COUNT
@@ -134,10 +140,12 @@ static const char* const s_glideFieldNames[GLF_COUNT] =
 	"glideTightnessUp",
 	"glideTightnessDown",
 	"glideUpwardsBoostEnabled",
-	"glideUpwardsBoostDuration",
-	"glideUpwardsBoostFinishVelocity",
-	"glideUpwardsBoostFallActivationSpeed",
-	"glideUpwardsBoostActivateOncePerGlide",
+	"glideUpwardsBoostDurationScale",
+	"glideUpwardsBoostMaxThrust",
+	"glideUpwardsBoostIntensityScale",
+	"glideUpwardsBoostMaxDuration",
+	"glideMinDecayThrust",
+	"glideThrustDecaySharpness",
 	"glideStrafeForward",
 	"glideStrafeSideways",
 	"glideStrafeForwardTaperStart",
@@ -145,7 +153,7 @@ static const char* const s_glideFieldNames[GLF_COUNT] =
 	"glideStrafeSidewaysTaperStart",
 	"glideStrafeSidewaysTaperFinish",
 	"glideMaxSpeed",
-	"glideSpeedDecelerationToMax",
+	"glideSpeedDecayToMaxSharpness",
 	"jetpackScriptToActivate",
 	"glideDuration",
 };
@@ -203,6 +211,25 @@ static inline bool Glide_B(const uint8_t* pSettings, const GlideField_e f)
 	return pSettings[nOff] != 0;
 }
 
+// Layout fields where present; the header's setfile numbers where the layout lacks them.
+static GlideTuning_t Glide_Tuning(const uint8_t* pSettings)
+{
+	GlideTuning_t t;
+	const auto take = [pSettings](const GlideField_e f, float& flOut)
+	{
+		if (pSettings && s_nFieldOff[f] != GL_FIELD_MISSING)
+			flOut = *reinterpret_cast<const float*>(pSettings + s_nFieldOff[f]);
+	};
+	take(GLF_MIN_DECAY_THRUST, t.flMinDecayThrust);
+	take(GLF_THRUST_DECAY_SHARPNESS, t.flThrustDecaySharpness);
+	take(GLF_SPEED_DECAY_TO_MAX, t.flSpeedDecayHalfLife);
+	take(GLF_UPBOOST_INTENSITY_SCALE, t.flUpIntensityScale);
+	take(GLF_UPBOOST_MAX_THRUST, t.flUpMaxThrust);
+	take(GLF_UPBOOST_DURATION_SCALE, t.flUpDurationScale);
+	take(GLF_UPBOOST_MAX_DURATION, t.flUpMaxDuration);
+	return t;
+}
+
 static inline float Glide_PF(const uint8_t* pPlayer, const ptrdiff_t off)
 {
 	return *reinterpret_cast<const float*>(pPlayer + off);
@@ -233,14 +260,15 @@ struct GlideState
 
 static SDKEntityMap<GlideState> s_glideMap(ESide::Server, "glide.state");
 static uint32_t s_nDiagTick = 0;
-static int32_t s_nDiagCmd = 0;
-static float s_flDiagCmdFrameTime = 0.0f;
-static bool s_bInCallback = false;
+static thread_local int32_t s_nDiagCmd = 0;
+static thread_local float s_flDiagCmdFrameTime = 0.0f;
+static thread_local bool s_bInCallback = false;
 
 static void (*v_Glide_Check)(void* pPlayer, void* pUnused, float* vel) = nullptr;
 static void (*v_Glide_Apply)(void* pPlayer, float* vel, const float* moveFwd, const float* moveRight) = nullptr;
 static int64_t (*v_Player_AirAbilityEvent)(void* pPlayer, unsigned int nEvent, int nUnused) = nullptr;
 static void (*v_Player_OnTouchSurface)(void* pPlayer) = nullptr;
+static void (*v_Entity_SetSoundCodeControllerValue)(void* pEntity, float flValue) = nullptr;
 static const uint32_t* s_pStfJetpackToggleOn = nullptr; // settings-block offset of jetpackToggleOn
 
 static bool Glide_Enabled(void)
@@ -258,6 +286,8 @@ static void Glide_MirrorWire(void* pPlayer, const GlideState& st)
 	PlayerExtend_SetI32(pPlayer, offsetof(PlayerExtendWire, m_activateGlide), st.m_bActivate ? 1 : 0);
 	PlayerExtend_SetI32(pPlayer, offsetof(PlayerExtendWire, m_touchedGroundSinceLastGlide), st.m_bTouchedGround ? 1 : 0);
 	PlayerExtend_SetF32(pPlayer, offsetof(PlayerExtendWire, m_glideUpwardsBoostEndTime), st.m_flBoostEndTime);
+	PlayerExtend_SetF32(pPlayer, offsetof(PlayerExtendWire, m_fallSpeedGlideMultiplier),
+		st.m_flBoostFallRatio * Glide_Tuning(Glide_Settings(static_cast<const uint8_t*>(pPlayer))).flUpIntensityScale);
 	PlayerExtend_SetF32(pPlayer, offsetof(PlayerExtendWire, m_prevJumpPressTime), st.m_flPrevJumpPressTime);
 	MarkEntityEdictDirty(pPlayer);
 }
@@ -322,7 +352,11 @@ static void Glide_FireCallback(const char* pszName, void* pPlayer, bool* pbWarne
 
 	ScriptVariant_t args[1];
 	args[0] = hPlayer;
-	if (g_pServerScript->ExecuteFunction(hFunc, args, 1, nullptr, nullptr) == SCRIPT_ERROR)
+	ScriptErrorGuard_s guard;
+	ScriptErrorGuard_Begin(guard);
+	const bool bStatusError = g_pServerScript->ExecuteFunction(hFunc, args, 1, nullptr, nullptr) == SCRIPT_ERROR;
+	const bool bPendingCleared = ScriptErrorGuard_End(guard);
+	if (bStatusError || bPendingCleared)
 	{
 		Warning(eDLL_T::SERVER, "[GLIDE] %s SCRIPT_ERROR\n", pszName);
 		Glide_CancelHostShutdown(pszName, iStateBefore, iNextBefore);
@@ -356,7 +390,11 @@ static int Glide_CanUse(uint8_t* pPlayer)
 		return GLIDE_ENGAGE_FAILED_OTHER;
 	if (Glide_B(pSet, GLF_JETPACK_ENABLED))
 		return GLIDE_ENGAGE_FAILED_OTHER;
-	if (Glide_F(pSet, GLF_BOOST_ON_GROUND_SAFETY) >= now - Glide_PF(pPlayer, GL_OFF_TOUCHEDGROUND))
+	const float flSinceGround = now - Glide_PF(pPlayer, GL_OFF_TOUCHEDGROUND);
+	if (Glide_F(pSet, GLF_BOOST_ON_GROUND_SAFETY) >= flSinceGround)
+		return GLIDE_ENGAGE_FAILED_OTHER;
+	// Walking off a ledge gives no glide for the first 0.2 s.
+	if (!pPlayer[GL_OFF_JUMPEDSINCEGROUND] && flSinceGround <= 0.2f)
 		return GLIDE_ENGAGE_FAILED_OTHER;
 	if (pPlayer[GL_OFF_HOVERING] || pPlayer[GL_OFF_GLIDING] || pPlayer[GL_OFF_JETPACK])
 		return GLIDE_ENGAGE_FAILED_OTHER;
@@ -394,15 +432,25 @@ static void Glide_Stop(uint8_t* pPlayer, const char* pszWhy)
 		return;
 
 	Glide_SetByte(pPlayer, GL_OFF_GLIDING, 0);
+	// The client's glide stop stamps the shared jetpack deactivate time; its
+	// movement gates read it after a glide as well as after a jetpack.
+	PlayerExtend_SetF32(pPlayer, offsetof(PlayerExtendWire, m_jetpackDeactivateTime), Glide_Now());
+	MarkEntityEdictDirty(pPlayer);
 
-	if (bridge_glide_diag.GetInt() > 0)
-		Msg(eDLL_T::SERVER, "[GLIDE] stop (%s) player=%p meter=%.3f\n",
-			pszWhy, pPlayer, Glide_PF(pPlayer, GL_OFF_GLIDEMETER));
+	static float s_flLastStopLog = -1.0f;
+	if (bridge_glide_diag.GetInt() > 0 || Glide_Now() - s_flLastStopLog >= 0.5f)
+	{
+		s_flLastStopLog = Glide_Now();
+		Msg(eDLL_T::SERVER, "[GLIDE] stop (%s) player=%p meter=%.3f flags=0x%X movetype=%u\n",
+			pszWhy, pPlayer, Glide_PF(pPlayer, GL_OFF_GLIDEMETER),
+			*reinterpret_cast<const uint32_t*>(pPlayer + GL_OFF_FLAGS), pPlayer[GL_OFF_MOVETYPE]);
+	}
 
 	static bool s_bWarned = false;
 	Glide_FireCallback("CodeCallback_OnPlayerGlideStop", pPlayer, &s_bWarned);
 
-	if (!strcmp(pszWhy, "ground"))
+	// A spent meter ends the glide in the air; the toggled offhand must drop as on landing.
+	if (!strcmp(pszWhy, "ground") || !strcmp(pszWhy, "fuel"))
 		OffhandJumpToggle_ReleaseOnLanding(pPlayer);
 }
 
@@ -418,6 +466,7 @@ static void Glide_Start(uint8_t* pPlayer, const float* vel)
 
 	static bool s_bWarned = false;
 	Glide_FireCallback("CodeCallback_OnPlayerGlideStart", pPlayer, &s_bWarned);
+	MantleBoost_OnAirAbilityStart(reinterpret_cast<const CPlayer*>(pPlayer));
 
 	if (v_Player_AirAbilityEvent)
 		v_Player_AirAbilityEvent(pPlayer, 7, 0);
@@ -431,7 +480,7 @@ static void Glide_Start(uint8_t* pPlayer, const float* vel)
 	GlideState& st = s_glideMap[pPlayer];
 	if (Glide_B(pSet, GLF_UPBOOST_ENABLED))
 	{
-		const GlideBoost_t boost = Glide_ArmBoost(vel[2], Glide_Gravity(), Glide_Now());
+		const GlideBoost_t boost = Glide_ArmBoost(vel[2], Glide_Gravity(), Glide_Now(), Glide_Tuning(pSet));
 		st.m_flBoostEndTime = boost.flEndTime;
 		st.m_flBoostFallRatio = boost.flFallRatio;
 	}
@@ -514,17 +563,18 @@ static void Glide_Apply(uint8_t* pPlayer, float* vel, const float* moveFwd, cons
 	const float flFwdVel = vel[0] * moveFwd[0] + vel[1] * moveFwd[1];
 	const float flSideVel = vel[0] * moveRight[0] + vel[1] * moveRight[1];
 
+	const GlideTuning_t tuning = Glide_Tuning(pSet);
 	const float flVzIn = vel[2];
 	const float flBoostEnd = pState ? pState->m_flBoostEndTime : -1.0f;
 	float flBoostG = 0.0f;
 	if (Glide_B(pSet, GLF_UPBOOST_ENABLED) && pState)
 	{
-		flBoostG = Glide_BoostThrust(flBoostEnd, pState->m_flBoostFallRatio, now);
+		flBoostG = Glide_BoostThrust(flBoostEnd, pState->m_flBoostFallRatio, now, tuning);
 		vel[2] += flBoostG * flGravity * dt;
 	}
 
 	const float flThrust = Glide_DecayedThrust(Glide_F(pSet, GLF_THRUST),
-		Glide_PF(pPlayer, GL_OFF_GLIDEMETER), Glide_F(pSet, GLF_DURATION));
+		Glide_PF(pPlayer, GL_OFF_GLIDEMETER), Glide_F(pSet, GLF_DURATION), tuning);
 	vel[2] += flGravity * flThrust * dt;
 	const float flTight = Glide_F(pSet, vel[2] <= 0.0f ? GLF_TIGHTNESS_DOWN : GLF_TIGHTNESS_UP);
 	vel[2] *= expf((-GL_LN2 / flTight) * dt);
@@ -587,7 +637,7 @@ static void Glide_Apply(uint8_t* pPlayer, float* vel, const float* moveFwd, cons
 			vel[i] += (fa[i] + sa[i]) * dt;
 	}
 
-	Glide_DecayHorizontal(vel, Glide_F(pSet, GLF_MAX_SPEED), dt);
+	Glide_DecayHorizontal(vel, Glide_F(pSet, GLF_MAX_SPEED), dt, tuning);
 
 	Jetpack_ClearGround(pPlayer);
 
@@ -613,6 +663,22 @@ void Glide_PreRunCommand(CPlayer* pPlayer, CUserCmd* pUserCmd)
 	if (!pPlayer || !pUserCmd || !Glide_EnabledFor(pPlayer))
 		return;
 
+	// The glide step runs only inside walk movement; end a glide it can no longer
+	// reach, or the client keeps its 1P glide loop.
+	uint8_t* const pGlider = reinterpret_cast<uint8_t*>(pPlayer);
+	if (pGlider[GL_OFF_GLIDING])
+	{
+		const CBaseEntity* const pEnt = reinterpret_cast<const CBaseEntity*>(pPlayer);
+		if (pGlider[GL_OFF_LIFESTATE])
+			Glide_Stop(pGlider, "dead");
+		else if (pEnt->Diag_HasMoveParent())
+			Glide_Stop(pGlider, "parented");
+		else if (pGlider[GL_OFF_MOVETYPE] != GL_MOVETYPE_WALK)
+			Glide_Stop(pGlider, "movetype");
+		else if (Jetpack_IsZiplining(pGlider))
+			Glide_Stop(pGlider, "zipline");
+	}
+
 	const uint8_t* const p = reinterpret_cast<const uint8_t*>(pPlayer);
 	s_nDiagCmd = pUserCmd->command_number;
 	s_flDiagCmdFrameTime = pUserCmd->frametime;
@@ -625,6 +691,24 @@ void Glide_PreRunCommand(CPlayer* pPlayer, CUserCmd* pUserCmd)
 	GlideState& st = s_glideMap[pPlayer];
 	st.m_flPrevJumpPressTime = Glide_PF(p, GL_OFF_JUMPPRESSTIME);
 	Glide_MirrorWire(pPlayer, st);
+}
+
+// The client drives the player's sound code controller from the meter every
+// tick it glides or jetpacks, after the meter update, and never clears it.
+void Glide_PostMove(void* pPlayer)
+{
+	if (!pPlayer || !v_Entity_SetSoundCodeControllerValue || !Glide_EnabledFor(pPlayer))
+		return;
+	const uint8_t* const p = static_cast<const uint8_t*>(pPlayer);
+	const uint8_t* const pSet = Glide_Settings(p);
+	const bool bGlide = Glide_B(pSet, GLF_ENABLED) && p[GL_OFF_GLIDING];
+	const bool bJetpack = Glide_B(pSet, GLF_JETPACK_ENABLED) && p[GL_OFF_JETPACK];
+	if (!bGlide && !bJetpack)
+		return;
+	const float flDuration = Glide_F(pSet, GLF_DURATION);
+	if (flDuration == 0.0f)
+		return;
+	v_Entity_SetSoundCodeControllerValue(pPlayer, Glide_PF(p, GL_OFF_GLIDEMETER) / flDuration);
 }
 
 // Landing and wall contact: the S21 client re-arms the once-per-glide upward boost here.
@@ -759,6 +843,12 @@ static SQRESULT Script_CanUseGlide(HSQUIRRELVM v)
 	void* pPlayer = nullptr;
 	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)) || !pPlayer)
 		return SQ_ERROR;
+	if (!DTExtend_EntityHasSendTable(pPlayer, "DT_Player"))
+	{
+		Warning(eDLL_T::SERVER, "[GLIDE] CanUseGlide rejected non-player\n");
+		sq_pushinteger(v, GLIDE_ENGAGE_FAILED_OTHER);
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	}
 
 	const int nResult = Glide_Enabled()
 		? Glide_CanUse(static_cast<uint8_t*>(pPlayer))
@@ -830,6 +920,7 @@ void VGlideBridge::GetAdr(void) const
 	LogFunAdr("Glide_Apply", v_Glide_Apply);
 	LogFunAdr("Player_AirAbilityEvent", v_Player_AirAbilityEvent);
 	LogFunAdr("Player_OnTouchSurface", v_Player_OnTouchSurface);
+	LogFunAdr("Entity_SetSoundCodeControllerValue", v_Entity_SetSoundCodeControllerValue);
 	LogVarAdr("Glide_DuckSite", s_pDuckSite);
 }
 
@@ -863,6 +954,13 @@ void VGlideBridge::GetFun(void) const
 		.GetPtr(v_Player_OnTouchSurface);
 	if (!v_Player_OnTouchSurface)
 		Warning(eDLL_T::SERVER, "[GLIDE] land reset pattern unresolved -- once-per-glide boost never re-arms\n");
+
+	// Server half: marks the edict dirty through the server globals.
+	Module_FindPattern(g_GameDll,
+		"80 B9 C8 0A 00 00 01 4C 8B C9 41 BA 00 02 00 00 74 ?? 0F B7 41 58")
+		.GetPtr(v_Entity_SetSoundCodeControllerValue);
+	if (!v_Entity_SetSoundCodeControllerValue)
+		Warning(eDLL_T::SERVER, "[GLIDE] sound code controller setter unresolved -- glide sound value never sent\n");
 
 	// CGameMovement::Duck, server half: the jetpack duck block.
 	const CMemory duck = Module_FindPattern(g_GameDll,

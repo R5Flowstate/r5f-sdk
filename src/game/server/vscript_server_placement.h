@@ -15,6 +15,7 @@ class bf_read;
 struct ScriptClassDescriptor_t;
 
 void Script_RegisterDedicatedWeaponNatives(void);
+void ServerScript_PlacementPrecacheOnMapSpawn(void);
 void Script_UpdateDedicatedPlayerDecoySignature(void);
 void ServerScript_UpdateHeldObjectPlacement(CPlayer* player, int commandNumber = 0);
 int ServerScript_ClassifyPortalDir(const Vector3D& normal);

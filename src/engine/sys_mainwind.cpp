@@ -17,6 +17,7 @@
 #include <gameui/IDevMenu.h>
 #include "gameui/IDlssNrMenu.h"
 #include "engine/client/demo_play.h"
+#include "rtech/rui/rui_stretch.h"
 
 // Not pulled in by every WINVER/_WIN32_WINNT configuration; guarded the same
 // way imgui_impl_win32.cpp/SDL_windowsevents.c do it in this tree.
@@ -57,6 +58,8 @@ LRESULT CGame::WindowProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
 	}
 	if (uMsg == WM_MOUSEWHEEL)
 		DemoPlay_OnMouseWheel(GET_WHEEL_DELTA_WPARAM(wParam));
+	if (uMsg == WM_SIZE || uMsg == WM_EXITSIZEMOVE || uMsg == WM_DISPLAYCHANGE || uMsg == WM_DPICHANGED)
+		RuiStretch_MarkDirty();
 
 	if (ImguiSystem()->IsInitialized())
 		ImguiWindowProc(hWnd, uMsg, wParam, lParam);
@@ -74,9 +77,9 @@ LRESULT CGame::ImguiWindowProc(HWND hWnd, UINT& uMsg, WPARAM wParam, LPARAM lPar
 	LRESULT hr = NULL;
 
 	Input_NoteGameWindow(hWnd);
-	if (uMsg == WM_ACTIVATE && LOWORD(wParam) != WA_INACTIVE)
-		Input_MaintainCursorClip(hWnd);
-	else if (uMsg == WM_SETFOCUS || uMsg == WM_MOUSEMOVE || uMsg == WM_INPUT)
+	if (uMsg == WM_ACTIVATE && LOWORD(wParam) == WA_INACTIVE)
+		Input_ReleaseWindowClip(hWnd);
+	else if (uMsg == WM_ACTIVATE || uMsg == WM_SETFOCUS || uMsg == WM_MOUSEMOVE || uMsg == WM_INPUT)
 		Input_MaintainCursorClip(hWnd);
 
 	if (uMsg == WM_KEYDOWN || uMsg == WM_SYSKEYDOWN)
@@ -186,7 +189,7 @@ LRESULT CGame::ImguiWindowProc(HWND hWnd, UINT& uMsg, WPARAM wParam, LPARAM lPar
 			break;
 		}
 
-		// Latch block + confine to the game window (not ClipCursor(nullptr)).
+		// Latch block + free the cursor for the modal UI.
 		if (!g_bBlockInput.exchange(true))
 			Input_ReleaseCursorClip(hWnd);
 	}//////////////////////////////////////////////////////////////////////////////

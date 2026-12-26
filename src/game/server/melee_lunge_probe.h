@@ -47,6 +47,40 @@ inline char (*CPlayer__Lunge_SetTargetEntity)(void* player, void* target) = null
 // First arg is unused by the engine body; writes 3 floats into outVec3 and returns it.
 inline float* (*LungeLagCompBacktrack)(void* unused, float* outVec3, void* player) = nullptr;
 
+// CGameMovement::MeleeLungeMove (server half). ctx: +8 CPlayer*, +16 CMoveData*.
+inline void (*CGameMovement__MeleeLungeMove)(void* ctx) = nullptr;
+
+// Called by the lag-comp start owner after it rewinds; records the lunge target's
+// rewound origin while a lunge move runs on this thread.
+void MeleeLunge_OnLagCompStarted(void);
+
+// Called by the lag-comp finish owner; true = skip this finish, the lunge move
+// restores the target itself once it has moved.
+bool MeleeLunge_HoldLagCompFinish(void);
+
+// Called by the lag-comp finish owner after a finish that ran: an unrelated rewind
+// inside a player move is over, the move's own targets go back to their rewound place.
+void MeleeLunge_OnLagCompFinished(void);
+
+// Called by the player-move owner around the engine's PlayerMove: keeps the lunge
+// target and the players and NPCs around the player rewound for the whole move.
+void MeleeLunge_OnPlayerMoveBegin(void* ctx);
+void MeleeLunge_OnPlayerMoveEnd(void* ctx);
+
+// Lag-comp start, outer entry (clears the restore list, then rewinds by type).
+inline void (*LagComp_StartOuter)(int64_t a1, int64_t player, int nType, void* a4, void* a5, int a6) = nullptr;
+// Lag-comp start for one target: sets the target filter, then the outer start.
+inline void (*LagComp_StartForTarget)(int64_t unused, uintptr_t player, int nType, uintptr_t target) = nullptr;
+// Lag-comp finish: restores every rewound entity.
+inline int64_t (*LagComp_Finish)(void) = nullptr;
+// Writes one entity's lag-comp record for this tick.
+inline void (*LagComp_WriteRecord)(int64_t unused, uintptr_t ent, uintptr_t records) = nullptr;
+// Rewinds one entity inside a lag-comp pass.
+inline void (*LagComp_RewindEntity)(int64_t manager, uintptr_t ent, uintptr_t records, uintptr_t player, int stamp, int64_t transmit, int slot) = nullptr;
+// Puts an origin on the network grid (1/8 players, 1/32 others). Lag-comp records
+// and the spawn-time origin snaps go through it.
+inline void (*Entity_WireGridOrigin)(void* ent, float* origin) = nullptr;
+
 ///////////////////////////////////////////////////////////////////////////////
 class VMeleeLungeProbeServer : public IDetour
 {
@@ -64,6 +98,13 @@ class VMeleeLungeProbeServer : public IDetour
 		LogFunAdr("CPlayer::PlayerMelee_SetAttackHitEntity", CPlayer__PlayerMelee_SetAttackHitEntity);
 		LogFunAdr("CPlayer::Lunge_SetTargetEntity", CPlayer__Lunge_SetTargetEntity);
 		LogFunAdr("LungeLagCompBacktrack", LungeLagCompBacktrack);
+		LogFunAdr("CGameMovement::MeleeLungeMove", CGameMovement__MeleeLungeMove);
+		LogFunAdr("LagComp_StartOuter", LagComp_StartOuter);
+		LogFunAdr("LagComp_StartForTarget", LagComp_StartForTarget);
+		LogFunAdr("LagComp_Finish", LagComp_Finish);
+		LogFunAdr("LagComp_WriteRecord", LagComp_WriteRecord);
+		LogFunAdr("LagComp_RewindEntity", LagComp_RewindEntity);
+		LogFunAdr("Entity_WireGridOrigin", Entity_WireGridOrigin);
 	}
 	virtual void GetFun(void) const;
 	virtual void GetVar(void) const { }

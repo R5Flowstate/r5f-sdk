@@ -75,6 +75,7 @@ static inline string CrashReporter_FormatAttributes(const CCrashHandler* const h
 	const CrashHardWareInfo_s& hi = handler->GetHardwareInfo();
 
 	const char* const format = "uuid=%s&" "build_id=%lld&" "role=%s&" "ring=" SDK_RING "&"
+		"modded=%d&"
 		"cpu_model=%s&" "cpu_speed=%lf GHz&" "gpu_model=%s&" "gpu_flags=%lu&"
 		"ram_phys_total=%.2lf MiB&" "ram_phys_avail=%.2lf MiB&"
 		"ram_virt_total=%.2lf MiB&" "ram_virt_avail=%.2lf MiB&"
@@ -89,6 +90,7 @@ static inline string CrashReporter_FormatAttributes(const CCrashHandler* const h
 #else
 		"server",
 #endif
+		g_pfnCrashModded && g_pfnCrashModded() ? 1 : 0,
 		pi.m_szProcessorBrand, (f64)(pi.m_Speed / 1000000000.0), dd.DeviceString, dd.StateFlags,
 		(f64)(ms.ullTotalPhys    / (1024.0*1024.0)), (f64)(ms.ullAvailPhys    / (1024.0*1024.0)),
 		(f64)(ms.ullTotalVirtual / (1024.0*1024.0)), (f64)(ms.ullAvailVirtual / (1024.0*1024.0)),
@@ -106,6 +108,11 @@ void CrashReporter_SubmitToCollector(const CCrashHandler* const handler)
 	if (!CommandLine()->CheckParm("-nomessagebox"))
 		handler->CreateMessageProcess();
 
+	const void* const faultAddr = (handler && handler->GetExceptionPointers())
+		? handler->GetExceptionPointers()->ExceptionRecord->ExceptionAddress : nullptr;
+	char suspect[128] = {};
+	if (g_pfnCrashModSuspect && g_pfnCrashModSuspect(faultAddr, suspect, sizeof(suspect)))
+		return;
 	if (!CrashReporter_ShouldSubmitReport())
 		return;
 

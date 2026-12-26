@@ -1,0 +1,32 @@
+#pragma once
+
+struct CafeKeySlot
+{
+	const char* id;
+	const char* pem;
+};
+
+// cur1 slot 0 is the list key. plg1 slots stay empty until the operator
+// fills them; an empty pem never verifies a statement.
+static const char s_cafeCur1Pem[] =
+	"-----BEGIN PUBLIC KEY-----\n"
+	"MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAxP4HZWRoW20mqs5JTMBc\n"
+	"qEz07t8JTM+/g24gLYRzRW52LWp/6yr8oTJk/6iGS2bWmauleAONoqautveVtxuJ\n"
+	"fc/g+x0YqeidSyAoug8hTUDIS/gbIf2n+GP2Z38SUcI6X4b0x2IsvDogxAGzzkp/\n"
+	"dxOFVsSttYA0DR0nHlbq2IVetOCIN7pQGC5Cuxa/8jjXQ36dhngqkfq+60ukH2KF\n"
+	"6TfsnUvzX1YdPF86h+MFZ8BYrvFSFwhhWX2qyvJnBsOzlRE7M1tlwwrOgxW8oJRE\n"
+	"UAWWONgb4PEY5uvO4MXHFgY2L+dUvaG2a7tGMFiU3Gio686fC6281Jj7viHp74eY\n"
+	"eBYzSFhBQXf6+i0IaE9LyG7O3wBHAieDsq7ycuJgsS4jYEqjXhDgfTH8B0Jr35dH\n"
+	"YT6x2MXNdzvehEwqmYiTHBZzNYvhi1GSCy7XbuK1neimls9uBLXMC2jEcyF67Md6\n"
+	"hCUHnxAeLI+8eaYuVK6Ym5l1611FNbJc6Cf3+GeMxS4RAgMBAAE=\n"
+	"-----END PUBLIC KEY-----\n";
+
+static const CafeKeySlot g_cafeKeySlots[] =
+{
+	{ "cur1", s_cafeCur1Pem },
+	{ "cur1", "" },
+	{ "plg1", "" },
+	{ "plg1", "" },
+};
+
+static const int g_cafeKeySlotCount = (int)(sizeof(g_cafeKeySlots) / sizeof(g_cafeKeySlots[0]));

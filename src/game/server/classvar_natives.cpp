@@ -247,6 +247,8 @@ static void ServerScript_ClassVarRemember(void* pPlayer, const char* pszKey, con
 	list.emplace_back(pszKey, pszValue);
 }
 
+static bool ClassVar_ValidateSetArgs(const char* const pszTag, const char* pszKey, const char* pszValue);
+
 //-----------------------------------------------------------------------------
 // Purpose: engine rebuilt the block from the new settings; put script values back
 //-----------------------------------------------------------------------------
@@ -272,6 +274,8 @@ static bool __fastcall Hook_CPlayer_ApplySettingsChange(void* pPlayer, bool bFor
 		uint16_t nType = 0;
 		uint16_t nOffset = 0;
 		if (!ServerScript_ClassVarResolveKey(nPlayer, entry.first.c_str(), &nBase, &nType, &nOffset))
+			continue;
+		if (!ClassVar_ValidateSetArgs("replay", entry.first.c_str(), entry.second.c_str()))
 			continue;
 		v_ClassVar_Write(nBase, 0, 0, nType, nOffset, entry.second.c_str());
 		nApplied++;
@@ -332,15 +336,26 @@ static SQRESULT ServerScript_SetClassVar(HSQUIRRELVM v)
 		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 	}
 
-	v_ClassVar_Write(nBase, 0, 0, nType, nOffset, pszValue);
+	if (!ClassVar_AllowScriptSet(pszKey, pszValue))
+	{
+		sq_pushbool(v, SQFalse);
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	}
+
+	char szKey[64];
+	char szValue[128];
+	V_strncpy(szKey, pszKey, sizeof(szKey));
+	V_strncpy(szValue, pszValue, sizeof(szValue));
+
+	v_ClassVar_Write(nBase, 0, 0, nType, nOffset, szValue);
 	v_ClassVar_Apply(pPlayer);
-	ServerScript_ClassVarRemember(pPlayer, pszKey, pszValue);
+	ServerScript_ClassVarRemember(pPlayer, szKey, szValue);
 
 	if (bridge_classvar_log.GetBool())
 	{
 		char szReadback[256];
 		Msg(eDLL_T::SERVER, "[CLASSVAR] '%s' = '%s' -> readback %s (type=%u off=%u)\n",
-			pszKey, pszValue,
+			szKey, szValue,
 			ServerScript_ClassVarFormat(nBase + nOffset, nType, szReadback,
 				sizeof(szReadback)),
 			nType, nOffset);
@@ -543,6 +558,14 @@ static bool ClassVar_ValidateSetArgs(const char* const pszTag, const char* pszKe
 		return false;
 	}
 	return true;
+}
+
+bool ClassVar_AllowScriptSet(const char* const pszKey, const char* const pszValue)
+{
+	ServerScript_ResolveClassVar();
+	if (!s_bClassVarUsable)
+		return true;
+	return ClassVar_ValidateSetArgs("script", pszKey, pszValue);
 }
 
 //-----------------------------------------------------------------------------

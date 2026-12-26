@@ -1,38 +1,23 @@
 //=============================================================================//
 //
-// Purpose: Client aim-assist magnet miss, look-only PLV filter, look-idle
-// deadzone, L2 inflate, yaw keep, ADS distance scale, highspeed scale, and
-// sniper-scope playlist miss.
+// Purpose: Client aim-assist retail parity -- playlist PLV input filters, L2
+// magnet input gate, 0.30 magnet playlist-miss, and the playlist-gated player
+// strength sliders.
 //
 //=============================================================================//
 #include "core/stdafx.h"
 #include "tier0/module.h"
+#include "tier0/memory_patch.h"
 #include "tier1/cvar.h"
 #include "game/client/aimassist.h"
 
 //-----------------------------------------------------------------------------
 static ConVar bridge_aimassist("bridge_aimassist", "1", FCVAR_RELEASE,
-	"Master enable for client aim-assist hooks.");
+	"Master enable for client aim-assist parity.");
 static ConVar bridge_aimassist_magnet("bridge_aimassist_magnet", "1", FCVAR_RELEASE | FCVAR_CHEAT,
-	"Playlist-miss magnet 0.40 -> 0.30.");
-static ConVar bridge_aimassist_l2("bridge_aimassist_l2", "0", FCVAR_RELEASE | FCVAR_CHEAT,
-	"Inflate small look/move so AND treats L2 as alive. Off=native AND.");
+	"Magnet playlist-miss 0.30 (0 = stock 0.40).");
 static ConVar bridge_aimassist_plv("bridge_aimassist_plv", "1", FCVAR_RELEASE | FCVAR_CHEAT,
-	"Look-only PLV filter from playlist aimassist_filter_plv_*. Move stick "
-	"untouched. When on, look_idle is skipped.");
-static ConVar bridge_aimassist_look_idle("bridge_aimassist_look_idle", "1", FCVAR_RELEASE | FCVAR_CHEAT,
-	"Grounded + look below deadzone zeros magnet even if move is alive. "
-	"Skipped while bridge_aimassist_plv is on.");
-static ConVar bridge_aimassist_look_deadzone("bridge_aimassist_look_deadzone", "0.06", FCVAR_RELEASE | FCVAR_CHEAT,
-	"Look L2 deadzone for look_idle. Native AND is 0.03.");
-static ConVar bridge_aimassist_yaw("bridge_aimassist_yaw", "1", FCVAR_RELEASE | FCVAR_CHEAT,
-	"Do not pull yaw away from the current target at 1000-1500 u.");
-static ConVar bridge_aimassist_adsdist("bridge_aimassist_adsdist", "1", FCVAR_RELEASE | FCVAR_CHEAT,
-	"ADS magnet scale by distance (200-2500 u, 0.5-1.5).");
-static ConVar bridge_aimassist_highspeed("bridge_aimassist_highspeed", "1", FCVAR_RELEASE | FCVAR_CHEAT,
-	"Highspeed magnet scale 0.9 ADS / 0.65 hip.");
-static ConVar bridge_aimassist_sniper("bridge_aimassist_sniper", "1", FCVAR_RELEASE | FCVAR_CHEAT,
-	"Playlist miss keeps sniper scopes off (zoomClass>=3). Non-sniper stay on.");
+	"Playlist PLV input filters and L2 magnet input gate (0 = stock per-axis gate, no filters).");
 
 static ConVar gamepad_custom_assist_strength("gamepad_custom_assist_strength", "1.0",
 	FCVAR_RELEASE | FCVAR_ARCHIVE,
@@ -44,75 +29,125 @@ static ConVar gamepad_custom_assist_strength_ads("gamepad_custom_assist_strength
 	true, 0.0f, true, 2.0f);
 
 static ConVar sdk_aimassist_diag("sdk_aimassist_diag", "0", FCVAR_DEVELOPMENTONLY,
-	"[AA] log miss/l2/plv/lookIdle/yaw/ads/hs/sniper. 0=off.");
+	"[AA] log PLV params, filter state and gate decisions. 0=off.");
 
 //-----------------------------------------------------------------------------
-static constexpr ptrdiff_t kAAMoveX = 0x184; // look-compose move axes
+static constexpr ptrdiff_t kAAMoveX = 0x184; // move axes read by the magnet input gate
 static constexpr ptrdiff_t kAAMoveY = 0x188;
-static constexpr ptrdiff_t kPlayerGroundHandle = 0x324; // invalid = air, keep magnet
-static constexpr ptrdiff_t kPlayerWeaponHandle = 0x1930; // -1 = unarmed
 static constexpr ptrdiff_t kPlayerAds = 0x1BE1;
-static constexpr ptrdiff_t kPlayerAimFwd = 0x1FD0; // 3x3, stride 0x10
-static constexpr ptrdiff_t kPlayerHighspeedByte = 0x2D75;
-static constexpr ptrdiff_t kWeaponZoomClass = 0x2524; // compose enable; miss is class<3
-static constexpr uint32_t kBits09 = 0x3F666666u;
-static constexpr size_t kApplyScan = 0x118D;
 
-static constexpr float kLookThresh = 0.03f;
-static constexpr float kMoveThresh = 0.10f;
-static constexpr float kMissWas = 0.40f;
-static constexpr float kMissWant = 0.30f;
-static constexpr float kAdsMinDist = 200.0f;
-static constexpr float kAdsMaxDist = 2500.0f;
-static constexpr float kAdsMinScale = 0.5f;
-static constexpr float kAdsMaxScale = 1.5f;
-static constexpr float kHsAds = 0.9f;
-static constexpr float kHsHip = 0.65f;
-static constexpr float kYawKeepMin = 1000.0f;
-static constexpr float kYawKeepMax = 1500.0f;
-static constexpr float kDegToRad = 0.017453292f;
+// Compose tail: `mulss xmm8, xmm15` / `mulss xmm10, xmm15` scale the curved
+// pitch/yaw stick by the dampen factor. rbx = aim-assist state, xmm9 =
+// frametime; xmm0/xmm1 are live across the site.
+static constexpr ptrdiff_t kComposeSiteOff = 0x19;
+static constexpr size_t kComposeSiteLen = 10;
+static const uint8_t s_composeSiteBytes[kComposeSiteLen] =
+	{ 0xF3, 0x45, 0x0F, 0x59, 0xC7, 0xF3, 0x45, 0x0F, 0x59, 0xD7 };
+
+// `cvtsd2ss xmm1, xmm0; jmp +8; movss xmm1, [rip+miss]` inside the magnet scale.
+static const uint8_t s_missSeq[] =
+	{ 0x0F, 0x57, 0xC9, 0xF2, 0x0F, 0x5A, 0xC8, 0xEB, 0x08, 0xF3, 0x0F, 0x10, 0x0D };
+static constexpr size_t kMissMovssOff = 9;
+static constexpr size_t kMissScanLen = 0x253;
+static constexpr int kMissSites = 2;
+static constexpr float kMissStock = 0.40f;
+static constexpr float kMissRetail = 0.30f;
+
+// Playlist-miss defaults for the PLV keys.
+static constexpr bool kPlvEnabledMiss = false;
+static constexpr bool kPlvAimMiss = true;
+static constexpr float kPlvAimCoeffMiss = 0.08f;
+static constexpr bool kPlvMoveMiss = false;
+static constexpr float kPlvMoveCoeffMiss = 0.1f;
+static constexpr bool kPlvFinalMiss = false;
+static constexpr float kPlvFinalCoeffMiss = 0.02f;
+static constexpr bool kPlvThreshAimMiss = true;
+static constexpr float kPlvThreshAimCoeffMiss = 0.05f;
+static constexpr bool kPlvThreshMoveMiss = false;
+static constexpr float kPlvThreshMoveCoeffMiss = 0.05f;
+static constexpr float kInputThreshLookMiss = 0.03f;
+static constexpr float kInputThreshMoveMiss = 0.10f;
 
 //-----------------------------------------------------------------------------
 typedef float (*AimAssist_GetRawMagnetScaleFn)(void* player, float k);
 typedef float* (*AimAssist_ApplyFn)(void* aa, void* player, float* target,
-	float* a3, float lookX, float lookY, float a6, float a7, float* a8);
-typedef void (*AimAssist_PullFn)(void* aa, void* player, float* outYawPitch);
-typedef char (*AimAssist_SniperFn)(void* player, uint8_t a2, uint8_t* a3, float a4);
-typedef float (*AimAssist_PitchFadeFn)(void* player);
-typedef bool (*AimAssist_WallrunFn)(void* player);
+	float* a3, float lookPitch, float lookYaw, float frametime, float coincidence, float* out);
 typedef char (*PlaylistVarOnFn)(const char* name, char miss);
 typedef __int64 (*PlaylistGetCurrentVarFn)(__int64 thisptr, const char* name);
-typedef void* (*GetWeaponFn)(void* player);
-typedef void (*AimAssist_PullGatherFn)(void* weapon, void* aa, void* player, void* out);
-typedef float* (*GetEyeFn)(void* player, float* out);
 
 static AimAssist_GetRawMagnetScaleFn v_AimAssist_GetRawMagnetScale = nullptr;
 static AimAssist_ApplyFn v_AimAssist_Apply = nullptr;
-static AimAssist_PullFn v_AimAssist_Pull = nullptr;
-static AimAssist_SniperFn v_AimAssist_Sniper = nullptr;
-static AimAssist_PitchFadeFn v_AimAssist_PitchFade = nullptr;
-static AimAssist_WallrunFn v_AimAssist_IsWallrun = nullptr;
 static PlaylistVarOnFn v_PlaylistVarOn = nullptr;
 static PlaylistGetCurrentVarFn v_PlaylistGetCurrentVar = nullptr;
-static GetWeaponFn v_GetWeapon = nullptr;
-static AimAssist_PullGatherFn v_AimAssist_PullGather = nullptr;
-static GetEyeFn v_GetEye = nullptr;
 
-static bool s_bHighspeedScale = true;
+static uint8_t* s_pScaleFn = nullptr;
+static uint8_t* s_pComposeSite = nullptr;
+static uint8_t* s_pComposeStub = nullptr;
+static uint8_t* s_pMissDisp[kMissSites] = {};
+static int32_t s_nMissDispOrig[kMissSites] = {};
+static float* s_pMissValue = nullptr;
+
 static bool s_bInApply = false;
-static const float* s_pApplyTarget = nullptr;
-static int s_nDiag = 0;
 
-static const void* s_pPlvAA = nullptr;
-static float s_flPlvEmaX = 0.0f;
-static float s_flPlvEmaY = 0.0f;
-static bool s_bPlvEnabled = false;
-static bool s_bPlvAim = false;
-static bool s_bPlvThresh = false;
-static float s_flPlvCoeff = 0.05f;
-static float s_flPlvThresh = 0.05f;
+//-----------------------------------------------------------------------------
+// Single-pole RC low-pass. The first sample starts from zero; state is never
+// reset, matching the engine filter it replaces.
+//-----------------------------------------------------------------------------
+struct AimAssistRC_t
+{
+	float m_flOut;
+	bool m_bPrimed;
+};
+
+static float AimAssistRC_Step(AimAssistRC_t& rc, const float flIn, const float flDt, const float flRC)
+{
+	const float flDenom = flDt + flRC;
+	const float flAlpha = flDenom > 0.0f ? flDt / flDenom : 1.0f;
+	if (rc.m_bPrimed)
+		rc.m_flOut = (1.0f - flAlpha) * rc.m_flOut + flIn * flAlpha;
+	else
+		rc.m_flOut = flIn * flAlpha;
+	rc.m_bPrimed = true;
+	return rc.m_flOut;
+}
+
+struct AimAssistPlv_t
+{
+	bool m_bEnabled;
+	bool m_bAim;
+	float m_flAimCoeff;
+	bool m_bMove;
+	float m_flMoveCoeff;
+	bool m_bFinal;
+	float m_flFinalCoeff;
+	bool m_bThreshAim;
+	float m_flThreshAimCoeff;
+	bool m_bThreshMove;
+	float m_flThreshMoveCoeff;
+	float m_flInputLook;
+	float m_flInputMove;
+};
+
+static AimAssistPlv_t s_plv = {};
+static bool s_bPlvLoaded = false;
 static unsigned int s_nPlvCache = 0;
 static bool s_bPlvAnnounced = false;
+
+static AimAssistRC_t s_rcAimYaw = {}, s_rcAimPitch = {};
+static AimAssistRC_t s_rcFinalYaw = {}, s_rcFinalPitch = {};
+static AimAssistRC_t s_rcThreshYaw = {}, s_rcThreshPitch = {};
+static AimAssistRC_t s_rcThreshMoveY = {}, s_rcThreshMoveX = {};
+static AimAssistRC_t s_rcMoveYaw = {}, s_rcMovePitch = {};
+
+// Gate inputs produced by this frame's compose for the magnet call that follows.
+static bool s_bComposeValid = false;
+static float s_flGateLookYaw = 0.0f;
+static float s_flGateLookPitch = 0.0f;
+static bool s_bGateMoveFiltered = false;
+static float s_flGateMoveX = 0.0f;
+static float s_flGateMoveY = 0.0f;
+static float s_flComposeDt = 0.0f;
+static bool s_bMagnetRan = false;
 
 static bool s_bTuneAllowed = false;
 static float s_flTuneMin = 0.5f;
@@ -120,10 +155,17 @@ static float s_flTuneMax = 1.0f;
 static unsigned int s_nTuneCache = 0;
 static bool s_bTuneLogged = false;
 
+static int s_nDiag = 0;
+
 //-----------------------------------------------------------------------------
 static bool AimAssistOn(void)
 {
 	return bridge_aimassist.GetBool();
+}
+
+static bool AimAssistPlvOn(void)
+{
+	return AimAssistOn() && bridge_aimassist_plv.GetBool() && s_bPlvLoaded;
 }
 
 static const char* PlaylistVarString(const char* const pszName)
@@ -133,20 +175,36 @@ static const char* PlaylistVarString(const char* const pszName)
 	return reinterpret_cast<const char*>(v_PlaylistGetCurrentVar(0, pszName));
 }
 
-static bool PlaylistVarBool(const char* const pszName)
+static bool PlaylistVarBool(const char* const pszName, const bool bMiss)
 {
 	if (v_PlaylistVarOn)
-		return v_PlaylistVarOn(pszName, 0) != 0;
+		return v_PlaylistVarOn(pszName, bMiss ? 1 : 0) != 0;
 	const char* const psz = PlaylistVarString(pszName);
-	return psz && psz[0] && atof(psz) != 0.0;
+	if (!psz || !psz[0])
+		return bMiss;
+	return atof(psz) != 0.0 || _stricmp(psz, "true") == 0;
 }
 
-static float PlaylistVarFloat(const char* const pszName, const float flFallback)
+static float PlaylistVarFloat(const char* const pszName, const float flMiss)
 {
 	const char* const psz = PlaylistVarString(pszName);
 	if (!psz || !psz[0])
-		return flFallback;
+		return flMiss;
 	return static_cast<float>(atof(psz));
+}
+
+static bool DiagSample(void)
+{
+	if (!sdk_aimassist_diag.GetBool())
+		return false;
+	++s_nDiag;
+	return s_nDiag <= 8 || (s_nDiag & 127) == 0;
+}
+
+static void AimAssistMiss_Update(void)
+{
+	if (s_pMissValue)
+		*s_pMissValue = (AimAssistOn() && bridge_aimassist_magnet.GetBool()) ? kMissRetail : kMissStock;
 }
 
 static void AimAssistPlv_Refresh(void)
@@ -154,30 +212,32 @@ static void AimAssistPlv_Refresh(void)
 	if ((s_nPlvCache++ & 31) != 0)
 		return;
 
-	if (!bridge_aimassist_plv.GetBool())
-	{
-		s_bPlvEnabled = false;
-		s_bPlvAim = false;
-		return;
-	}
+	AimAssistPlv_t& p = s_plv;
+	p.m_bEnabled = PlaylistVarBool("aimassist_filter_plv_enabled", kPlvEnabledMiss);
+	p.m_bAim = PlaylistVarBool("aimassist_filter_plv_aim_enabled", kPlvAimMiss);
+	p.m_flAimCoeff = PlaylistVarFloat("aimassist_filter_plv_aim_coefficient", kPlvAimCoeffMiss);
+	p.m_bMove = PlaylistVarBool("aimassist_filter_plv_movement_enabled", kPlvMoveMiss);
+	p.m_flMoveCoeff = PlaylistVarFloat("aimassist_filter_plv_movement_coefficient", kPlvMoveCoeffMiss);
+	p.m_bFinal = PlaylistVarBool("aimassist_filter_plv_final_enabled", kPlvFinalMiss);
+	p.m_flFinalCoeff = PlaylistVarFloat("aimassist_filter_plv_final_coefficient", kPlvFinalCoeffMiss);
+	p.m_bThreshAim = PlaylistVarBool("aimassist_filter_plv_threshold_aim_enabled", kPlvThreshAimMiss);
+	p.m_flThreshAimCoeff = PlaylistVarFloat("aimassist_filter_plv_threshold_aim_coefficient", kPlvThreshAimCoeffMiss);
+	p.m_bThreshMove = PlaylistVarBool("aimassist_filter_plv_threshold_movement_enabled", kPlvThreshMoveMiss);
+	p.m_flThreshMoveCoeff = PlaylistVarFloat("aimassist_filter_plv_threshold_movement_coefficient", kPlvThreshMoveCoeffMiss);
+	p.m_flInputLook = PlaylistVarFloat("aimassist_magnet_plv_inputThresholdLook", kInputThreshLookMiss);
+	p.m_flInputMove = PlaylistVarFloat("aimassist_magnet_plv_inputThresholdMove", kInputThreshMoveMiss);
+	s_bPlvLoaded = true;
 
-	s_bPlvEnabled = PlaylistVarBool("aimassist_filter_plv_enabled");
-	s_bPlvAim = PlaylistVarBool("aimassist_filter_plv_aim_enabled");
-	s_bPlvThresh = PlaylistVarBool("aimassist_filter_plv_threshold_aim_enabled");
-	s_flPlvCoeff = PlaylistVarFloat("aimassist_filter_plv_aim_coefficient", 0.05f);
-	s_flPlvThresh = PlaylistVarFloat("aimassist_filter_plv_threshold_aim_coefficient", 0.05f);
-	if (s_flPlvCoeff < 0.0f)
-		s_flPlvCoeff = 0.0f;
-	else if (s_flPlvCoeff > 1.0f)
-		s_flPlvCoeff = 1.0f;
-	if (s_flPlvThresh < 0.0f)
-		s_flPlvThresh = 0.0f;
-
-	if (!s_bPlvAnnounced && s_bPlvEnabled && s_bPlvAim)
+	if (!s_bPlvAnnounced || sdk_aimassist_diag.GetBool())
 	{
+		if (!s_bPlvAnnounced || DiagSample())
+			Msg(eDLL_T::CLIENT, "[AA] plv on=%d aim=%d/%.3f final=%d/%.3f thrAim=%d/%.3f "
+				"thrMove=%d/%.3f move=%d/%.3f gate=%.3f/%.3f miss=%.2f\n",
+				p.m_bEnabled, p.m_bAim, p.m_flAimCoeff, p.m_bFinal, p.m_flFinalCoeff,
+				p.m_bThreshAim, p.m_flThreshAimCoeff, p.m_bThreshMove, p.m_flThreshMoveCoeff,
+				p.m_bMove, p.m_flMoveCoeff, p.m_flInputLook, p.m_flInputMove,
+				s_pMissValue ? *s_pMissValue : -1.0f);
 		s_bPlvAnnounced = true;
-		Msg(eDLL_T::CLIENT, "[AA] plv coeff=%.3f thresh=%.3f threshOn=%d\n",
-			s_flPlvCoeff, s_flPlvThresh, s_bPlvThresh ? 1 : 0);
 	}
 }
 
@@ -187,7 +247,7 @@ static void AimAssistTune_Refresh(void)
 		return;
 
 	const bool bWas = s_bTuneAllowed;
-	s_bTuneAllowed = PlaylistVarBool("aimassist_player_tune_allowed");
+	s_bTuneAllowed = PlaylistVarBool("aimassist_player_tune_allowed", false);
 	s_flTuneMin = PlaylistVarFloat("aimassist_player_tune_min", 0.5f);
 	s_flTuneMax = PlaylistVarFloat("aimassist_player_tune_max", 1.0f);
 	if (s_flTuneMin < 0.0f)
@@ -220,103 +280,6 @@ static float AimAssistTune_Scale(const bool bAds)
 	return f;
 }
 
-static bool AimAssistPlv_Active(void)
-{
-	return s_bPlvEnabled && s_bPlvAim;
-}
-
-static float AimAssistPlv_FilterLook(void* const pAA, float* const pLookX, float* const pLookY)
-{
-	if (s_pPlvAA != pAA)
-	{
-		s_pPlvAA = pAA;
-		s_flPlvEmaX = *pLookX;
-		s_flPlvEmaY = *pLookY;
-	}
-	else
-	{
-		s_flPlvEmaX += s_flPlvCoeff * (*pLookX - s_flPlvEmaX);
-		s_flPlvEmaY += s_flPlvCoeff * (*pLookY - s_flPlvEmaY);
-	}
-
-	const float flMag = sqrtf((s_flPlvEmaX * s_flPlvEmaX) + (s_flPlvEmaY * s_flPlvEmaY));
-	if (s_bPlvThresh)
-	{
-		if (flMag <= s_flPlvThresh)
-		{
-			*pLookX = 0.0f;
-			*pLookY = 0.0f;
-		}
-	}
-	else
-	{
-		*pLookX = s_flPlvEmaX;
-		*pLookY = s_flPlvEmaY;
-	}
-	return flMag;
-}
-
-static float SignCopy(const float mag, const float sgn)
-{
-	return sgn < 0.0f ? -mag : mag;
-}
-
-static float Dist3(const float* const a, const float* const b)
-{
-	const float dx = a[0] - b[0];
-	const float dy = a[1] - b[1];
-	const float dz = a[2] - b[2];
-	return sqrtf(dx * dx + dy * dy + dz * dz);
-}
-
-static float AdsDistScale(const float flDist)
-{
-	const float flSpan = kAdsMaxDist - kAdsMinDist;
-	float t = (flDist - kAdsMinDist) / flSpan;
-	if (t < 0.0f)
-		t = 0.0f;
-	if (t > 1.0f)
-		t = 1.0f;
-	return kAdsMinScale + (kAdsMaxScale - kAdsMinScale) * t;
-}
-
-static bool ReadEye(void* const pPlayer, float* const pOut)
-{
-	if (!pPlayer || !pOut || !v_GetEye)
-		return false;
-	v_GetEye(pPlayer, pOut);
-	return true;
-}
-
-static bool PlayerGrounded(void* const pPlayer)
-{
-	if (!pPlayer)
-		return false;
-	const uint32_t h = *reinterpret_cast<const uint32_t*>(
-		static_cast<uint8_t*>(pPlayer) + kPlayerGroundHandle);
-	return h != 0xFFFFFFFFu;
-}
-
-static bool PlayerHasWeapon(void* const pPlayer)
-{
-	if (!pPlayer)
-		return false;
-	const uint32_t h = *reinterpret_cast<const uint32_t*>(
-		static_cast<uint8_t*>(pPlayer) + kPlayerWeaponHandle);
-	return h != 0xFFFFFFFFu;
-}
-
-static int WeaponZoomClass(void* const pPlayer)
-{
-	if (!pPlayer || !v_GetWeapon)
-		return -1;
-	void* const pWeapon = v_GetWeapon(pPlayer);
-	if (!pWeapon)
-		return -1;
-	return *reinterpret_cast<const int*>(
-		static_cast<uint8_t*>(pWeapon) + kWeaponZoomClass);
-}
-
 static bool PlayerAds(void* const pPlayer)
 {
 	if (!pPlayer)
@@ -324,279 +287,332 @@ static bool PlayerAds(void* const pPlayer)
 	return static_cast<uint8_t*>(pPlayer)[kPlayerAds] != 0;
 }
 
-static bool PlayerHighspeed(void* const pPlayer)
+//-----------------------------------------------------------------------------
+// Purpose: called from the compose-site stub once per look compose.
+// io = { yaw, pitch, dampen, frametime } on entry; { yaw, pitch } on exit.
+//-----------------------------------------------------------------------------
+static void AimAssist_ComposeSite(float* const io, void* const pAA)
 {
-	if (!pPlayer)
-		return false;
-	if (v_AimAssist_IsWallrun && v_AimAssist_IsWallrun(pPlayer))
-		return true;
-	return static_cast<uint8_t*>(pPlayer)[kPlayerHighspeedByte] != 0;
-}
+	const float flDt = io[3];
 
-static bool FunctionHasU32(const void* const pFn, const size_t nLen,
-	const uint32_t nBits)
-{
-	if (!pFn || nLen < 4)
-		return false;
-	const uint8_t* const p = static_cast<const uint8_t*>(pFn);
-	for (size_t i = 0; i + 4 <= nLen; ++i)
+	// The previous compose skipped the magnet: the output filter still advances on zero.
+	if (s_bComposeValid && !s_bMagnetRan && AimAssistPlvOn() && s_plv.m_bEnabled && s_plv.m_bMove)
 	{
-		uint32_t v = 0;
-		memcpy(&v, p + i, 4);
-		if (v == nBits)
-			return true;
+		AimAssistRC_Step(s_rcMoveYaw, 0.0f, s_flComposeDt, s_plv.m_flMoveCoeff);
+		AimAssistRC_Step(s_rcMovePitch, 0.0f, s_flComposeDt, s_plv.m_flMoveCoeff);
 	}
-	return false;
-}
 
-static float RemapMiss040To030(void* const pPlayer, const float k, const float v)
-{
-	if (!v_AimAssist_PitchFade)
-		return v;
-	const float fade = v_AimAssist_PitchFade(pPlayer);
-	if (fade == 0.0f || fabsf(1.0f - k) < 1.0e-6f)
-		return v;
-	const float inner = v / fade;
-	const float base = (inner - k) / (1.0f - k);
-	if (fabsf(base - kMissWas) > 0.02f)
-		return v;
-	return fade * ((1.0f - kMissWant) * k + kMissWant);
-}
-
-static void InflateL2(void* const pAA, float* const pLookX, float* const pLookY,
-	float* const pSaveMX, float* const pSaveMY)
-{
-	*pSaveMX = *reinterpret_cast<float*>(static_cast<uint8_t*>(pAA) + kAAMoveX);
-	*pSaveMY = *reinterpret_cast<float*>(static_cast<uint8_t*>(pAA) + kAAMoveY);
-
-	const float lx = *pLookX;
-	const float ly = *pLookY;
-	const float mx = *pSaveMX;
-	const float my = *pSaveMY;
-	const float lookSq = lx * lx + ly * ly;
-	const float moveSq = mx * mx + my * my;
-	const float lookT2 = kLookThresh * kLookThresh;
-	const float moveT2 = kMoveThresh * kMoveThresh;
-
-	if (lookSq > lookT2 && fabsf(lx) <= kLookThresh && fabsf(ly) <= kLookThresh)
+	AimAssistMiss_Update();
+	if (AimAssistOn())
 	{
-		if (fabsf(lx) >= fabsf(ly))
-			*pLookX = SignCopy(kLookThresh + 0.001f, lx == 0.0f ? 1.0f : lx);
-		else
-			*pLookY = SignCopy(kLookThresh + 0.001f, ly == 0.0f ? 1.0f : ly);
+		AimAssistPlv_Refresh();
+		AimAssistTune_Refresh();
 	}
-	if (moveSq > moveT2 && fabsf(mx) <= kMoveThresh && fabsf(my) <= kMoveThresh)
+
+	s_bComposeValid = false;
+	s_bMagnetRan = false;
+	s_flComposeDt = flDt;
+
+	if (!AimAssistPlvOn())
 	{
-		float* const pmx = reinterpret_cast<float*>(
-			static_cast<uint8_t*>(pAA) + kAAMoveX);
-		float* const pmy = reinterpret_cast<float*>(
-			static_cast<uint8_t*>(pAA) + kAAMoveY);
-		if (fabsf(mx) >= fabsf(my))
-			*pmx = SignCopy(kMoveThresh + 0.001f, mx == 0.0f ? 1.0f : mx);
-		else
-			*pmy = SignCopy(kMoveThresh + 0.001f, my == 0.0f ? 1.0f : my);
-	}
-}
-
-static bool LookIdleDead(const float lookX, const float lookY)
-{
-	float flZone = bridge_aimassist_look_deadzone.GetFloat();
-	if (flZone < 0.0f)
-		flZone = 0.0f;
-	if (flZone > 1.0f)
-		flZone = 1.0f;
-	const float lookSq = lookX * lookX + lookY * lookY;
-	return lookSq <= flZone * flZone;
-}
-
-static void ZeroMoveForIdle(void* const pAA, float* const pSaveMX, float* const pSaveMY)
-{
-	*pSaveMX = *reinterpret_cast<float*>(static_cast<uint8_t*>(pAA) + kAAMoveX);
-	*pSaveMY = *reinterpret_cast<float*>(static_cast<uint8_t*>(pAA) + kAAMoveY);
-	*reinterpret_cast<float*>(static_cast<uint8_t*>(pAA) + kAAMoveX) = 0.0f;
-	*reinterpret_cast<float*>(static_cast<uint8_t*>(pAA) + kAAMoveY) = 0.0f;
-}
-
-static bool PullTargetPos(void* const pAA, void* const pPlayer, float* const pOut)
-{
-	if (!pAA || !pPlayer || !pOut || !v_GetWeapon || !v_AimAssist_PullGather)
-		return false;
-	void* const pWeapon = v_GetWeapon(pPlayer);
-	if (!pWeapon)
-		return false;
-
-	uint8_t info[64];
-	memset(info, 0, sizeof(info));
-	v_AimAssist_PullGather(pWeapon, pAA, pPlayer, info);
-	if (!*reinterpret_cast<void**>(info))
-		return false;
-
-	memcpy(pOut, info + 8, sizeof(float) * 3);
-	return true;
-}
-
-static void DiagTick(const char* const pszWhere, const float flExtra)
-{
-	if (!sdk_aimassist_diag.GetBool())
+		io[0] *= io[2];
+		io[1] *= io[2];
 		return;
-	++s_nDiag;
-	if (s_nDiag > 8 && (s_nDiag & 63) != 0)
+	}
+
+	const AimAssistPlv_t& p = s_plv;
+	const float flRemove = 1.0f - io[2];
+	float flYawRemoved = flRemove * io[0];
+	float flPitchRemoved = flRemove * io[1];
+	if (!p.m_bEnabled)
+	{
+		io[0] -= flYawRemoved;
+		io[1] -= flPitchRemoved;
 		return;
-	Warning(eDLL_T::CLIENT,
-		"[AA] %s miss=%d l2=%d yaw=%d ads=%d hs=%d sniper=%d extra=%.3f\n",
-		pszWhere,
-		bridge_aimassist_magnet.GetInt(),
-		bridge_aimassist_l2.GetInt(),
-		bridge_aimassist_yaw.GetInt(),
-		bridge_aimassist_adsdist.GetInt(),
-		bridge_aimassist_highspeed.GetInt(),
-		bridge_aimassist_sniper.GetInt(),
-		flExtra);
+	}
+
+	if (p.m_bAim)
+	{
+		flYawRemoved = AimAssistRC_Step(s_rcAimYaw, flYawRemoved, flDt, p.m_flAimCoeff);
+		flPitchRemoved = AimAssistRC_Step(s_rcAimPitch, flPitchRemoved, flDt, p.m_flAimCoeff);
+	}
+	const float flYaw = io[0] - flYawRemoved;
+	const float flPitch = io[1] - flPitchRemoved;
+
+	io[0] = flYaw;
+	io[1] = flPitch;
+	if (p.m_bFinal)
+	{
+		io[0] = AimAssistRC_Step(s_rcFinalYaw, flYaw, flDt, p.m_flFinalCoeff);
+		io[1] = AimAssistRC_Step(s_rcFinalPitch, flPitch, flDt, p.m_flFinalCoeff);
+	}
+
+	s_bComposeValid = true;
+	s_flGateLookYaw = 0.0f;
+	s_flGateLookPitch = 0.0f;
+	if (p.m_bThreshAim)
+	{
+		s_flGateLookYaw = AimAssistRC_Step(s_rcThreshYaw, flYaw, flDt, p.m_flThreshAimCoeff);
+		s_flGateLookPitch = AimAssistRC_Step(s_rcThreshPitch, flPitch, flDt, p.m_flThreshAimCoeff);
+	}
+
+	s_bGateMoveFiltered = false;
+	if (p.m_bThreshMove && pAA)
+	{
+		const uint8_t* const aa = static_cast<const uint8_t*>(pAA);
+		s_flGateMoveY = AimAssistRC_Step(s_rcThreshMoveY,
+			*reinterpret_cast<const float*>(aa + kAAMoveY), flDt, p.m_flThreshMoveCoeff);
+		s_flGateMoveX = AimAssistRC_Step(s_rcThreshMoveX,
+			*reinterpret_cast<const float*>(aa + kAAMoveX), flDt, p.m_flThreshMoveCoeff);
+		s_bGateMoveFiltered = true;
+	}
 }
 
 //-----------------------------------------------------------------------------
 static float Hook_GetRawMagnetScale(void* pPlayer, float k)
 {
 	const float v = v_AimAssist_GetRawMagnetScale(pPlayer, k);
-	if (!AimAssistOn())
+	if (!AimAssistOn() || !s_bInApply || !pPlayer)
 		return v;
-
-	float out = v;
-	if (bridge_aimassist_magnet.GetBool())
-		out = RemapMiss040To030(pPlayer, k, out);
-
-	if (s_bInApply && pPlayer)
-	{
-		const bool bAds = PlayerAds(pPlayer);
-		out *= AimAssistTune_Scale(bAds);
-		if (bridge_aimassist_adsdist.GetBool() && bAds && s_pApplyTarget)
-		{
-			float eye[3];
-			if (ReadEye(pPlayer, eye))
-				out *= AdsDistScale(Dist3(eye, s_pApplyTarget));
-		}
-		if (s_bHighspeedScale && bridge_aimassist_highspeed.GetBool()
-			&& PlayerHighspeed(pPlayer))
-		{
-			out *= bAds ? kHsAds : kHsHip;
-		}
-	}
-
-	DiagTick("scale", out);
-	return out;
+	return v * AimAssistTune_Scale(PlayerAds(pPlayer));
 }
 
 static float* Hook_Apply(void* pAA, void* pPlayer, float* pTarget, float* a3,
-	float lookX, float lookY, float a6, float a7, float* a8)
+	float lookPitch, float lookYaw, float frametime, float coincidence, float* pOut)
 {
-	s_pApplyTarget = pTarget;
 	s_bInApply = true;
+	s_bMagnetRan = true;
+	if (!s_pComposeStub && AimAssistOn())
+	{
+		AimAssistMiss_Update();
+		AimAssistPlv_Refresh();
+		AimAssistTune_Refresh();
+	}
 
 	float saveMX = 0.0f;
 	float saveMY = 0.0f;
-	bool bMoved = false;
-	if (AimAssistOn() && pAA)
+	bool bMoveZeroed = false;
+	const bool bPlv = AimAssistPlvOn() && pAA;
+	if (bPlv)
 	{
-		AimAssistPlv_Refresh();
-		AimAssistTune_Refresh();
-		if (bridge_aimassist_plv.GetBool() && AimAssistPlv_Active())
+		const AimAssistPlv_t& p = s_plv;
+		const bool bFiltered = p.m_bEnabled && s_bComposeValid;
+		const float gp = (bFiltered && p.m_bThreshAim) ? s_flGateLookPitch : lookPitch;
+		const float gy = (bFiltered && p.m_bThreshAim) ? s_flGateLookYaw : lookYaw;
+
+		uint8_t* const aa = static_cast<uint8_t*>(pAA);
+		saveMX = *reinterpret_cast<float*>(aa + kAAMoveX);
+		saveMY = *reinterpret_cast<float*>(aa + kAAMoveY);
+		const float mx = (bFiltered && s_bGateMoveFiltered) ? s_flGateMoveX : saveMX;
+		const float my = (bFiltered && s_bGateMoveFiltered) ? s_flGateMoveY : saveMY;
+
+		const bool bLookQuiet = (gp * gp + gy * gy) <= (p.m_flInputLook * p.m_flInputLook);
+		const bool bMoveQuiet = (mx * mx + my * my) <= (p.m_flInputMove * p.m_flInputMove);
+
+		// The engine gate only reads these as a per-axis box; feed it values that
+		// reproduce the L2 decision and leave its other conditions untouched.
+		if (bLookQuiet && bMoveQuiet)
 		{
-			const float flMag = AimAssistPlv_FilterLook(pAA, &lookX, &lookY);
-			DiagTick("plv", flMag);
+			lookPitch = 0.0f;
+			lookYaw = 0.0f;
+			*reinterpret_cast<float*>(aa + kAAMoveX) = 0.0f;
+			*reinterpret_cast<float*>(aa + kAAMoveY) = 0.0f;
+			bMoveZeroed = true;
 		}
-		else if (bridge_aimassist_look_idle.GetBool() && LookIdleDead(lookX, lookY)
-			&& PlayerGrounded(pPlayer))
+		else
 		{
-			lookX = 0.0f;
-			lookY = 0.0f;
-			ZeroMoveForIdle(pAA, &saveMX, &saveMY);
-			bMoved = true;
-			DiagTick("lookIdle", bridge_aimassist_look_deadzone.GetFloat());
+			lookPitch = 1.0f;
+			lookYaw = 0.0f;
 		}
-		else if (bridge_aimassist_l2.GetBool())
-		{
-			InflateL2(pAA, &lookX, &lookY, &saveMX, &saveMY);
-			bMoved = true;
-		}
+
+		if (DiagSample())
+			Warning(eDLL_T::CLIENT, "[AA] gate look=%.4f,%.4f move=%.3f,%.3f quiet=%d/%d\n",
+				gp, gy, mx, my, bLookQuiet ? 1 : 0, bMoveQuiet ? 1 : 0);
 	}
 
 	float* const pRet = v_AimAssist_Apply(pAA, pPlayer, pTarget, a3,
-		lookX, lookY, a6, a7, a8);
+		lookPitch, lookYaw, frametime, coincidence, pOut);
 
-	if (bMoved && pAA)
+	if (bMoveZeroed)
 	{
-		*reinterpret_cast<float*>(static_cast<uint8_t*>(pAA) + kAAMoveX) = saveMX;
-		*reinterpret_cast<float*>(static_cast<uint8_t*>(pAA) + kAAMoveY) = saveMY;
+		uint8_t* const aa = static_cast<uint8_t*>(pAA);
+		*reinterpret_cast<float*>(aa + kAAMoveX) = saveMX;
+		*reinterpret_cast<float*>(aa + kAAMoveY) = saveMY;
+	}
+
+	if (bPlv && s_plv.m_bEnabled && s_plv.m_bMove && pOut)
+	{
+		pOut[0] = AimAssistRC_Step(s_rcMoveYaw, pOut[0], frametime, s_plv.m_flMoveCoeff);
+		pOut[1] = AimAssistRC_Step(s_rcMovePitch, pOut[1], frametime, s_plv.m_flMoveCoeff);
 	}
 
 	s_bInApply = false;
-	s_pApplyTarget = nullptr;
 	return pRet;
 }
 
-static void Hook_Pull(void* pAA, void* pPlayer, float* pOut)
+//-----------------------------------------------------------------------------
+// Purpose: emit the compose-site stub. Saves xmm0/xmm1, passes
+// { xmm10, xmm8, xmm15, xmm9 } by pointer with rbx, reloads xmm10/xmm8.
+//-----------------------------------------------------------------------------
+static uint8_t* EmitBytes(uint8_t* p, const void* const pSrc, const size_t n)
 {
-	v_AimAssist_Pull(pAA, pPlayer, pOut);
-	if (!AimAssistOn() || !bridge_aimassist_yaw.GetBool() || !pOut || !pPlayer)
-		return;
-	if (pOut[0] == 0.0f)
-		return;
-
-	float tgt[3];
-	float eye[3];
-	if (!PullTargetPos(pAA, pPlayer, tgt) || !ReadEye(pPlayer, eye))
-		return;
-
-	const float flDist = Dist3(eye, tgt);
-	if (flDist < kYawKeepMin || flDist > kYawKeepMax)
-		return;
-
-	const float pull = pOut[0] * kDegToRad;
-	const float* const pFwd = reinterpret_cast<const float*>(
-		static_cast<uint8_t*>(pPlayer) + kPlayerAimFwd);
-	float aimx = pFwd[0];
-	float aimy = pFwd[1];
-	const float aimLen = sqrtf(aimx * aimx + aimy * aimy);
-	if (aimLen < 1.0e-6f)
-		return;
-	aimx /= aimLen;
-	aimy /= aimLen;
-
-	float tx = tgt[0] - eye[0];
-	float ty = tgt[1] - eye[1];
-	const float tLen = sqrtf(tx * tx + ty * ty);
-	if (tLen < 1.0e-6f)
-		return;
-	tx /= tLen;
-	ty /= tLen;
-
-	const float err0 = fabsf(atan2f(aimx * ty - aimy * tx, aimx * tx + aimy * ty));
-	const float c = cosf(pull);
-	const float s = sinf(pull);
-	const float nx = aimx * c - aimy * s;
-	const float ny = aimx * s + aimy * c;
-	const float err1 = fabsf(atan2f(nx * ty - ny * tx, nx * tx + ny * ty));
-	if (err1 > err0)
-	{
-		pOut[0] = 0.0f;
-		DiagTick("yawKeep", flDist);
-	}
+	memcpy(p, pSrc, n);
+	return p + n;
 }
 
-static char Hook_Sniper(void* pPlayer, uint8_t a2, uint8_t* a3, float a4)
+static bool AimAssist_InstallComposeSite(void)
 {
-	const char r = v_AimAssist_Sniper(pPlayer, a2, a3, a4);
-	if (!AimAssistOn() || !bridge_aimassist_sniper.GetBool())
-		return r;
-	if (v_PlaylistVarOn && v_PlaylistVarOn("aimassist_enabled_sniper_scopes", 0))
-		return r;
-	if (!PlayerHasWeapon(pPlayer))
-		return r;
-	if (WeaponZoomClass(pPlayer) < 3)
-		return r;
-	if (r)
-		DiagTick("sniperMiss", 3.0f);
-	return 0;
+	if (!s_pComposeSite || s_pComposeStub)
+		return s_pComposeStub != nullptr;
+	if (memcmp(s_pComposeSite, s_composeSiteBytes, kComposeSiteLen) != 0)
+	{
+		Warning(eDLL_T::CLIENT, "[AA] compose site bytes differ -- PLV filters off\n");
+		return false;
+	}
+
+	uint8_t* const pStub = Mem_AllocNearModule(g_GameDll, 128);
+	if (!pStub)
+	{
+		Warning(eDLL_T::CLIENT, "[AA] compose stub alloc failed -- PLV filters off\n");
+		return false;
+	}
+
+	static const uint8_t s_head[] =
+	{
+		0x48, 0x83, 0xEC, 0x70,                         // sub rsp, 70h
+		0xF3, 0x44, 0x0F, 0x11, 0x54, 0x24, 0x20,       // movss [rsp+20h], xmm10
+		0xF3, 0x44, 0x0F, 0x11, 0x44, 0x24, 0x24,       // movss [rsp+24h], xmm8
+		0xF3, 0x44, 0x0F, 0x11, 0x7C, 0x24, 0x28,       // movss [rsp+28h], xmm15
+		0xF3, 0x44, 0x0F, 0x11, 0x4C, 0x24, 0x2C,       // movss [rsp+2Ch], xmm9
+		0x0F, 0x11, 0x44, 0x24, 0x30,                   // movups [rsp+30h], xmm0
+		0x0F, 0x11, 0x4C, 0x24, 0x40,                   // movups [rsp+40h], xmm1
+		0x48, 0x8D, 0x4C, 0x24, 0x20,                   // lea rcx, [rsp+20h]
+		0x48, 0x89, 0xDA,                               // mov rdx, rbx
+		0x48, 0xB8,                                     // mov rax, imm64
+	};
+	static const uint8_t s_tail[] =
+	{
+		0xFF, 0xD0,                                     // call rax
+		0xF3, 0x44, 0x0F, 0x10, 0x54, 0x24, 0x20,       // movss xmm10, [rsp+20h]
+		0xF3, 0x44, 0x0F, 0x10, 0x44, 0x24, 0x24,       // movss xmm8, [rsp+24h]
+		0x0F, 0x10, 0x44, 0x24, 0x30,                   // movups xmm0, [rsp+30h]
+		0x0F, 0x10, 0x4C, 0x24, 0x40,                   // movups xmm1, [rsp+40h]
+		0x48, 0x83, 0xC4, 0x70,                         // add rsp, 70h
+		0xE9,                                           // jmp rel32
+	};
+
+	uint8_t* p = pStub;
+	p = EmitBytes(p, s_head, sizeof(s_head));
+	const uint64_t fn = reinterpret_cast<uint64_t>(&AimAssist_ComposeSite);
+	p = EmitBytes(p, &fn, sizeof(fn));
+	p = EmitBytes(p, s_tail, sizeof(s_tail));
+	const int32_t back = static_cast<int32_t>((s_pComposeSite + kComposeSiteLen) - (p + 4));
+	p = EmitBytes(p, &back, sizeof(back));
+	DWORD oldProt = 0;
+	if (!VirtualProtect(pStub, 128, PAGE_EXECUTE_READ, &oldProt))
+	{
+		VirtualFree(pStub, 0, MEM_RELEASE);
+		Warning(eDLL_T::CLIENT, "[AA] compose stub protect failed -- PLV filters off\n");
+		return false;
+	}
+	FlushInstructionCache(GetCurrentProcess(), pStub, static_cast<size_t>(p - pStub));
+
+	uint8_t patch[kComposeSiteLen];
+	memset(patch, 0x90, sizeof(patch));
+	patch[0] = 0xE9;
+	const int32_t to = static_cast<int32_t>(pStub - (s_pComposeSite + 5));
+	memcpy(patch + 1, &to, sizeof(to));
+	if (!Mem_PatchCode(s_pComposeSite, patch, sizeof(patch)))
+	{
+		VirtualFree(pStub, 0, MEM_RELEASE);
+		Warning(eDLL_T::CLIENT, "[AA] compose site patch failed -- PLV filters off\n");
+		return false;
+	}
+
+	s_pComposeStub = pStub;
+	return true;
+}
+
+static void AimAssist_RemoveComposeSite(void)
+{
+	if (!s_pComposeStub || !s_pComposeSite)
+		return;
+	Mem_PatchCode(s_pComposeSite, s_composeSiteBytes, kComposeSiteLen);
+	VirtualFree(s_pComposeStub, 0, MEM_RELEASE);
+	s_pComposeStub = nullptr;
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: point the magnet scale's playlist-miss loads at our own float.
+//-----------------------------------------------------------------------------
+static bool AimAssist_InstallMiss(void)
+{
+	if (!s_pScaleFn || s_pMissValue)
+		return s_pMissValue != nullptr;
+
+	uint8_t* sites[kMissSites] = {};
+	int nSites = 0;
+	for (size_t i = 0; i + sizeof(s_missSeq) + 4 <= kMissScanLen; ++i)
+	{
+		if (memcmp(s_pScaleFn + i, s_missSeq, sizeof(s_missSeq)) != 0)
+			continue;
+		uint8_t* const pMovss = s_pScaleFn + i + kMissMovssOff;
+		int32_t disp = 0;
+		memcpy(&disp, pMovss + 4, sizeof(disp));
+		const float* const pConst = reinterpret_cast<const float*>(pMovss + 8 + disp);
+		if (*pConst != kMissStock)
+			continue;
+		if (nSites < kMissSites)
+			sites[nSites] = pMovss + 4;
+		++nSites;
+	}
+	if (nSites != kMissSites)
+	{
+		Warning(eDLL_T::CLIENT, "[AA] magnet miss sites=%d (want %d) -- miss stays 0.40\n",
+			nSites, kMissSites);
+		return false;
+	}
+
+	float* const pValue = reinterpret_cast<float*>(Mem_AllocNearModule(g_GameDll, 16));
+	if (!pValue)
+	{
+		Warning(eDLL_T::CLIENT, "[AA] magnet miss alloc failed -- miss stays 0.40\n");
+		return false;
+	}
+	*pValue = kMissRetail;
+
+	for (int i = 0; i < kMissSites; ++i)
+	{
+		memcpy(&s_nMissDispOrig[i], sites[i], sizeof(int32_t));
+		const int32_t disp = static_cast<int32_t>(reinterpret_cast<uint8_t*>(pValue) - (sites[i] + 4));
+		if (!Mem_PatchCode(sites[i], &disp, sizeof(disp)))
+		{
+			for (int j = 0; j < i; ++j)
+				Mem_PatchCode(s_pMissDisp[j], &s_nMissDispOrig[j], sizeof(int32_t));
+			VirtualFree(pValue, 0, MEM_RELEASE);
+			Warning(eDLL_T::CLIENT, "[AA] magnet miss patch failed -- miss stays 0.40\n");
+			return false;
+		}
+		s_pMissDisp[i] = sites[i];
+	}
+
+	s_pMissValue = pValue;
+	AimAssistMiss_Update();
+	return true;
+}
+
+static void AimAssist_RemoveMiss(void)
+{
+	if (!s_pMissValue)
+		return;
+	for (int i = 0; i < kMissSites; ++i)
+	{
+		if (s_pMissDisp[i])
+			Mem_PatchCode(s_pMissDisp[i], &s_nMissDispOrig[i], sizeof(int32_t));
+		s_pMissDisp[i] = nullptr;
+	}
+	VirtualFree(s_pMissValue, 0, MEM_RELEASE);
+	s_pMissValue = nullptr;
 }
 
 //-----------------------------------------------------------------------------
@@ -604,15 +620,9 @@ void VAimAssist::GetAdr(void) const
 {
 	LogFunAdr("AimAssist_GetRawMagnetScale", v_AimAssist_GetRawMagnetScale);
 	LogFunAdr("AimAssist_Apply", v_AimAssist_Apply);
-	LogFunAdr("AimAssist_Pull", v_AimAssist_Pull);
-	LogFunAdr("AimAssist_SniperScopes", v_AimAssist_Sniper);
-	LogFunAdr("AimAssist_PitchFade", v_AimAssist_PitchFade);
-	LogFunAdr("AimAssist_IsWallrun", v_AimAssist_IsWallrun);
-	LogFunAdr("AimAssist_PullGather", v_AimAssist_PullGather);
+	LogFunAdr("AimAssist_ComposeSite", s_pComposeSite);
 	LogFunAdr("PlaylistVarOn", v_PlaylistVarOn);
 	LogFunAdr("PlaylistGetCurrentVar", v_PlaylistGetCurrentVar);
-	LogFunAdr("GetWeapon", v_GetWeapon);
-	LogFunAdr("GetEye", v_GetEye);
 }
 
 void VAimAssist::GetFun(void) const
@@ -621,33 +631,17 @@ void VAimAssist::GetFun(void) const
 		"40 57 48 83 EC ?? 0F 29 74 24 ?? 48 8B F9 0F 29 7C 24 ?? "
 		"44 0F 29 44 24")
 		.GetPtr(v_AimAssist_GetRawMagnetScale);
+	s_pScaleFn = reinterpret_cast<uint8_t*>(v_AimAssist_GetRawMagnetScale);
 
 	Module_FindPattern(g_GameDll,
 		"40 55 53 56 57 48 8D AC 24 ?? ?? ?? ?? B8")
 		.GetPtr(v_AimAssist_Apply);
 
-	Module_FindPattern(g_GameDll,
-		"48 8B C4 55 53 57 41 54 41 56 41 57")
-		.GetPtr(v_AimAssist_Pull);
-
-	Module_FindPattern(g_GameDll,
-		"48 89 5C 24 ?? 48 89 6C 24 ?? 48 89 74 24 ?? 57 48 83 EC ?? "
-		"0F 29 74 24 ?? 49 8B F8")
-		.GetPtr(v_AimAssist_Sniper);
-
-	Module_FindPattern(g_GameDll,
-		"40 53 48 83 EC ?? 48 8B D9 E8 ?? ?? ?? ?? 84 C0 74 ?? "
-		"F3 0F 10 0D")
-		.GetPtr(v_AimAssist_PitchFade);
-
-	Module_FindPattern(g_GameDll,
-		"48 83 EC ?? 83 B9 ?? ?? ?? ?? ?? 74 ?? 32 C0 48 83 C4 ?? "
-		"C3 F2 0F 10 91")
-		.GetPtr(v_AimAssist_IsWallrun);
-
-	Module_FindPattern(g_GameDll,
-		"4C 8B DC 49 89 5B ?? 55 57")
-		.GetPtr(v_AimAssist_PullGather);
+	CMemory site = Module_FindPattern(g_GameDll,
+		"48 8B CF E8 ?? ?? ?? ?? 48 8B B4 24 ?? ?? ?? ?? F3 0F 10 8C 24 ?? ?? ?? ?? "
+		"F3 45 0F 59 C7 F3 45 0F 59 D7");
+	if (site)
+		s_pComposeSite = site.Offset(kComposeSiteOff).RCast<uint8_t*>();
 
 	Module_FindPattern(g_GameDll,
 		"40 53 48 83 EC ?? 4C 8B C9 0F B6 DA")
@@ -658,53 +652,37 @@ void VAimAssist::GetFun(void) const
 		"4C 8B CA 48 8B 15 ?? ?? ?? ?? E9")
 		.GetPtr(v_PlaylistGetCurrentVar);
 
-	Module_FindPattern(g_GameDll,
-		"48 83 EC ?? 48 8B 01 FF 90 ?? ?? ?? ?? 48 83 C0")
-		.GetPtr(v_GetWeapon);
-
-	Module_FindPattern(g_GameDll,
-		"48 89 5C 24 ?? 48 89 7C 24 ?? 55 48 8B EC 48 83 EC ?? "
-		"48 8B DA 41 B0")
-		.GetPtr(v_GetEye);
-
-	if (v_AimAssist_Apply)
-		s_bHighspeedScale = !FunctionHasU32(reinterpret_cast<const void*>(
-			v_AimAssist_Apply), kApplyScan, kBits09);
-
 	if (!v_AimAssist_GetRawMagnetScale)
 		Warning(eDLL_T::CLIENT, "[AA] magnet scale pattern unresolved\n");
 	if (!v_AimAssist_Apply)
 		Warning(eDLL_T::CLIENT, "[AA] magnet apply pattern unresolved\n");
-	if (!v_AimAssist_Pull)
-		Warning(eDLL_T::CLIENT, "[AA] pull pattern unresolved\n");
-	if (!v_AimAssist_Sniper)
-		Warning(eDLL_T::CLIENT, "[AA] sniper-scope pattern unresolved\n");
-	if (!v_AimAssist_PullGather || !v_GetWeapon)
-		Warning(eDLL_T::CLIENT, "[AA] yaw-keep gather unresolved\n");
+	if (!s_pComposeSite)
+		Warning(eDLL_T::CLIENT, "[AA] compose site pattern unresolved -- PLV filters off\n");
 	if (!v_PlaylistVarOn)
 		Warning(eDLL_T::CLIENT, "[AA] playlist var helper unresolved\n");
 	if (!v_PlaylistGetCurrentVar)
-		Warning(eDLL_T::CLIENT, "[AA] playlist current-var getter unresolved -- PLV coeffs stay 0.05\n");
+		Warning(eDLL_T::CLIENT, "[AA] playlist current-var getter unresolved -- PLV uses miss defaults\n");
 }
 
 void VAimAssist::Detour(const bool bAttach) const
 {
+	if (!bAttach)
+	{
+		AimAssist_RemoveComposeSite();
+		AimAssist_RemoveMiss();
+	}
+
 	if (v_AimAssist_GetRawMagnetScale)
 		DetourSetup(&v_AimAssist_GetRawMagnetScale, &Hook_GetRawMagnetScale, bAttach);
 	if (v_AimAssist_Apply)
 		DetourSetup(&v_AimAssist_Apply, &Hook_Apply, bAttach);
-	if (v_AimAssist_Pull)
-		DetourSetup(&v_AimAssist_Pull, &Hook_Pull, bAttach);
-	if (v_AimAssist_Sniper)
-		DetourSetup(&v_AimAssist_Sniper, &Hook_Sniper, bAttach);
 
-	if (bAttach && v_AimAssist_GetRawMagnetScale)
-		Msg(eDLL_T::CLIENT, "[AA] aim assist attached (apply=%d pull=%d sniper=%d hs=%d plv=%d)\n",
-			v_AimAssist_Apply ? 1 : 0,
-			v_AimAssist_Pull ? 1 : 0,
-			v_AimAssist_Sniper ? 1 : 0,
-			s_bHighspeedScale ? 1 : 0,
-			(v_PlaylistVarOn || v_PlaylistGetCurrentVar) ? 1 : 0);
-	else if (bAttach)
-		Warning(eDLL_T::CLIENT, "[AA] aim assist disabled -- scale pattern unresolved\n");
+	if (!bAttach)
+		return;
+
+	const bool bMiss = AimAssist_InstallMiss();
+	const bool bSite = v_AimAssist_Apply && AimAssist_InstallComposeSite();
+	Msg(eDLL_T::CLIENT, "[AA] aim assist attached (scale=%d apply=%d compose=%d miss=%d)\n",
+		v_AimAssist_GetRawMagnetScale ? 1 : 0, v_AimAssist_Apply ? 1 : 0,
+		bSite ? 1 : 0, bMiss ? 1 : 0);
 }

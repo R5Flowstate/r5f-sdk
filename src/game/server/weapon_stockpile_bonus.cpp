@@ -9,6 +9,7 @@
 
 #include "tier1/cvar.h"
 #include "weapon_stockpile_bonus.h"
+#include "game/shared/dt_extend.h"
 #include "game/shared/sdk_entity_state.h"
 #include "game/shared/vscript_gamedll_defs.h"
 #include "vscript/languages/squirrel_re/include/sqvm.h"
@@ -111,6 +112,9 @@ static SQRESULT Script_SetStockpileMaxBonus(HSQUIRRELVM v)
 		nBonus = 0;
 	else if (nBonus > WSB_MAX_BONUS)
 		nBonus = WSB_MAX_BONUS;
+
+	if (!DTExtend_EntityHasSendTable(pWeapon, "DT_WeaponX"))
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 
 	const int* const pOld = s_bonusMap.Find(pWeapon);
 	const int nOld = pOld ? *pOld : 0;

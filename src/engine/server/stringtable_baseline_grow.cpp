@@ -202,8 +202,9 @@ void VStringTableBaselineGrow::Detour(const bool bAttach) const
 	for (const ScratchSite& s : kScratchSites)
 	{
 		uint8_t* const p = base + s.offset;
+		const uint32_t imm = *reinterpret_cast<const uint32_t*>(p + s.immOffset);
 		if (memcmp(p, s.prefix, s.prefixLen) != 0 ||
-			*reinterpret_cast<const uint32_t*>(p + s.immOffset) != kStockScratchBytes)
+			(imm != kStockScratchBytes && imm != static_cast<uint32_t>(targetBytes)))
 		{
 			Warning(eDLL_T::SERVER,
 				"[STBL-BASELINE] site +0x%X mismatch @ %p (imm=0x%X, expected "

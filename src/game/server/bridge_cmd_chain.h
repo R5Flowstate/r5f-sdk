@@ -32,6 +32,7 @@ enum CmdChainStage_t
 	CMDCHAIN_TICK_LASER,
 	CMDCHAIN_STAMP_EXEC,
 	CMDCHAIN_SIM_STARVED,       // simulate entered with an empty queue (native null command, a missed server tick)
+	CMDCHAIN_SIM_TRIMMED,       // queued commands the engine discarded unexecuted (sv_usercmd_max_queued)
 	CMDCHAIN_COUNT
 };
 

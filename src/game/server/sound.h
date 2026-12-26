@@ -35,9 +35,19 @@ char Hook_SoundBridge_FilterPopulate(void* pFilter, const float* pOrigin, void* 
 void SoundBridge_ArmRecipientExcludes(const int* pEdictSlots, int nCount);
 void SoundBridge_DisarmRecipientExcludes(void);
 
+// svc_Sounds positional entries: the client reads an end-point flag after the position.
+void SoundBridge_InstallPositionEndBit(const bool bAttach);
+
+// Crouch and rise: the S30 client starts both sounds itself, so the server's copies are held back.
+void SoundBridge_InstallCrouchSounds(const bool bAttach);
+
 // 64-bit FNV-1a Miles event hash. Multiply-then-XOR (not textbook XOR-then-multiply).
 // 'A'-'Z' -> lowercase, '.' -> '_'.
 uint64_t SoundBridge_ComputeMilesHash(const char* pszName);
+
+// Sound class for the engine emit. A negative class (no Miles record on this server)
+// takes the per-recipient path, whose important-sound entity is never removed.
+float SoundBridge_EmitClass(float flClass);
 
 ///////////////////////////////////////////////////////////////////////////////
 class VSoundBridge : public IDetour
@@ -106,6 +116,9 @@ class VSoundBridge : public IDetour
 
 		if (v_EmitSoundOnEntity)
 			DetourSetup(&v_EmitSoundOnEntity, &Hook_EmitSoundOnEntity, bAttach);
+
+		SoundBridge_InstallPositionEndBit(bAttach);
+		SoundBridge_InstallCrouchSounds(bAttach);
 
 		if (v_SoundBridge_FilterPopulate)
 			DetourSetup(&v_SoundBridge_FilterPopulate, &Hook_SoundBridge_FilterPopulate, bAttach);

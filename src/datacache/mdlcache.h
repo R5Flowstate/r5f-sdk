@@ -529,6 +529,7 @@ public:
 	studiomodelcache_t* GetModelCache(const MDLHandle_t handle);
 	static vcollide_t* GetVCollide(CMDLCache* const cache, const MDLHandle_t handle);
 	static void* GetPhysicsGeometry(CMDLCache* const cache, const MDLHandle_t handle);
+	static bool HasPhysicsCache(CMDLCache* const cache, const MDLHandle_t handle);
 
 	static studiohwdata_t* GetHardwareData(CMDLCache* const cache, const MDLHandle_t handle);
 
@@ -537,6 +538,7 @@ public:
 	static MDLHandle_t GetErrorModelHandle(void);
 	static bool HasErrorModel(void);
 	static bool IsKnownBadModel(const MDLHandle_t handle);
+	bool FindErrorModelByName(void);
 
 
 	inline studiodata_t* GetStudioData(const MDLHandle_t handle)

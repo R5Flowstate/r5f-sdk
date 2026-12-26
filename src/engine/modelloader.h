@@ -102,6 +102,7 @@ inline char* s_szMapPathName; /*size = 260*/
 inline bool* s_UsingMapFileLumps; // per-lump-file mode flag (bit0 of the.bsp header flags)
 inline lump_t* s_GameLump;        // s_MapHeader copy of the GAME_LUMP entry
 inline int* s_MapLoadCount;       // CMapLoadHelper::Init ref-count (setup runs at 1)
+inline void* s_pWorldLoadInitRet; // return site of the world .bsp load's CMapLoadHelper::Init call
 
 ///////////////////////////////////////////////////////////////////////////////
 class VModelLoader : public IDetour
@@ -135,6 +136,7 @@ class VModelLoader : public IDetour
 		LogVarAdr("s_UsingMapFileLumps", s_UsingMapFileLumps);
 		LogVarAdr("s_GameLump", s_GameLump);
 		LogVarAdr("s_MapLoadCount", s_MapLoadCount);
+		LogVarAdr("s_pWorldLoadInitRet", s_pWorldLoadInitRet);
 		LogVarAdr("s_mapCubemapSet", s_mapCubemapSet);
 	}
 	virtual void GetFun(void) const
@@ -180,6 +182,29 @@ class VModelLoader : public IDetour
 		// s_MapLoadCount: the 'mov eax, [rip+s_MapLoadCount]' ref-count load at the
 		// top of CMapLoadHelper::Init (the setup body runs only when it reaches 1).
 		s_MapLoadCount = CMemory(CMapLoadHelper__Init).FindPattern("8B 05").ResolveRelativeAddressSelf(0x2, 0x6).RCast<int*>();
+
+		// The model loader's .bsp branch is the only caller that opens a fresh map;
+		// the other Init call is nested inside the brush body (count already 1).
+		const CMemory modLoad = Module_FindPattern(g_GameDll,
+			"48 89 5C 24 18 55 56 57 41 56 41 57 48 81 EC 60 01 00 00 49 8B 30 49 8B D8 48 8B 05 ?? ?? ?? ?? 4C 8B F2 48 8B E9");
+		if (modLoad && CMapLoadHelper__Init)
+		{
+			const uint8_t* const pBase = modLoad.RCast<const uint8_t*>();
+			for (int i = 0; i < 0x600; ++i)
+			{
+				if (pBase[i] != 0xE8)
+					continue;
+				const uint8_t* const pNext = pBase + i + 5;
+				if (pNext + *reinterpret_cast<const int32_t*>(pBase + i + 1) == reinterpret_cast<const uint8_t*>(CMapLoadHelper__Init))
+				{
+					s_pWorldLoadInitRet = const_cast<uint8_t*>(pNext);
+					break;
+				}
+			}
+		}
+		if (!s_pWorldLoadInitRet)
+			Warning(eDLL_T::ENGINE, "[MAP-LOAD] world-load Init call site unresolved; leaked load counts are not recovered\n");
+
 		if (Mod_LoadCubemapArray)
 			s_mapCubemapSet = CMemory(Mod_LoadCubemapArray).Offset(0x1A0).ResolveRelativeAddress(3, 7).RCast<uint8_t*>();
 	}

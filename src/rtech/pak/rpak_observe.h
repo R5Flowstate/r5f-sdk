@@ -83,6 +83,8 @@ const char* Pak_StatusToString_S21(int status);
 void Pak_DumpGuidChain_S21(unsigned __int64 guid, const char* tag);
 void* Pak_FindInstalledHead_S21(unsigned __int64 guid);
 uintptr_t Pak_GetSlotBase_S21();
+void Pak_NoteS21PakObject(const void* pak);
+const void* Pak_S21PakForHandle(int pakHandle);
 // True while any slot holds this pak name with a non-zero status (loading, loaded or unloading).
 bool Pak_IsSlotNameLive_S21(const char* pszName);
 

@@ -10,6 +10,9 @@ bool Playlists_Parse(const char* pszPlaylist);
 void MergeModPlaylistsIntoFile(void);
 #endif // CLIENT_DLL
 KeyValues* Playlists_GetRootKV(void);
+// Changes whenever the playlist file is loaded or parsed again; a cached var
+// read is current while this and the playlist name are unchanged.
+unsigned int Playlists_GetGeneration(void);
 void Playlists_LoadOverlayCatalog(void);
 
 // Null-safe current-playlist name for BOTH products; never returns null.
@@ -21,9 +24,12 @@ const char* Playlists_GetCurrentName(void);
 //   vars { r5f_setting_<var> "<type> [args]|<label>" }
 // with type int <min> <max>, float <min> <max>, bool, or choice <a> <b> ...
 // Both engines accept an override of a declared var only when the value fits.
+// max_players, max_teams and max_team_size are settings of every playlist.
+// A declaration narrows the range; a missing or blank one uses the built-in.
 #define PLAYLIST_SETTING_PREFIX "r5f_setting_"
 
 const char* Playlists_FindVar(const char* pszPlaylist, const char* pszVar);
+const char* Playlists_GetCurrentVar(const char* pszVar);
 const char* Playlists_FindSettingDecl(const char* pszPlaylist, const char* pszVar);
 bool Playlists_ValidateSetting(const char* pszDecl, const char* pszValue, char* pszReason, size_t nReasonSize);
 bool Playlists_IsSettingDeclName(const char* pszVar);

@@ -19,6 +19,7 @@ bool TriggerCannon_GetLaunchDir(const void* pTrigger, float outDir[3]);
 bool TriggerCannon_SetEnableDoubleJump(void* pTrigger, bool bEnable);
 bool TriggerCannon_GetEnableDoubleJump(const void* pTrigger);
 bool TriggerCannon_SetLaunchAirControlParams(void* pTrigger, float flSpeed, float flAccel);
+bool TriggerCannon_GetAirControlParams(const void* pTrigger, float* pflSpeed, float* pflAccel);
 bool TriggerCannon_SetLimitedAirControl(void* pTrigger, bool bLimited);
 void TriggerCannon_OnJumpPadLaunched(void* pPlayer, void* pTrigger);
 
@@ -32,11 +33,16 @@ void TriggerCannon_CancelFlightLock(const void* pPlayer);
 // Shared with the lift/blackhole pass -- both hang off the same predicted-trigger
 // walk, so the engine pointers have exactly one owner.
 void  TriggerPass_EnterScriptCallback(void* pTrigger, void* pOther);
+// Heavy-cylinder EndTouch: drops the toucher from the trigger and the trigger from the player's touch list.
+void  TriggerPass_CylinderEndTouch(void* pTrigger, void* pOther);
 void  TriggerPass_SetGroundEntityNull(void* pPlayer);
 void  TriggerPass_SetGroundEntity(void* pPlayer, void* pGround);
 void  TriggerPass_EnsureAbsOrigin(void* pEntity);
 float TriggerPass_MovementTime(void);
 float TriggerPass_FrameTime(void);
+// Trigger launch view punch (m_punchSoftAmount / Hard / RandomBoost) and grapple release.
+void  TriggerPass_LaunchViewPunch(void* pPlayer, const void* pTrigger);
+void  TriggerPass_GrappleDetach(void* pPlayer);
 
 ///////////////////////////////////////////////////////////////////////////////
 class VTriggerCannonBridge : public IDetour

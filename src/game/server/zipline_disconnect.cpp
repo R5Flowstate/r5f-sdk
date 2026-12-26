@@ -11,7 +11,7 @@
 #include "game/shared/sdk_entity_state.h"
 #include "public/edict.h"
 
-extern CGlobalVars* gpGlobals;
+#include "game/server/game_globals.h"
 
 static ConVar bridge_zip_disc("bridge_zip_disc", "1", FCVAR_RELEASE,
 	"Latest zipline hop-regrab count. 3 successful Use grants then remount "

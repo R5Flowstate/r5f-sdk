@@ -5,8 +5,12 @@
 // Largest page/slab alignment a pak may request.
 constexpr uint32_t PAK_MAX_ALIGNMENT = 1u << 16;
 
+// One asset header, and the SF_HEAD slab those headers are packed into.
+constexpr uint32_t PAK_MAX_ASSET_HEADER = 16u * 1024u * 1024u;
+constexpr uint64_t PAK_MAX_HEAD_SLAB = 512ull * 1024ull * 1024ull;
+
 extern bool Pak_ValidateAlignments(const PakFile_s* const pak);
-extern void Pak_AlignSlabHeaders(PakFile_s* const pak, PakSlabDescriptor_s* const desc);
+extern bool Pak_AlignSlabHeaders(PakFile_s* const pak, PakSlabDescriptor_s* const desc);
 extern void Pak_AlignSlabData(PakFile_s* const pak, PakSlabDescriptor_s* const desc);
 extern void Pak_CopyPagesToSlabs(PakFile_s* const pak, PakLoadedInfo_s* const loadedInfo, PakSlabDescriptor_s* const desc);
 

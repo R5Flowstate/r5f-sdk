@@ -107,4 +107,27 @@ class VHost : public IDetour
 	virtual void Detour(const bool bAttach) const;
 };
 ///////////////////////////////////////////////////////////////////////////////
+#else // CLIENT_DLL
+// The engine's own Host_Error. Kept apart from v_Host_Error so SDK Host_Error
+// calls on the client stay log-only.
+inline int(*v_Host_ErrorEngine)(const char* fmt, ...) = nullptr;
+
+///////////////////////////////////////////////////////////////////////////////
+class VHost : public IDetour
+{
+	virtual void GetAdr(void) const
+	{
+		LogFunAdr("Host_Error", v_Host_ErrorEngine);
+	}
+	virtual void GetFun(void) const
+	{
+		Module_FindPattern(g_GameDll,
+			"48 89 4C 24 08 48 89 54 24 10 4C 89 44 24 18 4C 89 4C 24 20 53 57 48 81 EC 38 04 00 00 80 3D ?? ?? ?? ?? 00 48 8B D9 74")
+			.GetPtr(v_Host_ErrorEngine);
+	}
+	virtual void GetVar(void) const { }
+	virtual void GetCon(void) const { }
+	virtual void Detour(const bool bAttach) const;
+};
+///////////////////////////////////////////////////////////////////////////////
 #endif // !CLIENT_DLL

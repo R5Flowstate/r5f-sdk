@@ -19,6 +19,7 @@
 #include "trigger_gravity.h"
 #include "armored_leap.h"
 #include "game/shared/dt_extend.h"
+#include "script_error_guard.h"
 #include "game/shared/edict_dirty.h"
 #include "game/shared/sdk_entity_state.h"
 #include "vscript/languages/squirrel_re/include/sqvm.h"
@@ -30,7 +31,7 @@
 
 // gpGlobals is defined in the game module; declare locally -- same pattern
 // as jetdrive.cpp.
-extern CGlobalVars* gpGlobals;
+#include "game/server/game_globals.h"
 
 //-----------------------------------------------------------------------------
 // Raw layout -- movement ctx, CMoveData, player.
@@ -44,6 +45,8 @@ static constexpr ptrdiff_t UD_MV_OFF_VELOCITY = 304; // float[3]
 
 // m_freefallState -- dedi name for the field the wire renames to m_skydiveState.
 static constexpr ptrdiff_t UD_PLAYER_OFF_FREEFALLSTATE = 0x7B60; // 0 = none
+// push-away-from-top acceleration, float[3]. AirMove adds dt*this after AvoidPushaway.
+static constexpr ptrdiff_t UD_PLAYER_OFF_PUSHTOP = 0x77EC;
 
 // Phase-shift window. Server m_phaseShiftTimeStart @ 0x15B4, end @ 0x15B8. Inclusive vs movement clock.
 static constexpr uintptr_t UD_PHASESHIFT_TIMESTART_OFFSET_SERVER = 0x15B4;
@@ -106,10 +109,18 @@ static ConVar bridge_movement_gravity_gate(
 	"downward bias the client never predicts, which mismatches every tick.");
 
 static ConVar bridge_updraft_skydive_handoff(
-	"bridge_updraft_skydive_handoff", "1", FCVAR_RELEASE,
-	"Hand the end of an updraft ride to the engine's own freefall, as S21 does. "
-	"0 leaves the player in plain air movement the moment the last trigger is left, "
-	"which is mid-ride -- the lift clears the brush in about a third of a second.");
+	"bridge_updraft_skydive_handoff", "0", FCVAR_RELEASE,
+	"Start a dive at the last trigger leave when the map did not ask for one. "
+	"Off leaves that start to the map script.");
+
+static ConVar bridge_updraft_airmove_slot(
+	"bridge_updraft_airmove_slot", "1", FCVAR_RELEASE,
+	"Apply the updraft air-move block after AvoidPushawayProps (1) instead of "
+	"the launch-pass slot (0).");
+
+static ConVar bridge_updraft_categorize_airborne(
+	"bridge_updraft_categorize_airborne", "1", FCVAR_RELEASE,
+	"Force CategorizePosition airborne while the player is inside an updraft.");
 
 static ConVar bridge_updraft_anticipate_latch(
 	"bridge_updraft_anticipate_latch", "1", FCVAR_RELEASE,
@@ -133,7 +144,7 @@ static float s_flLastVzOut = 0.0f;
 static bool  s_bHaveLastVzOut = false;
 
 // Lift callback re-entrancy -- the map script starts a whole skydive.
-static bool s_bInLiftCallback = false;
+static thread_local bool s_bInLiftCallback = false;
 // One fissure_updraft probe report per level.
 static bool s_bModProbeReported = false;
 
@@ -150,6 +161,44 @@ bool UpdraftBridge_SkydiveHandoffEnabled(void)
 bool UpdraftBridge_AnticipateLatchEnabled(void)
 {
 	return bridge_updraft_anticipate_latch.GetBool();
+}
+
+bool UpdraftBridge_CategorizeAirborneEnabled(void)
+{
+	return bridge_updraft_categorize_airborne.GetBool();
+}
+
+int UpdraftBridge_DiagRate(void)
+{
+	return bridge_updraft_diag.GetInt();
+}
+
+static __int64 (*v_CGameMovement__AvoidPushawayProps)(void* pPlayer, float* pVel) = nullptr;
+
+static thread_local void* s_pAirMoveCtx = nullptr;
+static thread_local float s_flAirMoveDt = 0.0f;
+static thread_local void* s_pAirMoveCtxPrev = nullptr;
+static thread_local float s_flAirMoveDtPrev = 0.0f;
+
+void UpdraftBridge_AirMoveBegin(void* pCtx, float flFrameTime)
+{
+	s_pAirMoveCtxPrev = s_pAirMoveCtx;
+	s_flAirMoveDtPrev = s_flAirMoveDt;
+	s_pAirMoveCtx = pCtx;
+	s_flAirMoveDt = flFrameTime;
+}
+
+void UpdraftBridge_AirMoveEnd(void)
+{
+	s_pAirMoveCtx = s_pAirMoveCtxPrev;
+	s_flAirMoveDt = s_flAirMoveDtPrev;
+	s_pAirMoveCtxPrev = nullptr;
+	s_flAirMoveDtPrev = 0.0f;
+}
+
+static bool UpdraftBridge_UseAirMoveSlot(void)
+{
+	return bridge_updraft_airmove_slot.GetBool() && v_CGameMovement__AvoidPushawayProps != nullptr;
 }
 
 //-----------------------------------------------------------------------------
@@ -249,6 +298,24 @@ static UpdraftWireSlot* UpdraftWire_FindSlot(uint64_t key)
 	return nullptr;
 }
 
+static void UpdraftWire_OnEntityDestroy(SDKEntityHandle h, void* /*pEnt*/, ESide /*side*/, void* /*userData*/)
+{
+	if (!h.IsValid())
+		return;
+
+	UpdraftWireSlot* const slot = UpdraftWire_FindSlot(UpdraftWire_PackHandle(h));
+	if (!slot)
+		return;
+
+	InterlockedIncrement(&slot->seq);
+	slot->handleKey = 0;
+	InterlockedIncrement(&slot->seq);
+	InterlockedDecrement(&s_updraftWireUsed);
+}
+
+static EntityDestroySubscription* const s_updraftWireDestroySub =
+	SDKEntityState_SubscribeDestroy(&UpdraftWire_OnEntityDestroy, nullptr, ESide::Server);
+
 static void UpdraftWire_Publish(void* pPlayer, const UpdraftState& s)
 {
 	const uint64_t key = UpdraftWire_PackHandle(SDKEntityState_GetHandle(pPlayer));
@@ -266,13 +333,10 @@ static void UpdraftWire_Publish(void* pPlayer, const UpdraftState& s)
 				break;
 			}
 		}
-		if (slot)
-			InterlockedIncrement(&s_updraftWireUsed);
-		else
-		{
-			const LONG idx = (InterlockedIncrement(&s_updraftWireCursor) - 1) & 63;
-			slot = &s_updraftWireSlots[idx];
-		}
+		if (!slot)
+			return;
+
+		InterlockedIncrement(&s_updraftWireUsed);
 		slot->handleKey = 0;
 	}
 
@@ -341,6 +405,7 @@ bool UpdraftBridge_GetWire(const void* pPlayer, UpdraftState* pOut)
 
 void UpdraftBridge_Wire_LevelShutdown(void)
 {
+	(void)s_updraftWireDestroySub;
 	InterlockedExchange(&s_updraftWireUsed, 0);
 	memset(s_updraftWireSlots, 0, sizeof(s_updraftWireSlots));
 	InterlockedExchange(&s_updraftWireCursor, 0);
@@ -360,9 +425,6 @@ void UpdraftBridge_Wire_LevelShutdown(void)
 //-----------------------------------------------------------------------------
 void UpdraftBridge_InstallEntityFactory(void)
 {
-	if (!bridge_updraft_entity.GetBool())
-		return;
-
 	if (!v_EntityFactoryDictionary)
 	{
 		static bool s_bWarned = false;
@@ -414,6 +476,23 @@ void UpdraftBridge_InstallEntityFactory(void)
 		}
 		return;
 	}
+
+	// Combat range dummy spawn points: a class the S3 dedi lacks, so every one was
+	// dropped at map load. A spectre spawn point is the same keyvalue-only point.
+	if (!pfnFind(pDict, "info_spawnpoint_combatrange_target"))
+	{
+		void* const pSpawnFactory = pfnFind(pDict, "info_spawnpoint_spectre");
+		if (pSpawnFactory)
+		{
+			pfnInstall(pDict, pSpawnFactory, "info_spawnpoint_combatrange_target", "CSpawnPoint");
+			Msg(eDLL_T::SERVER, "[ENTFACTORY] installed info_spawnpoint_combatrange_target -> info_spawnpoint_spectre\n");
+		}
+		else
+			Warning(eDLL_T::SERVER, "[ENTFACTORY] info_spawnpoint_spectre factory not found -- combat range dummies have no spawn points\n");
+	}
+
+	if (!bridge_updraft_entity.GetBool())
+		return;
 
 	// Already installed -- process-lifetime dictionary entry.
 	if (pfnFind(pDict, "trigger_updraft"))
@@ -507,7 +586,12 @@ static void UpdraftBridge_FireTouchCallback(const char* pszName,
 	ScriptVariant_t args[2];
 	args[0] = hTrigger;
 	args[1] = hPlayer;
-	g_pServerScript->ExecuteFunction(hFunc, args, 2, nullptr, nullptr);
+	ScriptErrorGuard_s guard;
+	ScriptErrorGuard_Begin(guard);
+	const bool bStatusError = g_pServerScript->ExecuteFunction(hFunc, args, 2, nullptr, nullptr) == SCRIPT_ERROR;
+	const bool bPendingCleared = ScriptErrorGuard_End(guard);
+	if (bStatusError || bPendingCleared)
+		Warning(eDLL_T::SERVER, "[UPDRAFT] %s SCRIPT_ERROR\n", pszName ? pszName : "?");
 }
 
 // CodeCallback_OnPlayerUpdraftLift(player) -- one argument. Map scripts start
@@ -552,8 +636,13 @@ static void UpdraftBridge_FireLiftCallback(void* pPlayer)
 	s_bInLiftCallback = true;
 	ScriptVariant_t args[1];
 	args[0] = hPlayer;
-	g_pServerScript->ExecuteFunction(hFunc, args, 1, nullptr, nullptr);
+	ScriptErrorGuard_s guard;
+	ScriptErrorGuard_Begin(guard);
+	const bool bStatusError = g_pServerScript->ExecuteFunction(hFunc, args, 1, nullptr, nullptr) == SCRIPT_ERROR;
+	const bool bPendingCleared = ScriptErrorGuard_End(guard);
 	s_bInLiftCallback = false;
+	if (bStatusError || bPendingCleared)
+		Warning(eDLL_T::SERVER, "[UPDRAFT] CodeCallback_OnPlayerUpdraftLift SCRIPT_ERROR\n");
 }
 
 void UpdraftBridge_OnTriggerStartTouch(void* pTrigger, void* pOther)
@@ -718,6 +807,11 @@ bool UpdraftBridge_EnterUpdraft(void* pPlayer, const float params[6])
 		Warning(eDLL_T::SERVER, "[UPDRAFT] EnterUpdraft rejected null player/params\n");
 		return false;
 	}
+	if (!UpdraftBridge_IsPlayer(pPlayer))
+	{
+		Warning(eDLL_T::SERVER, "[UPDRAFT] EnterUpdraft rejected non-player\n");
+		return false;
+	}
 
 	// Script-callable, so every parameter is attacker-controlled. The engine only
 	// range-checks the last three; a NaN passes `< 0` and would reach the
@@ -833,10 +927,8 @@ static void UpdraftBridge_BeginSkydiveHandoff(void* pPlayer, UpdraftState& s)
 		return;
 	}
 
-	// The landing pose is the phase an updraft exit is supposed to leave the player
-	// in, and the anticipation predicate is disabled for the whole of an updraft
-	// dive -- so it is forced here and held by the latch, never re-derived.
-	SkydiveBridge_BeginFreefallAnticipate(pPlayer);
+	if (s.m_bFissureUpdraftMod)
+		SkydiveBridge_BeginFreefallAnticipate(pPlayer);
 
 	if (bridge_updraft_diag.GetInt() > 0 && s_nDiagCount < UD_DIAG_CAP)
 	{
@@ -853,6 +945,11 @@ bool UpdraftBridge_LeaveUpdraft(void* pPlayer)
 	if (!pPlayer)
 	{
 		Warning(eDLL_T::SERVER, "[UPDRAFT] LeaveUpdraft rejected null player\n");
+		return false;
+	}
+	if (!UpdraftBridge_IsPlayer(pPlayer))
+	{
+		Warning(eDLL_T::SERVER, "[UPDRAFT] LeaveUpdraft rejected non-player\n");
 		return false;
 	}
 
@@ -894,7 +991,6 @@ bool UpdraftBridge_LeaveUpdraft(void* pPlayer)
 	return true;
 }
 
-// The engine's Player_EndSkydive resets these; called from the EndFreefall hook.
 void UpdraftBridge_OnFreefallEnded(void* pPlayer)
 {
 	UpdraftState* const pState = s_updraftMap.Find(pPlayer);
@@ -903,9 +999,7 @@ void UpdraftBridge_OnFreefallEnded(void* pPlayer)
 
 	bool bChanged = false;
 
-	// Guarding on SKYDIVE keeps an unrelated dive ending while the player is
-	// riding a different updraft from cancelling that ride.
-	if (pState->m_updraftStage == UPDRAFT_STAGE_SKYDIVE)
+	if (pState->m_updraftStage != UPDRAFT_STAGE_FALLING)
 	{
 		pState->m_updraftStage = UPDRAFT_STAGE_FALLING;
 		bChanged = true;
@@ -914,12 +1008,6 @@ void UpdraftBridge_OnFreefallEnded(void* pPlayer)
 	if (pState->m_updraftSlowTime != 0.0f)
 	{
 		pState->m_updraftSlowTime = 0.0f;
-		bChanged = true;
-	}
-
-	if (pState->m_skydiveFromUpdraft != 0)
-	{
-		pState->m_skydiveFromUpdraft = 0;
 		bChanged = true;
 	}
 
@@ -953,6 +1041,30 @@ bool UpdraftBridge_GetLiftParams(const void* pPlayer, float* pflSpeed, float* pf
 	return true;
 }
 
+void UpdraftBridge_SetSkydiveFromUpdraft(void* pPlayer, bool bFromUpdraft)
+{
+	if (!pPlayer)
+		return;
+
+	if (!bFromUpdraft)
+	{
+		UpdraftState* const pState = s_updraftMap.Find(pPlayer);
+		if (!pState || pState->m_skydiveFromUpdraft == 0)
+			return;
+
+		pState->m_skydiveFromUpdraft = 0;
+		UpdraftBridge_Mirror(pPlayer, *pState);
+		return;
+	}
+
+	UpdraftState& s = s_updraftMap[pPlayer];
+	if (s.m_skydiveFromUpdraft == 1)
+		return;
+
+	s.m_skydiveFromUpdraft = 1;
+	UpdraftBridge_Mirror(pPlayer, s);
+}
+
 void UpdraftBridge_OnSkydiveStartedFromUpdraft(void* pPlayer)
 {
 	if (!pPlayer)
@@ -961,14 +1073,6 @@ void UpdraftBridge_OnSkydiveStartedFromUpdraft(void* pPlayer)
 	UpdraftState& s = s_updraftMap[pPlayer];
 	bool bChanged = false;
 
-	// Stage stays LIFTING until the last EndTouch.
-	if (s.m_skydiveFromUpdraft != 1)
-	{
-		s.m_skydiveFromUpdraft = 1;
-		bChanged = true;
-	}
-
-	// Probe once per dive -- the accessor warns on an undefined mod name.
 	const int nMod = SkydiveBridge_IsClassModActive(pPlayer, "fissure_updraft") ? 1 : 0;
 	if (s.m_bFissureUpdraftMod != nMod)
 	{
@@ -1067,6 +1171,8 @@ bool UpdraftBridge_IsSkydiveFromUpdraft(const void* pPlayer)
 {
 	if (!pPlayer)
 		return false;
+	if (!UpdraftBridge_IsPlayer(const_cast<void*>(pPlayer)))
+		return false;
 
 	const UpdraftState* const pState = s_updraftMap.Find(pPlayer);
 	if (!pState || !pState->m_skydiveFromUpdraft)
@@ -1098,84 +1204,54 @@ bool UpdraftBridge_IsSkydivingOutUpdraftTrigger(const void* pPlayer)
 }
 
 //-----------------------------------------------------------------------------
-// Per-tick pass -- stage machine. LIFTING integrates off the working velocity
-// with half-gravity gated. SKYDIVE is owned by freefall; stage clears on end.
+// Stage machine on a working velocity. SKYDIVE is a no-op.
 //-----------------------------------------------------------------------------
-void UpdraftBridge_ApplyPass(void* pCtx)
+static bool UpdraftBridge_RunStageBlock(void* pPlayer, UpdraftState& s,
+	float* pVel, const float* pOrigin, void* pMoveData, float dt, bool bResyncOrigin)
 {
-	if (!pCtx)
-		return;
+	if (!pPlayer || !pVel || !pOrigin)
+		return false;
+	if (dt <= 0.0f || !std::isfinite(dt))
+		return false;
+	if (!std::isfinite(pVel[0]) || !std::isfinite(pVel[1]) || !std::isfinite(pVel[2]))
+		return false;
+	if (!std::isfinite(pOrigin[0]) || !std::isfinite(pOrigin[1]) || !std::isfinite(pOrigin[2]))
+		return false;
 
-	void* const pPlayer = *reinterpret_cast<void**>(
-		static_cast<uint8_t*>(pCtx) + UD_CTX_OFF_PLAYER);
-	void* const pMoveData = *reinterpret_cast<void**>(
-		static_cast<uint8_t*>(pCtx) + UD_CTX_OFF_MOVEDATA);
-	if (!pPlayer || !pMoveData)
-		return;
+	if (s.m_updraftStage == UPDRAFT_STAGE_SKYDIVE)
+		return true;
 
-	UpdraftState* const pState = s_updraftMap.Find(pPlayer);
-	if (!pState)
-		return;
+	if (s.m_updraftCount <= 0)
+		return false;
 
-	// Skydive owns the player here; the pass has nothing to apply -- the
-	// engine's air move does nothing for this stage either.
-	if (pState->m_updraftStage == UPDRAFT_STAGE_SKYDIVE)
-		return;
-
-	// Inside a trigger, or still in a residual LIFTING stage after a leave that
-	// did not hand off (e.g. phase-shifted and parented).
-	if (pState->m_updraftCount <= 0
-		&& pState->m_updraftStage == UPDRAFT_STAGE_FALLING)
-		return;
-
-	// Drop ground entity while count > 0 (walk would zero the lift vz).
-	if (pState->m_updraftCount > 0)
-		TriggerPass_SetGroundEntityNull(pPlayer);
-
-	UpdraftState& s = *pState;
-
-	// Alive players that are phase-shifted AND parented skip entirely.
 	if (reinterpret_cast<CBaseEntity*>(pPlayer)->Diag_LifeState() == 0
 		&& UpdraftBridge_IsPhaseShiftedAndParented(pPlayer))
-		return;
+		return false;
 
 	if (JetDrive_IsActive(reinterpret_cast<CPlayer*>(pPlayer)))
-		return;
-
-	float* const pVel = reinterpret_cast<float*>(
-		static_cast<uint8_t*>(pMoveData) + UD_MV_OFF_VELOCITY);
-	const float* const pOrigin = reinterpret_cast<const float*>(
-		static_cast<const uint8_t*>(pMoveData) + UD_MV_OFF_ORIGIN);
+		return false;
 
 	float vx = pVel[0];
 	float vy = pVel[1];
 	float vz = pVel[2];
 	const float vzIn = vz;
-	const float dt = TriggerPass_FrameTime();
-	if (dt <= 0.0f)
-		return;
 
 	bool bDirty = false;
 	bool bFireLiftCallback = false;
+	const float originZ = pOrigin[2];
 
-	if (s.m_updraftStage == UPDRAFT_STAGE_FALLING && s.m_updraftCount > 0)
+	if (s.m_updraftStage == UPDRAFT_STAGE_FALLING)
 	{
-		const float originZ = pOrigin[2];
 		const float activationZ = s.m_updraftLiftActivationHeight;
 
 		if (vz < -1.0f)
 		{
-			// Floor at 1.0 so the divide cannot blow up as we cross the plane.
 			const float distanceToActivationHeight = fmaxf(1.0f, originZ - activationZ);
 			const float timeToActivationHeight = distanceToActivationHeight / -vz;
 			const float verticalDeceleration = (-1.0f - vz) / timeToActivationHeight;
 
-			// Target exactly -1 u/s; fminf keeps the brake from overshooting up.
 			vz = fminf(-1.0f, vz + verticalDeceleration * dt);
 
-			// Bleed horizontal speed down to the standing pose speed over the
-			// same window the vertical brake uses. Zero means the settings
-			// block is not readable yet -- skip rather than bleed toward 0.
 			const float target = UpdraftBridge_GetPoseSpeedNormal(pPlayer);
 			const float h2 = vx * vx + vy * vy;
 			if (target > 0.0f && h2 > target * target)
@@ -1205,13 +1281,15 @@ void UpdraftBridge_ApplyPass(void* pCtx)
 			}
 		}
 	}
-	else if (s.m_updraftStage == UPDRAFT_STAGE_LIFTING && s.m_updraftCount > 0)
+	else if (s.m_updraftStage == UPDRAFT_STAGE_LIFTING)
 	{
-		// Integrate working vz with gravity gated; one-sided vs liftSpeed.
 		const float liftSpeed = s.m_updraftLiftSpeed;
 		if (liftSpeed > vz)
 			vz = fminf(liftSpeed, vz + dt * s.m_updraftLiftAcceleration);
 	}
+
+	if (!std::isfinite(vx) || !std::isfinite(vy) || !std::isfinite(vz))
+		return false;
 
 	pVel[0] = vx;
 	pVel[1] = vy;
@@ -1221,8 +1299,6 @@ void UpdraftBridge_ApplyPass(void* pCtx)
 	const bool bActive = (s.m_updraftCount > 0
 		|| s.m_updraftStage != UPDRAFT_STAGE_FALLING);
 
-	// carry: this tick's vzIn minus last tick's vzOut. With the gravity gate
-	// on, LIFTING carry should sit near zero instead of a steady ~-6.
 	const float flCarry = (s_bHaveLastVzOut && bActive) ? (vzIn - s_flLastVzOut) : 0.0f;
 	s_flLastVzOut = vz;
 	s_bHaveLastVzOut = bActive;
@@ -1240,9 +1316,142 @@ void UpdraftBridge_ApplyPass(void* pCtx)
 	if (bDirty)
 		UpdraftBridge_Mirror(pPlayer, s);
 
-	// After velocity write-back and mirror -- the callback starts a whole skydive.
 	if (bFireLiftCallback && bridge_updraft_lift_callback.GetBool())
 		UpdraftBridge_FireLiftCallback(pPlayer);
+
+	if (bResyncOrigin && pMoveData && bFireLiftCallback)
+	{
+		TriggerPass_EnsureAbsOrigin(pPlayer);
+		const Vector3D& abs = reinterpret_cast<CBaseEntity*>(pPlayer)->Diag_AbsOrigin();
+		if (std::isfinite(abs.x) && std::isfinite(abs.y) && std::isfinite(abs.z))
+		{
+			float* const pMvOrigin = reinterpret_cast<float*>(
+				static_cast<uint8_t*>(pMoveData) + UD_MV_OFF_ORIGIN);
+			pMvOrigin[0] = abs.x;
+			pMvOrigin[1] = abs.y;
+			pMvOrigin[2] = abs.z;
+		}
+	}
+
+	return true;
+}
+
+void UpdraftBridge_ApplyPass(void* pCtx)
+{
+	if (!pCtx || UpdraftBridge_UseAirMoveSlot())
+		return;
+
+	void* const pPlayer = *reinterpret_cast<void**>(
+		static_cast<uint8_t*>(pCtx) + UD_CTX_OFF_PLAYER);
+	void* const pMoveData = *reinterpret_cast<void**>(
+		static_cast<uint8_t*>(pCtx) + UD_CTX_OFF_MOVEDATA);
+	if (!pPlayer || !pMoveData)
+		return;
+
+	UpdraftState* const pState = s_updraftMap.Find(pPlayer);
+	if (!pState)
+		return;
+
+	if (pState->m_updraftStage == UPDRAFT_STAGE_SKYDIVE)
+		return;
+
+	if (pState->m_updraftCount <= 0
+		&& pState->m_updraftStage == UPDRAFT_STAGE_FALLING)
+		return;
+
+	if (pState->m_updraftCount > 0 && !bridge_updraft_categorize_airborne.GetBool())
+		TriggerPass_SetGroundEntityNull(pPlayer);
+
+	float* const pVel = reinterpret_cast<float*>(
+		static_cast<uint8_t*>(pMoveData) + UD_MV_OFF_VELOCITY);
+	const float* const pOrigin = reinterpret_cast<const float*>(
+		static_cast<const uint8_t*>(pMoveData) + UD_MV_OFF_ORIGIN);
+
+	UpdraftBridge_RunStageBlock(pPlayer, *pState, pVel, pOrigin, pMoveData,
+		TriggerPass_FrameTime(), false);
+}
+
+static void UpdraftBridge_ApplyAirMove(void* pCtx, void* pPlayer, float* pVel, float dt)
+{
+	if (!UpdraftBridge_UseAirMoveSlot())
+		return;
+	if (!pCtx || !pPlayer || !pVel)
+		return;
+	if (dt <= 0.0f || !std::isfinite(dt))
+		return;
+	if (!std::isfinite(pVel[0]) || !std::isfinite(pVel[1]) || !std::isfinite(pVel[2]))
+		return;
+
+	UpdraftState* const pState = s_updraftMap.Find(pPlayer);
+	if (!pState || pState->m_updraftCount <= 0)
+		return;
+
+	void* const pMoveData = *reinterpret_cast<void**>(
+		static_cast<uint8_t*>(pCtx) + UD_CTX_OFF_MOVEDATA);
+	if (!pMoveData)
+		return;
+
+	const float* const pOrigin = reinterpret_cast<const float*>(
+		static_cast<const uint8_t*>(pMoveData) + UD_MV_OFF_ORIGIN);
+	const float* const pPushTop = reinterpret_cast<const float*>(
+		static_cast<const uint8_t*>(pPlayer) + UD_PLAYER_OFF_PUSHTOP);
+	if (!std::isfinite(pPushTop[0]) || !std::isfinite(pPushTop[1]) || !std::isfinite(pPushTop[2]))
+		return;
+
+	const float p[3] = { dt * pPushTop[0], dt * pPushTop[1], dt * pPushTop[2] };
+	if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2]))
+		return;
+
+	float w[3] = { pVel[0] + p[0], pVel[1] + p[1], pVel[2] + p[2] };
+	if (!std::isfinite(w[0]) || !std::isfinite(w[1]) || !std::isfinite(w[2]))
+		return;
+
+	if (!UpdraftBridge_RunStageBlock(pPlayer, *pState, w, pOrigin, pMoveData, dt, true))
+		return;
+
+	const float out0 = w[0] - p[0];
+	const float out1 = w[1] - p[1];
+	const float out2 = w[2] - p[2];
+	if (!std::isfinite(out0) || !std::isfinite(out1) || !std::isfinite(out2))
+		return;
+
+	pVel[0] = out0;
+	pVel[1] = out1;
+	pVel[2] = out2;
+
+	static int s_nAirMoveDiag = 0;
+	const int nEvery = bridge_updraft_diag.GetInt();
+	if (nEvery > 0)
+	{
+		++s_nAirMoveDiag;
+		if (s_nAirMoveDiag <= UD_DIAG_CAP || (s_nAirMoveDiag % nEvery) == 0)
+			Warning(eDLL_T::SERVER,
+				"[UPDRAFT-AIRMOVE] player=%p dt=%.4f w=(%.1f, %.1f, %.1f) count=%d stage=%d\n",
+				pPlayer, dt, w[0], w[1], w[2], pState->m_updraftCount, pState->m_updraftStage);
+	}
+}
+
+static __int64 Hook_CGameMovement_AvoidPushawayProps(void* pPlayer, float* pVel)
+{
+	static bool s_bFirstCall = false;
+	if (!s_bFirstCall)
+	{
+		s_bFirstCall = true;
+		Msg(eDLL_T::SERVER, "[UPDRAFT-AIRMOVE] first call player=%p vel=%p\n", pPlayer, pVel);
+	}
+
+	const __int64 nResult = v_CGameMovement__AvoidPushawayProps
+		? v_CGameMovement__AvoidPushawayProps(pPlayer, pVel) : 0;
+
+	if (s_pAirMoveCtx && pPlayer && pVel)
+	{
+		void* const pCtxPlayer = *reinterpret_cast<void**>(
+			static_cast<uint8_t*>(s_pAirMoveCtx) + UD_CTX_OFF_PLAYER);
+		if (pCtxPlayer == pPlayer)
+			UpdraftBridge_ApplyAirMove(s_pAirMoveCtx, pPlayer, pVel, s_flAirMoveDt);
+	}
+
+	return nResult;
 }
 
 //-----------------------------------------------------------------------------
@@ -1291,6 +1500,12 @@ static SQRESULT Script_Skydive_IsFromUpdraft(HSQUIRRELVM v)
 	void* pEntity = nullptr;
 	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pEntity)) || !pEntity)
 		return SQ_ERROR;
+	if (!UpdraftBridge_IsPlayer(pEntity))
+	{
+		Warning(eDLL_T::SERVER, "[UPDRAFT] Skydive_IsFromUpdraft rejected non-player\n");
+		sq_pushbool(v, SQFalse);
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	}
 
 	sq_pushbool(v, UpdraftBridge_IsSkydiveFromUpdraft(pEntity));
 	SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
@@ -1351,6 +1566,7 @@ void VTriggerUpdraftBridge::GetAdr(void) const
 	LogFunAdr("UpdraftBridge_LeaveUpdraft", reinterpret_cast<void*>(&UpdraftBridge_LeaveUpdraft));
 	LogFunAdr("CPlayer::GetPoseSpeed_Normal", reinterpret_cast<void*>(v_CPlayer__GetPoseSpeed_Normal));
 	LogFunAdr("ApplyHalfGravity", reinterpret_cast<void*>(v_ApplyHalfGravity));
+	LogFunAdr("CGameMovement::AvoidPushawayProps", reinterpret_cast<void*>(v_CGameMovement__AvoidPushawayProps));
 	LogFunAdr("EntityFactoryDictionary", reinterpret_cast<void*>(v_EntityFactoryDictionary));
 	LogVarAdr("g_pTriggerMultipleFactory", g_pTriggerMultipleFactory);
 }
@@ -1420,11 +1636,27 @@ void VTriggerUpdraftBridge::GetFun(void) const
 		Warning(eDLL_T::SERVER,
 			"[UPDRAFT] CTriggerMultiple factory pointer unresolved -- "
 			"will try live FindFactory(\"trigger_multiple\") at install time\n");
+
+	Module_FindPattern(g_GameDll,
+		"41 56 41 57 B8 28 11 00 00 E8 ?? ?? ?? ?? 48 2B E0 48 8B 05 ?? ?? ?? ?? 4C 8B F2 "
+		"44 0F 29 A4 24 A0 10 00 00 4C 8B F9 44 0F 29 AC 24 90 10 00 00 45 0F 57 ED "
+		"F3 44 0F 10 60 68 48 8B 05 ?? ?? ?? ?? 44 0F 2F 68 68 0F 83 ?? ?? ?? ?? "
+		"48 89 9C 24 40 11 00 00 48 8D 54 24 70 48 89 BC 24 20 11 00 00 41 0F 28 DC "
+		"41 B8 00 02 00 00 4C 89 A4 24 18 11 00 00 E8 ?? ?? ?? ?? 48 8D 54 24 40 "
+		"48 63 F8 49 8B CF E8 ?? ?? ?? ?? 49 8B 9F 08 5F 00 00")
+		.GetPtr(v_CGameMovement__AvoidPushawayProps);
+
+	if (!v_CGameMovement__AvoidPushawayProps)
+		Warning(eDLL_T::SERVER,
+			"[UPDRAFT] CGameMovement::AvoidPushawayProps pattern unresolved -- "
+			"the air-move slot is off and the launch-pass slot stays in use\n");
 }
 
 void VTriggerUpdraftBridge::Detour(const bool bAttach) const
 {
 	if (v_ApplyHalfGravity)
 		DetourSetup(&v_ApplyHalfGravity, &Hook_ApplyHalfGravity, bAttach);
+	if (v_CGameMovement__AvoidPushawayProps)
+		DetourSetup(&v_CGameMovement__AvoidPushawayProps, &Hook_CGameMovement_AvoidPushawayProps, bAttach);
 }
 

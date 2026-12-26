@@ -254,6 +254,7 @@ public:
 		m_nScriptExecQuotaCount = NULL;
 		m_flMovementTimeForUserCmdProcessingRemaining = 0.0f;
 		m_bInitialConVarsSet = false;
+		m_nUserInfoKeysAdded = 0;
 
 		m_bIsCommsBanned = false;
 		m_bHasBeenPromptedAboutBanFromSpeaking = false;
@@ -308,6 +309,7 @@ private:
 	float m_flMovementTimeForUserCmdProcessingRemaining;
 
 	bool m_bInitialConVarsSet; // Whether or not the initial ConVar KV's are set
+	int m_nUserInfoKeysAdded; // ConVar keys this client created
 
 	bool m_bIsCommsBanned;
 	bool m_bHasBeenPromptedAboutBanFromSpeaking;
@@ -632,6 +634,8 @@ public:
 		m_nBridgeRelSeenMask = 0;
 		m_flMovementTimeForUserCmdProcessingRemaining = 0.0f;
 		m_bInitialConVarsSet = false;
+		m_nUserInfoKeysAdded = 0;
+		m_bCmdqShedCapable = false;
 
 		m_bIsCommsBanned = false;
 		m_bHasBeenPromptedAboutBanFromSpeaking = false;
@@ -662,6 +666,9 @@ public: // Inlines
 
 	void InitializeMovementTimeForUserCmdProcessing(const int numUserCmdProcessTicksMax, const float tickInterval);
 	float ConsumeMovementTimeForUserCmdProcessing(const float flTimeNeeded);
+
+	inline void SetCmdqShedCapable(const bool bCapable) { m_bCmdqShedCapable = bCapable; }
+	inline bool IsCmdqShedCapable(void) const { return m_bCmdqShedCapable; }
 
 	void SetClientIsCommsBanned(bool bBanned) { m_bIsCommsBanned = bBanned; }
 	bool IsClientCommsBanned() const { return m_bIsCommsBanned; }
@@ -716,6 +723,8 @@ private:
 	float m_flMovementTimeForUserCmdProcessingRemaining;
 
 	bool m_bInitialConVarsSet; // Whether or not the initial ConVar KV's are set
+	int m_nUserInfoKeysAdded; // ConVar keys this client created
+	bool m_bCmdqShedCapable;   // pays CMDQ_SHED_MAGIC requests (engine/shared/cmdq_shed.h)
 
 	bool m_bIsCommsBanned;
 	bool m_bHasBeenPromptedAboutBanFromSpeaking;
@@ -744,6 +753,14 @@ inline bool(*CClient__ProcessStringCmd)(CClient* pClient, NET_StringCmd* pMsg);
 inline bool(*CClient__ProcessSetConVar)(CClient* pClient, NET_SetConVar* pMsg);
 inline bool(*CClient__ProcessVoiceData)(CClient* pClient, CLC_VoiceData* pMsg);
 inline bool(*CClient__ProcessDurangoVoiceData)(CClient* pClient, CLC_DurangoVoiceData* pMsg);
+inline void(*CClient__SetName)(CClient* pClient, const char* pszName);
+
+// Remapped loopback duplicate. Slot + platform id, never a raw client pointer.
+void LoopbackName_Arm(PlatformUserId_t nUserId, int nSuffix);
+void LoopbackName_Bind(CClient* pClient, PlatformUserId_t nUserId, int nSuffix);
+void LoopbackName_LevelShutdown(void);
+void LoopbackName_Format(const char* pszIn, int nSuffix, char* pszOut, size_t nOut);
+bool LoopbackName_Apply(CClient* pClient, const char* pszIn, char* pszOut, size_t nOut);
 
 ///////////////////////////////////////////////////////////////////////////////
 class VClient : public IDetour
@@ -763,6 +780,7 @@ class VClient : public IDetour
 		LogFunAdr("CClient::ProcessSetConVar", CClient__ProcessSetConVar);
 		LogFunAdr("CClient::ProcessVoiceData", CClient__ProcessVoiceData);
 		LogFunAdr("CClient::ProcessDurangoVoiceData", CClient__ProcessDurangoVoiceData);
+		LogFunAdr("CClient::SetName", CClient__SetName);
 	}
 	virtual void GetFun(void) const
 	{
@@ -780,6 +798,9 @@ class VClient : public IDetour
 		Module_FindPattern(g_GameDll, "48 8B C4 48 89 58 10 48 89 70 18 57 48 81 EC ?? ?? ?? ?? 0F 29 70 E8 8B F2").GetPtr(CClient__SetSignonState);
 		Module_FindPattern(g_GameDll, "48 89 5C 24 ?? 57 B8 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 2B E0 44 8B 42 20").GetPtr(CClient__ProcessVoiceData);
 		Module_FindPattern(g_GameDll, "40 53 57 B8 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 2B E0 44 8B 42 20").GetPtr(CClient__ProcessDurangoVoiceData);
+		Module_FindPattern(g_GameDll, "40 55 57 48 81 EC ?? ?? ?? ?? 80 79 16 00 48 8D 79 16 48 8B E9").GetPtr(CClient__SetName);
+		if (!CClient__SetName)
+			Warning(eDLL_T::SERVER, "[CLIENT-NAME] CClient::SetName pattern unresolved -- names not length-capped\n");
 	}
 	virtual void GetVar(void) const { }
 	virtual void GetCon(void) const { }

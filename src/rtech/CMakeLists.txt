@@ -70,8 +70,8 @@ macro( add_rtech_game_lib LIB_NAME )
 		"pak/pak_census.h"
 		"pak/ui_image_skip.cpp"
 		"pak/ui_image_skip.h"
-		"pak/mapedit_paks_cl.cpp"
-		"pak/mapedit_paks_cl.h"
+		"../slop/mapedit/client/mapedit_paks_cl.cpp"
+		"../slop/mapedit/client/mapedit_paks_cl.h"
 		"pak/pak_relink_guard.cpp"
 		"pak/pak_relink_guard.h"
 	)
@@ -201,6 +201,8 @@ start_sources()
 add_sources( SOURCE_GROUP "Source"
 	"rui/rui.cpp"
 	"rui/rui.h"
+	"rui/rui_stretch.cpp"
+	"rui/rui_stretch.h"
 )
 
 end_sources()

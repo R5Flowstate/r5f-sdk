@@ -194,7 +194,6 @@ static ConVar bridge_cmdtick_pack("bridge_cmdtick_pack", "1", FCVAR_RELEASE,
 	"carries. 0 = off.");
 static ConVar bridge_cmdtick_log("bridge_cmdtick_log", "0", FCVAR_DEVELOPMENTONLY,
 	"[CMDTICK] Log every 256th svc_ServerTick stamp (0 = off).");
-static std::atomic<int> s_prevWriteExec[MAX_PLAYERS] = {};
 
 //-----------------------------------------------------------------------------
 // Purpose: Writes network string table delta's to snapshot buffer
@@ -233,20 +232,16 @@ void CNetworkStringTableContainer::WriteUpdateMessage(CNetworkStringTableContain
 						nExecUsed = 1;
 					}
 
-					if (bridge_cmdtick_pack.GetBool() && nSlot < 128)
+					// The send may encode beside the next frame's start; stamp the commands
+					// the pack captured, not whatever has executed since.
+					if (bridge_cmdtick_pack.GetBool())
 					{
-						const int execNow = g_bridgeLastExecCmdNumber[nSlot].load(std::memory_order_relaxed);
-						if (!Bridge_SnapSyncSendActive())
+						const int packExec = SnapshotSend_PackExecCmd(nSlot);
+						if (packExec > 0 && packExec <= real && real - packExec < 128)
 						{
-							const int packExec = s_prevWriteExec[nSlot].load(std::memory_order_relaxed);
-							if (packExec > 0 && packExec <= real && real - packExec < 128)
-							{
-								cmdTick = packExec;
-								nExecUsed = 5;
-							}
+							cmdTick = packExec;
+							nExecUsed = 5;
 						}
-						if (execNow > 0)
-							s_prevWriteExec[nSlot].store(execNow, std::memory_order_relaxed);
 					}
 				}
 			}

@@ -16,6 +16,8 @@
 #include "game/server/ai_networkmanager.h"
 #include "game/server/ai_navmesh.h"
 #include <public/worldsize.h>
+#include <memory>
+#include <new>
 
 constexpr int AINET_SCRIPT_VERSION_NUMBER = 21;
 constexpr int AINET_VERSION_NUMBER        = 57;
@@ -24,7 +26,64 @@ constexpr const char* AINETWORK_EXT       = ".ain";
 constexpr const char* AINETWORK_PATH      = "maps/graphs/";
 
 
+// DEFAULT_WRITE_PATH is only registered by the stock load path; a rebuild leaves it unset,
+// so graph files and the navmesh (install root maps/) resolve through the game trees as well.
+static const char* const s_apszGraphPathIds[] = { "DEFAULT_WRITE_PATH", "MAIN", "GAME", "PLATFORM" };
+
+static FileHandle_t AINet_OpenRead(const char* pszPath)
+{
+	for (const char* pszId : s_apszGraphPathIds)
+		if (FileHandle_t h = FileSystem()->Open(pszPath, "rb", pszId))
+			return h;
+	return nullptr;
+}
+
+static FileHandle_t AINet_OpenWrite(const char* pszPath, const char** ppszIdOut)
+{
+	for (const char* pszId : s_apszGraphPathIds)
+	{
+		FileSystem()->CreateDirHierarchy(AINETWORK_PATH, pszId);
+		if (FileHandle_t h = FileSystem()->Open(pszPath, "wb", pszId))
+		{
+			*ppszIdOut = pszId;
+			return h;
+		}
+	}
+	return nullptr;
+}
+
 static ConVar ai_ainDumpOnLoad("ai_ainDumpOnLoad", "0", FCVAR_DEVELOPMENTONLY, "Dumps AIN data from node graphs loaded from the disk on load");
+
+static constexpr ssize_t kNavMeshCrcMaxBytes = 64 * 1024 * 1024;
+
+static bool NavMesh_CrcFile(FileHandle_t hFile, uint32_t* pCrc)
+{
+	if (!hFile || !pCrc)
+		return false;
+
+	const ssize_t nLen = FileSystem()->Size(hFile);
+	if (nLen <= 0 || nLen > kNavMeshCrcMaxBytes)
+	{
+		Warning(eDLL_T::SERVER, "%s - NavMesh size %zd is outside 1..%zd, CRC skipped\n",
+			__FUNCTION__, nLen, kNavMeshCrcMaxBytes);
+		FileSystem()->Close(hFile);
+		return false;
+	}
+
+	std::unique_ptr<uint8_t[]> pBuf(new (std::nothrow) uint8_t[static_cast<size_t>(nLen)]);
+	if (!pBuf)
+	{
+		Warning(eDLL_T::SERVER, "%s - NavMesh CRC allocation failed (%zd bytes)\n",
+			__FUNCTION__, nLen);
+		FileSystem()->Close(hFile);
+		return false;
+	}
+
+	FileSystem()->Read(pBuf.get(), nLen, hFile);
+	FileSystem()->Close(hFile);
+	*pCrc = crc32::update(NULL, pBuf.get(), nLen);
+	return true;
+}
 
 /*
 ==============================
@@ -54,13 +113,14 @@ void CAI_NetworkBuilder::SaveNetworkGraph(CAI_Network* pNetwork)
 	masterTimer.Start();
 	timer.Start();
 
-	FileSystem()->CreateDirHierarchy(AINETWORK_PATH, "DEFAULT_WRITE_PATH");
-	FileHandle_t pAIGraph = FileSystem()->Open(szGraphPath, "wb", "DEFAULT_WRITE_PATH");
+	const char* pszWriteId = nullptr;
+	FileHandle_t pAIGraph = AINet_OpenWrite(szGraphPath, &pszWriteId);
 	if (!pAIGraph)
 	{
 		Error(eDLL_T::SERVER, NO_ERROR, "%s - Unable to write to '%s' (read-only?)\n", __FUNCTION__, szGraphPath);
 		return;
 	}
+	Msg(eDLL_T::SERVER, "%s - writing '%s' under %s\n", __FUNCTION__, szGraphPath, pszWriteId);
 
 	DevMsg(eDLL_T::SERVER, "+- Writing header...\n");
 
@@ -366,7 +426,7 @@ void CAI_NetworkBuilder::SaveNetworkGraph(CAI_Network* pNetwork)
 	// -------------------------------
 	// Dump NavMesh CRC
 	// -------------------------------
-	FileHandle_t pNavMesh = FileSystem()->Open(szMeshPath, "rb", "DEFAULT_WRITE_PATH");
+	FileHandle_t pNavMesh = AINet_OpenRead(szMeshPath);
 	uint32_t nNavMeshCRC = NULL;
 
 	if (!pNavMesh)
@@ -376,13 +436,8 @@ void CAI_NetworkBuilder::SaveNetworkGraph(CAI_Network* pNetwork)
 	}
 	else
 	{
-		const ssize_t nLen = FileSystem()->Size(pNavMesh);
-		std::unique_ptr<uint8_t[]> pBuf(new uint8_t[nLen]);
-
-		FileSystem()->Read(pBuf.get(), nLen, pNavMesh);
-		FileSystem()->Close(pNavMesh);
-
-		nNavMeshCRC = crc32::update(NULL, pBuf.get(), nLen);
+		if (!NavMesh_CrcFile(pNavMesh, &nNavMeshCRC))
+			nNavMeshCRC = 0;
 	}
 
 	// Note: the NavMesh checksum is written at the END of the file
@@ -430,7 +485,7 @@ void CAI_NetworkManager::LoadNetworkGraph(CAI_NetworkManager* pManager, CUtlBuff
 	uint32_t nNavMeshCRC = NULL;   // NavMesh CRC from local NM file.
 	uint32_t nAiRuntimeCRC = pManager->GetRuntimeCRC();
 
-	FileHandle_t pNavMesh = FileSystem()->Open(szMeshPath, "rb", "DEFAULT_WRITE_PATH");
+	FileHandle_t pNavMesh = AINet_OpenRead(szMeshPath);
 	if (!pNavMesh)
 	{
 		Warning(eDLL_T::SERVER, "%s - No %s NavMesh found. Unable to calculate CRC for AI Network\n", __FUNCTION__, NavMesh_GetNameForType(NAVMESH_LARGE));
@@ -438,13 +493,8 @@ void CAI_NetworkManager::LoadNetworkGraph(CAI_NetworkManager* pManager, CUtlBuff
 	}
 	else
 	{
-		const ssize_t nLen = FileSystem()->Size(pNavMesh);
-		std::unique_ptr<uint8_t[]> pBuf(new uint8_t[nLen]);
-
-		FileSystem()->Read(pBuf.get(), nLen, pNavMesh);
-		FileSystem()->Close(pNavMesh);
-
-		nNavMeshCRC = crc32::update(NULL, pBuf.get(), nLen);
+		if (!NavMesh_CrcFile(pNavMesh, &nNavMeshCRC))
+			bNavMeshAvailable = false;
 	}
 
 	const ssize_t nFileSize = pBuffer->TellPut();

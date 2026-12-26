@@ -22,7 +22,7 @@
 // game_shared_static is linked into both client.dll and dedicated. Dedicated only exposes the
 // server-side gpGlobals (CGlobalVars*, from gameinterface.cpp). CGlobalVars inherits
 // CGlobalVarsBase, so any client-side use via curTime/tickInterval still resolves correctly.
-extern CGlobalVars* gpGlobals;
+#include "game/server/game_globals.h"
 
 //------------------------------------------------------------------------------
 // Engine entity extraction function

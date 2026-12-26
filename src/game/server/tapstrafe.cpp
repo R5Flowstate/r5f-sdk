@@ -9,6 +9,7 @@
 #include "tapstrafe.h"
 #include "mantle_boost.h"
 #include "trigger_cannon.h"
+#include "trigger_updraft.h"
 #include "jetpack.h"
 #include "player.h"
 
@@ -28,11 +29,11 @@ static constexpr uint32_t TS_LURCH_PRESS_MASK = 0x618;
 // CMoveData (dedi): m_vecVelocity at mv+304.
 static constexpr ptrdiff_t TS_MV_OFF_VELOCITY = 304;
 
-// The S21 client skips the lurch above jump_grace_cutoff_speed; the dedi inline
+// The S30 client skips the lurch above jump_grace_cutoff_speed; the dedi inline
 // lurch has no speed gate, so the dedi mirrors the client's refusal here.
-static ConVar bridge_lurch_cutoff_speed("bridge_lurch_cutoff_speed", "1100", FCVAR_RELEASE,
+static ConVar bridge_lurch_cutoff_speed("bridge_lurch_cutoff_speed", "1000", FCVAR_RELEASE,
 	"[TAPSTRAFE] Horizontal speed above which the dedi suppresses the tap-strafe lurch, "
-	"matching the S21 client's jump_grace_cutoff_speed. 0 = never suppress.",
+	"matching the S30 client's jump_grace_cutoff_speed. 0 = never suppress.",
 	true, 0.f, true, 100000.f);
 
 static bool TapStrafe_AboveCutoff(const uint8_t* const mv)
@@ -92,7 +93,9 @@ static __int64 __fastcall Hook_CGameMovement_AirMove(void* ctx, float flFrameTim
 		}
 	}
 
+	UpdraftBridge_AirMoveBegin(ctx, flFrameTime);
 	const __int64 ret = v_CGameMovement__AirMove(ctx, flFrameTime, a3);
+	UpdraftBridge_AirMoveEnd();
 
 	if (pPressed)
 		*pPressed = nSaved;   // AirMove is the only masked window; later readers see the real press

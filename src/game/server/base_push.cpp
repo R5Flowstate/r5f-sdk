@@ -13,6 +13,7 @@
 
 #include "tier1/cvar.h"
 #include "base_push.h"
+#include "engine/server/netmode.h"
 #include "game/shared/sdk_entity_state.h"
 #include "game/shared/vscript_gamedll_defs.h"
 #include "vscript/languages/squirrel_re/include/sqvm.h"
@@ -41,9 +42,14 @@ static ConVar bridge_base_push_diag("bridge_base_push_diag", "0", FCVAR_DEVELOPM
 static void Hook_Player_MoveBaseVelocity(void* ctx, float* pGroundNormal, float* pGroundDot)
 {
 	uint8_t* const pPlayer = ctx ? *reinterpret_cast<uint8_t**>(static_cast<uint8_t*>(ctx) + BP_CTX_OFF_PLAYER) : nullptr;
+
+	NetModeBaseVelHistory_t history;
+	NetMode_BaseVelHistoryPre(pPlayer, history);
+
 	if (!pPlayer || !s_pushActive.Find(pPlayer))
 	{
 		v_Player_MoveBaseVelocity(ctx, pGroundNormal, pGroundDot);
+		NetMode_BaseVelHistoryPost(history);
 		return;
 	}
 
@@ -65,6 +71,7 @@ static void Hook_Player_MoveBaseVelocity(void* ctx, float* pGroundNormal, float*
 	v_Player_MoveBaseVelocity(ctx, pGroundNormal, pGroundDot);
 	*pGround = hGround;
 	*pSource = hSource;
+	NetMode_BaseVelHistoryPost(history);
 
 	if (bridge_base_push_diag.GetBool() && pMv)
 	{

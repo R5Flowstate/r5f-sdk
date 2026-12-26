@@ -845,6 +845,25 @@ inline void* g_pSVC_VoiceData_VFTable = nullptr;
 inline void* g_pSVC_DurangoVoiceData_VFTable = nullptr;
 
 //-------------------------------------------------------------------------
+// CLC_AntiCheat
+//-------------------------------------------------------------------------
+inline bool(*CLC_AntiCheat_ReadFromBuffer)(void* thisptr, bf_read* buffer);
+inline void* g_pCLC_AntiCheat_VFTable = nullptr;
+
+//-------------------------------------------------------------------------
+// CLC_VoiceData / CLC_DurangoVoiceData
+//
+// The stock handlers copy m_nLength (attacker-controlled, up to 65535)
+// into a ~0x1000-byte stack buffer. Clamp the bit count before Process so
+// neither the 0x1008 type-47 frame nor the 0x1018 type-48 frame can reach
+// its saved return address.
+//-------------------------------------------------------------------------
+inline bool(*CLC_VoiceData_Process)(void* thisptr);
+inline bool(*CLC_DurangoVoiceData_Process)(void* thisptr);
+inline void* g_pCLC_VoiceData_VFTable = nullptr;
+inline void* g_pCLC_DurangoVoiceData_VFTable = nullptr;
+
+//-------------------------------------------------------------------------
 // SVC_PlaylistOverrides
 //-------------------------------------------------------------------------
 inline void* g_pSVC_PlaylistOverrides_VFTable = nullptr;
@@ -1580,6 +1599,9 @@ class V_NetMessages : public IDetour
 		LogConAdr("Base_CmdKeyValues::`vftable'", g_pBase_CmdKeyValues_VFTable);
 		LogConAdr("CLC_CmdKeyValues::`vftable'", g_pCLC_CmdKeyValues_VFTable);
 		LogConAdr("SVC_CmdKeyValues::`vftable'", g_pSVC_CmdKeyValues_VFTable);
+		LogConAdr("CLC_AntiCheat::`vftable'", g_pCLC_AntiCheat_VFTable);
+		LogConAdr("CLC_VoiceData::`vftable'", g_pCLC_VoiceData_VFTable);
+		LogConAdr("CLC_DurangoVoiceData::`vftable'", g_pCLC_DurangoVoiceData_VFTable);
 		//LogFunAdr("MM_Heartbeat::ToString", MM_Heartbeat__ToString);
 	}
 	virtual void GetFun(void) const
@@ -1596,6 +1618,9 @@ class V_NetMessages : public IDetour
 		g_pSVC_ServerTick_VFTable = g_GameDll.GetVirtualMethodTable(".?AVSVC_ServerTick@@");
 		g_pSVC_VoiceData_VFTable = g_GameDll.GetVirtualMethodTable(".?AVSVC_VoiceData@@");
 		g_pSVC_DurangoVoiceData_VFTable = g_GameDll.GetVirtualMethodTable(".?AVSVC_DurangoVoiceData@@");
+		g_pCLC_AntiCheat_VFTable = g_GameDll.GetVirtualMethodTable(".?AVCLC_AntiCheat@@");
+		g_pCLC_VoiceData_VFTable = g_GameDll.GetVirtualMethodTable(".?AVCLC_VoiceData@@");
+		g_pCLC_DurangoVoiceData_VFTable = g_GameDll.GetVirtualMethodTable(".?AVCLC_DurangoVoiceData@@");
 		g_pSVC_PlaylistOverrides_VFTable = g_GameDll.GetVirtualMethodTable(".?AVSVC_PlaylistOverrides@@");
 		g_pCLC_ClientTick_VFTable = g_GameDll.GetVirtualMethodTable(".?AVCLC_ClientTick@@");
 		g_pCLC_SetPlaylistVarOverride_VFTable = g_GameDll.GetVirtualMethodTable(".?AVCLC_SetPlaylistVarOverride@@");

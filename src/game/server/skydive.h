@@ -28,6 +28,9 @@ void SkydiveBridge_Think(CPlayer* player, CUserCmd* ucmd, float flFrameTime);
 // Raise engine freefall. Pass current velocity so the handoff stays continuous.
 bool SkydiveBridge_BeginFreefall(void* pPlayer, const Vector3D& vecInitialVelocity);
 
+// End engine freefall. No-ops if not freefalling.
+void SkydiveBridge_EndFreefall(void* pPlayer);
+
 // Force the landing-anticipation sub-state. Requires a live dive.
 bool SkydiveBridge_BeginFreefallAnticipate(void* pPlayer);
 

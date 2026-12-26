@@ -127,7 +127,6 @@ struct RetiredLocPack
 	LocalizationAsset_s21* asset;
 };
 static std::vector<RetiredLocPack> s_retired;
-static constexpr size_t kRetiredSoftCap = 16;
 
 //-----------------------------------------------------------------------------
 static unsigned NextPow2(unsigned n)
@@ -223,15 +222,15 @@ static void RetireDiskAssetUnlocked(const char* reason)
 	s_diskKeyOff = nullptr;
 	s_diskAsset = nullptr;
 	s_diskActive = false;
+	++s_locReloadGeneration;
+}
 
-	// Soft cap: only free the OLDEST retired packs once far past likely UI hold.
-	// Never free the most recent kRetiredSoftCap/2 -- those may still be on-screen.
-	while (s_retired.size() > kRetiredSoftCap)
-	{
-		ReallyFreePack(s_retired.front());
-		s_retired.erase(s_retired.begin());
-		Msg(eDLL_T::ENGINE, "[LOC-DISK] freed oldest retired pack (cap=%zu)\n", kRetiredSoftCap);
-	}
+void LocalizeDisk_OnLevelShutdown(void)
+{
+	std::lock_guard<std::mutex> lock(s_locDiskMtx);
+	for (RetiredLocPack& pack : s_retired)
+		ReallyFreePack(pack);
+	s_retired.clear();
 }
 
 static void InvalidateAllLocPaks(void)

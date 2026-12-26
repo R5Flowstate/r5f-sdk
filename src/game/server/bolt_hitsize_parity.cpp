@@ -11,7 +11,9 @@
 #include "tier1/cvar.h"
 #include "public/edict.h"
 #include "game/server/gameinterface.h"
+#include "engine/server/edict_reserve.h"
 #include "bolt_hitsize_parity.h"
+#include "slop/aimtrainer/server/aimtrainer_record.h"
 
 static ConVar bridge_bolt_hitsize_parity("bridge_bolt_hitsize_parity", "1",
 	FCVAR_RELEASE | FCVAR_GAMEDLL,
@@ -131,11 +133,18 @@ static __int64 __fastcall Hook_CrossbowBolt_Create(__int64 pOrigin, float* pDir,
 	float speed, __int64 owner, int impactTable, unsigned int modelIndex, float hitSize,
 	unsigned char usesGravity, int projectileIndex, __int64 weapon)
 {
+	// The fire path treats a null bolt as a shot that made no projectile.
+	if (EdictReserve_RefuseBolt())
+		return 0;
+
 	const __int64 bolt = v_CrossbowBolt_Create(pOrigin, pDir, damage, speed, owner,
 		impactTable, modelIndex, hitSize, usesGravity, projectileIndex, weapon);
 
 	if (bolt && bridge_bolt_hitsize_parity.GetBool())
 		Hitsize_ApplyS21Schedule(bolt, weapon);
+
+	if (bolt)
+		AimTRecord_OnBolt(owner, bolt, weapon, reinterpret_cast<const float*>(pOrigin), pDir, speed, hitSize, usesGravity != 0);
 
 	return bolt;
 }

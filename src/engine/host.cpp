@@ -49,6 +49,38 @@ void Host_Error(const char* const error, ...)
 		v_Host_Error(buf);
 }
 
+// The client engine prints nothing on Host_Error: it disconnects and unwinds.
+static int Hook_Host_ErrorEngine(const char* fmt, ...)
+{
+	char buf[1024];
+	{/////////////////////////////
+		va_list args{};
+		va_start(args, fmt);
+
+		const int ret = V_vsnprintf(buf, sizeof(buf), fmt ? fmt : "", args);
+
+		if (ret < 0)
+			buf[0] = '\0';
+
+		va_end(args);
+	}/////////////////////////////
+
+	size_t len = strlen(buf);
+	while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r'))
+		buf[--len] = '\0';
+
+	Warning(eDLL_T::ENGINE, "[HOST-ERROR] %s\n", buf);
+	return v_Host_ErrorEngine("%s", buf);
+}
+
+void VHost::Detour(const bool bAttach) const
+{
+	if (v_Host_ErrorEngine)
+		DetourSetup(&v_Host_ErrorEngine, &Hook_Host_ErrorEngine, bAttach);
+	else
+		Warning(eDLL_T::ENGINE, "[HOST-ERROR] Host_Error pattern unresolved; engine errors stay silent\n");
+}
+
 void Host_ReparseAllScripts()
 {
 	// NOTE: the following are already called during "reload" or "reconnect".

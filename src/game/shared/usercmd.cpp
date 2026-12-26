@@ -11,11 +11,23 @@
 #include "game/shared/in_buttons.h"
 #include "game/shared/weapon_types.h"
 #include "game/shared/shared_activity.h"
+#include "game/shared/activity_s3_to_s21.h"
 
 ConVar usercmd_frametime_max("usercmd_frametime_max", "0.100"   , FCVAR_REPLICATED | FCVAR_DEVELOPMENTONLY, "The largest amount of simulation seconds a UserCmd can have." );
 ConVar usercmd_frametime_min("usercmd_frametime_min", "0.002857", FCVAR_REPLICATED | FCVAR_DEVELOPMENTONLY, "The smallest amount of simulation seconds a UserCmd can have.");
 
 ConVar usercmd_dualwield_enable("usercmd_dualwield_enable", "0", FCVAR_REPLICATED | FCVAR_RELEASE, "Allows setting dual wield cycle slots, and activating multiple inventory weapons from UserCmd.");
+
+static void UserCmd_ClampSmartAmmoTargets(CUserCmd* const ucmd)
+{
+	for (int i = 0; i < MAX_ACTIVE_WEAPONS; ++i)
+	{
+		SmartAmmo_UnlagData& data = ucmd->smartAmmoUnlag[i];
+
+		if (data.targetCount < 0 || data.targetCount > SMART_AMMO_TRACKER_MAX_TARGETS)
+			data.Reset();
+	}
+}
 
 //-----------------------------------------------------------------------------
 // Purpose: Clamp untrusted usercommand.
@@ -23,6 +35,8 @@ ConVar usercmd_dualwield_enable("usercmd_dualwield_enable", "0", FCVAR_REPLICATE
 //-----------------------------------------------------------------------------
 void ClampUserCmd(CUserCmd* ucmd)
 {
+	UserCmd_ClampSmartAmmoTargets(ucmd);
+
 	// Initialize the camera position as <0,0,0>, this should at least avoid
 	// crash and meme behaviors.
 	if (!ucmd->camerapos.IsValid())
@@ -127,11 +141,34 @@ void VUserCmd::Detour(const bool bAttach) const
 #include "game/shared/in_buttons.h"
 #include "game/shared/weapon_types.h"
 #include "game/shared/shared_activity.h"
+#include "game/server/hover_vehicle.h"
+#include "game/shared/activity_s3_to_s21.h"
 
 ConVar usercmd_frametime_max("usercmd_frametime_max", "0.100"   , FCVAR_REPLICATED | FCVAR_DEVELOPMENTONLY, "The largest amount of simulation seconds a UserCmd can have." );
 ConVar usercmd_frametime_min("usercmd_frametime_min", "0.002857", FCVAR_REPLICATED | FCVAR_DEVELOPMENTONLY, "The smallest amount of simulation seconds a UserCmd can have.");
 
 ConVar usercmd_dualwield_enable("usercmd_dualwield_enable", "0", FCVAR_REPLICATED | FCVAR_RELEASE, "Allows setting dual wield cycle slots, and activating multiple inventory weapons from UserCmd.");
+
+// Lag compensation walks targetCount handles out of the fixed 8-entry array with
+// no bound of its own.
+static void UserCmd_ClampSmartAmmoTargets(CUserCmd* const ucmd)
+{
+	for (int i = 0; i < MAX_ACTIVE_WEAPONS; ++i)
+	{
+		SmartAmmo_UnlagData& data = ucmd->smartAmmoUnlag[i];
+
+		if (data.targetCount >= 0 && data.targetCount <= SMART_AMMO_TRACKER_MAX_TARGETS)
+			continue;
+
+		static volatile LONG s_nCaught = 0;
+		const LONG nCaught = InterlockedIncrement(&s_nCaught);
+		if (nCaught <= 16 || (nCaught % 500) == 0)
+			Warning(eDLL_T::SERVER, "[SEC][USERCMD] smart ammo targetCount %d reset (weapon %d, #%ld)\n",
+				data.targetCount, i, nCaught);
+
+		data.Reset();
+	}
+}
 
 //-----------------------------------------------------------------------------
 // Purpose: Clamp untrusted usercommand.
@@ -139,6 +176,11 @@ ConVar usercmd_dualwield_enable("usercmd_dualwield_enable", "0", FCVAR_REPLICATE
 //-----------------------------------------------------------------------------
 void ClampUserCmd(CUserCmd* ucmd)
 {
+	if (ucmd)
+		HoverVehicle_RecordCmdFrametime(ucmd);
+
+	UserCmd_ClampSmartAmmoTargets(ucmd);
+
 	// commandType selects a script callback; anything outside the enum is dropped.
 	for (int i = 0; i < NUM_PING_COMMANDS; ++i)
 	{
@@ -163,10 +205,10 @@ void ClampUserCmd(CUserCmd* ucmd)
 	ucmd->viewangles.Normalize();
 	ucmd->pitchangles.Normalize();
 
-	// Only S21 inspect (564) passes when cheats are off. 557 is S21
-	// COOLDOWN_OVERHEAT_LATE1 on the wire; clamp runs before c2s xlat.
-	static const int kS21_ACT_VM_WEAPON_INSPECT = 564;
-	if (!sv_cheats->GetBool() && ucmd->weaponactivity != kS21_ACT_VM_WEAPON_INSPECT)
+	// Only the client's inspect passes when cheats are off: in the numbering of the
+	// client build served (S21 564, S30.1 562; c2s xlat runs after this clamp).
+	static const int s_nClientInspect = Bridge_ClientActivityByName("ACT_VM_WEAPON_INSPECT");
+	if (!sv_cheats->GetBool() && ucmd->weaponactivity != s_nClientInspect)
 		ucmd->weaponactivity = ACT_NONE;
 
 	// On the client, the frame time must be within 'usercmd_frametime_min'
@@ -202,6 +244,13 @@ void ClampUserCmd(CUserCmd* ucmd)
 	// smuggle a raw wire hand past this gate into UpdateWeaponSlots.
 	const bool dualWieldEnabled = usercmd_dualwield_enable.GetBool();
 
+	// Wire-decoded originals: weaponindex is a 3-bit signed field [-4,3] and
+	// cycleslot a 5-bit signed field [-16,15], both stored unsigned. Weapon_Update-
+	// Selection indexes player arrays by these with no bound of its own, so any value
+	// outside [PRIMARY_0, S21_GADGET] is a self-scoped OOB write the fold below neutralizes.
+	const byte origWeaponIndex = ucmd->weaponindex;
+	const byte origCycleSlot = ucmd->cycleslot;
+
 	if (ucmd->cycleslot != WEAPON_INVENTORY_SLOT_INVALID
 		&& ucmd->cycleslot != WEAPON_INVENTORY_SLOT_HOLSTERED
 		&& ucmd->cycleslot != WEAPON_INVENTORY_SLOT_ANY)
@@ -230,6 +279,18 @@ void ClampUserCmd(CUserCmd* ucmd)
 		dualWieldEnabled
 		? ucmd->weaponindex = WEAPON_INVENTORY_SLOT_PRIMARY_1
 		: ucmd->weaponindex = WEAPON_INVENTORY_SLOT_PRIMARY_0;
+
+	// A guard nobody can see is a guard nobody trusts: announce when intake had to
+	// rewrite a hostile weapon selection so repeated OOB attempts are visible in logs.
+	if (ucmd->weaponindex != origWeaponIndex || ucmd->cycleslot != origCycleSlot)
+	{
+		static long long s_oobSelCaught = 0;
+		if (++s_oobSelCaught <= 16 || (s_oobSelCaught % 500) == 0)
+			Warning(eDLL_T::SERVER,
+				"[SEC][USERCMD] clamped out-of-range weapon selection: cycleslot 0x%02X->0x%02X "
+				"weaponindex 0x%02X->0x%02X (#%lld)\n",
+				origCycleSlot, ucmd->cycleslot, origWeaponIndex, ucmd->weaponindex, s_oobSelCaught);
+	}
 }
 
 //-----------------------------------------------------------------------------

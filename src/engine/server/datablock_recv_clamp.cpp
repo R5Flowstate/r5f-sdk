@@ -20,7 +20,7 @@ static bool (*v_ProcessDataBlock)(void* thisptr, const double startTime,
 	const int blockBufferBytes) = nullptr;
 
 static ConVar sdk_datablock_recv_clamp("sdk_datablock_recv_clamp", "1",
-	FCVAR_RELEASE,
+	FCVAR_DEVELOPMENTONLY,
 	"Clamp DataBlock fragment writes to the 768KB scratch. 0 = stock (OOB).");
 
 static void DataBlockRecvClamp_Warn(const char* why, int a, int b)

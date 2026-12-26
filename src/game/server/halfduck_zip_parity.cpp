@@ -13,8 +13,10 @@
 #include "game/server/zipline_cooldown.h"
 #include "game/server/zipline_disconnect.h"
 #include "game/server/armored_leap.h"
+#include "game/server/mantle_boost.h"
 #include "game/shared/dt_extend.h"
 #include "game/shared/edict_dirty.h"
+#include "game/server/player.h"
 
 //-----------------------------------------------------------------------------
 // Layout from this engine's Duck. m_doingHalfDuck is not replicated.
@@ -91,17 +93,16 @@ static ConVar bridge_halfduck_fsm_heartbeat("bridge_halfduck_fsm_heartbeat", "32
 	true, 1.f, true, 512.f);
 
 //-----------------------------------------------------------------------------
-// Per-player grace, keyed by pointer. Idle players do not hold a slot.
+// Per-player grace, indexed by edict so movement steps on different workers
+// never share a slot.
 //-----------------------------------------------------------------------------
-static constexpr int HD_MAX_TRACKED = 64;
-
 struct HalfDuckSlot_t
 {
 	const void* pPlayer;
 	int nGrace;
 };
 
-static HalfDuckSlot_t s_halfDuckGrace[HD_MAX_TRACKED] = { };
+static HalfDuckSlot_t s_halfDuckGrace[MAX_PLAYERS] = { };
 
 // Census: nDuckCalls climbing while nZipCommands stays 0 means Duck does not run while ziplining.
 static uint64_t s_nDuckCalls    = 0;   // hook entered
@@ -133,25 +134,22 @@ struct HalfDuckFsmSnap_t
 
 static int& HalfDuck_Grace(const void* const pPlayer)
 {
-	int nFree = -1;
+	static thread_local int t_nNoSlot = 0;
 
-	for (int i = 0; i < HD_MAX_TRACKED; ++i)
+	const int nSlot = pPlayer ? static_cast<int>(static_cast<const CBaseEntity*>(pPlayer)->GetEdict()) - 1 : -1;
+	if (nSlot < 0 || nSlot >= MAX_PLAYERS)
 	{
-		if (s_halfDuckGrace[i].pPlayer == pPlayer)
-			return s_halfDuckGrace[i].nGrace;
-
-		if (nFree < 0 && s_halfDuckGrace[i].nGrace <= 0)
-			nFree = i;
+		t_nNoSlot = 0;
+		return t_nNoSlot;
 	}
 
-	// Every slot is holding live grace. Recycling slot 0 costs at most one
-	// unforced latch; it can never produce a wrongly forced one.
-	const int nSlot = nFree < 0 ? 0 : nFree;
-
-	s_halfDuckGrace[nSlot].pPlayer = pPlayer;
-	s_halfDuckGrace[nSlot].nGrace = 0;
-
-	return s_halfDuckGrace[nSlot].nGrace;
+	HalfDuckSlot_t& slot = s_halfDuckGrace[nSlot];
+	if (slot.pPlayer != pPlayer)
+	{
+		slot.pPlayer = pPlayer;
+		slot.nGrace = 0;
+	}
+	return slot.nGrace;
 }
 
 static int HalfDuck_ReadCmdNumber(void* const player)
@@ -402,9 +400,12 @@ static double HalfDuck_Duck(void* ctx)
 
 static double __fastcall Hook_CGameMovement_Duck(void* ctx)
 {
+	MantleBoostDuckGate_t mbGate;
+	MantleBoost_BeforeDuck(ctx, mbGate);
 	ArmoredLeap_BeforeDuck(ctx);
 	const double flResult = HalfDuck_Duck(ctx);
 	ArmoredLeap_AfterDuck(ctx);
+	MantleBoost_AfterDuck(ctx, mbGate);
 	return flResult;
 }
 

@@ -115,6 +115,9 @@ public:
 	inline const Vector3D& Diag_Mins(void) const { return m_vecMins; }
 	inline const Vector3D& Diag_Maxs(void) const { return m_vecMaxs; }
 	inline char Diag_SolidType(void) const { return m_nSolidType; }
+	inline int Diag_SolidFlags(void) const { return m_usSolidFlags; }
+	// Raw write: callers own any partition / network dirtying.
+	inline void SetSolidTypeRaw(char nType) { m_nSolidType = nType; }
 
 	// Entity-local. Both are networked, so the owning entity must be dirty-marked
 	// for the change to reach a client.
@@ -129,6 +132,13 @@ public:
 	inline void ExcludeFromSpatialQueries(void)
 	{
 		m_usSolidFlags |= 0x4000;
+	}
+
+	// Bit 0x20000 lets players mantle the entity; the client refuses a
+	// prop_dynamic without it. Networked: dirty-mark the owner.
+	inline void AllowMantle(void)
+	{
+		m_usSolidFlags |= 0x20000;
 	}
 
 	virtual void WorldSpaceAABB(WorldSpaceTriggerBounds_s* const /*wstb*/) const override { };

@@ -39,6 +39,8 @@ struct TrackEntityWire
 };
 
 bool TrackEntity_GetWire(const void* pPlayer, TrackEntityWire* pOut);
+void TrackEntity_SetHoverDriverCamera(void* pPlayer, void* pVehicle);
+void TrackEntity_ClearHoverDriverCamera(void* pPlayer, const void* pVehicle);
 void TrackEntity_LevelShutdown(void);
 DTExtendProxyFn TrackEntity_ValueProxyForProp(const char* propName);
 void TrackEntity_RegisterScriptFunctions(ScriptClassDescriptor_t* playerStruct);

@@ -9,10 +9,9 @@ void Input_Shutdown();
 // hooks without a caller-supplied window.
 void Input_NoteGameWindow(HWND hWnd);
 
-// Modal ImGui taking the cursor: confine to the game window (never
-// ClipCursor(nullptr) -- that is the whole virtual desktop, i.e. every
-// monitor) and show the OS cursor. Latches whether look had the cursor
-// hidden so leave can restore it.
+// Modal ImGui taking the cursor: release the window confine and show the
+// OS cursor. Latches whether look had the cursor hidden so leave can
+// restore it.
 void Input_ReleaseCursorClip(HWND hWnd);
 
 // Re-apply ClipCursor to the game window rect. Does NOT change
@@ -22,9 +21,14 @@ void Input_RestoreCursorClip(HWND hWnd);
 // Clip to the game window. No-op on a bad HWND.
 void Input_ConfineCursorToWindow(HWND hWnd);
 
-// If the game window is foreground and the OS clip is the full virtual
-// desktop (no clip), confine. Heals alt-tab and any leftover unclip.
+// Foreground with a hidden cursor (look) and no clip: confine to the
+// window. Foreground with a visible cursor: release our own confine.
+// Another window foreground: release our clip.
 void Input_MaintainCursorClip(HWND hWnd);
+
+// Release the OS clip if it is ours (inside the game window rect); another
+// app's clip is left alone.
+void Input_ReleaseWindowClip(HWND hWnd);
 
 // True if the OS cursor was hidden when the last modal took ownership.
 bool Input_WasLookCursorHidden(void);

@@ -11,8 +11,11 @@
 #include "pluginsystem/modsystem.h"
 #include "datatable.h"
 #include <unordered_map>
+#include <unordered_set>
+#include <algorithm>
 #include <vector>
 #include <string>
+#include <new>
 
 //-----------------------------------------------------------------------------
 // Limits
@@ -23,8 +26,11 @@ static constexpr int    DATATABLE_MAX_COLUMNS      = 128;
 static constexpr int    DATATABLE_MAX_ROW_STRIDE   = 4096;
 static constexpr size_t DATATABLE_MAX_TOTAL_BLOCK  = 16 * 1024 * 1024;  // 16 MiB
 static constexpr size_t DATATABLE_MAX_DISK_ENTRIES = 256;
+static constexpr size_t DATATABLE_MAX_LOAD_BYTES   = 128 * 1024 * 1024;
 static constexpr size_t DATATABLE_MAX_PATH_LEN     = 260;
 static constexpr const char* s_datatableDiskBasePath = "platform\\datatable\\";
+// Rows one mod may append to one table.
+static constexpr int    DATATABLE_MAX_APPEND_ROWS  = 256;
 
 //-----------------------------------------------------------------------------
 // Squirrel ABI offsets (product split, one block)
@@ -55,11 +61,17 @@ struct DiskTableBlock
 {
 	DataTableHeader header;
 	char*           memBlock;
+	size_t          nBytes;
 	char            assetPath[DATATABLE_MAX_PATH_LEN];
 };
 
 static std::unordered_map<uint64_t, DiskTableBlock*> s_overrideMap;
 static std::vector<DiskTableBlock*> s_retireList;
+static size_t s_nLiveBlocks = 0;
+static size_t s_nLiveBytes = 0;
+static size_t s_nLoadBaseBlocks = 0;
+static size_t s_nLoadBaseBytes = 0;
+static bool s_bLoadBudget = false;
 
 // One-entry memo (caches hits and misses). Cleared on publish / detach.
 static uint64_t s_lastGuid = 0;
@@ -256,15 +268,15 @@ static uint64_t Datatable_HashAssetPath(const char* assetPath)
 }
 
 //-----------------------------------------------------------------------------
-// CSV parse -> one DiskTableBlock
+// Reads a CSV into non-empty lines, whole-line comments removed.
 //-----------------------------------------------------------------------------
-static DiskTableBlock* Datatable_ParseCSV(const char* csvPath, const char* assetPath)
+static bool Datatable_ReadLines(const char* csvPath, std::vector<std::string>& lines)
 {
 	const HANDLE hFile = CreateFileA(csvPath, GENERIC_READ,
 		FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
 		FILE_ATTRIBUTE_NORMAL, nullptr);
 	if (hFile == INVALID_HANDLE_VALUE)
-		return nullptr;
+		return false;
 
 	const DWORD fileSize = GetFileSize(hFile, nullptr);
 	if (fileSize == INVALID_FILE_SIZE || fileSize == 0 ||
@@ -274,10 +286,16 @@ static DiskTableBlock* Datatable_ParseCSV(const char* csvPath, const char* asset
 		if (fileSize != INVALID_FILE_SIZE && fileSize != 0)
 			Warning(eDLL_T::RTECH, "[DiskDatatable] File too large: %s (%lu bytes, max %zu)\n",
 				csvPath, fileSize, DATATABLE_MAX_FILE_SIZE);
-		return nullptr;
+		return false;
 	}
 
-	char* fileBuffer = new char[static_cast<size_t>(fileSize) + 1];
+	char* const fileBuffer = new (std::nothrow) char[static_cast<size_t>(fileSize) + 1];
+	if (!fileBuffer)
+	{
+		CloseHandle(hFile);
+		Warning(eDLL_T::RTECH, "[DiskDatatable] File buffer allocation failed: %s\n", csvPath);
+		return false;
+	}
 	DWORD bytesRead = 0;
 	const BOOL readOk = ReadFile(hFile, fileBuffer, fileSize, &bytesRead, nullptr);
 	CloseHandle(hFile);
@@ -286,11 +304,10 @@ static DiskTableBlock* Datatable_ParseCSV(const char* csvPath, const char* asset
 	{
 		delete[] fileBuffer;
 		Warning(eDLL_T::RTECH, "[DiskDatatable] Read failed: %s\n", csvPath);
-		return nullptr;
+		return false;
 	}
 	fileBuffer[bytesRead] = '\0';
 
-	std::vector<std::string> lines;
 	{
 		char* lineStart = fileBuffer;
 		for (char* p = fileBuffer; ; p++)
@@ -335,6 +352,18 @@ static DiskTableBlock* Datatable_ParseCSV(const char* csvPath, const char* asset
 		Msg(eDLL_T::RTECH, "[DiskDatatable] Skipped %d comment line(s) in %s\n",
 			commentSkipped, csvPath);
 	}
+
+	return true;
+}
+
+static DiskTableBlock* Datatable_BuildBlock(std::vector<std::string> colNames, const std::vector<int>& colTypes,
+	const std::vector<std::vector<std::string>>& rows, const char* assetPath, const char* csvPath);
+
+static DiskTableBlock* Datatable_ParseCSV(const char* csvPath, const char* assetPath)
+{
+	std::vector<std::string> lines;
+	if (!Datatable_ReadLines(csvPath, lines))
+		return nullptr;
 
 	if (lines.size() < 2)
 	{
@@ -398,9 +427,6 @@ static DiskTableBlock* Datatable_ParseCSV(const char* csvPath, const char* asset
 	}
 
 	std::vector<int> colTypes(static_cast<size_t>(columnCount));
-	std::vector<int> colByteOffsets(static_cast<size_t>(columnCount));
-	int rowSize = 0;
-
 	for (int i = 0; i < columnCount; i++)
 	{
 		std::string typeStr = colTypeStrs[static_cast<size_t>(i)];
@@ -413,7 +439,43 @@ static DiskTableBlock* Datatable_ParseCSV(const char* csvPath, const char* asset
 				typeStr.c_str(), colNames[static_cast<size_t>(i)].c_str(), csvPath);
 			return nullptr;
 		}
+	}
 
+	const int rowCount = dataEndLine - dataStartLine;
+	if (rowCount < 0 || rowCount > DATATABLE_MAX_ROWS)
+	{
+		Warning(eDLL_T::RTECH, "[DiskDatatable] Invalid row count %d (max %d): %s\n",
+			rowCount, DATATABLE_MAX_ROWS, csvPath);
+		return nullptr;
+	}
+
+	std::vector<std::vector<std::string>> parsedRows;
+	parsedRows.reserve(static_cast<size_t>(rowCount));
+	for (int r = 0; r < rowCount; r++)
+		parsedRows.push_back(Datatable_SplitCSVLine(lines[static_cast<size_t>(dataStartLine + r)].c_str()));
+
+	return Datatable_BuildBlock(std::move(colNames), colTypes, parsedRows, assetPath, csvPath);
+}
+
+//-----------------------------------------------------------------------------
+// Rows of cell strings -> one DiskTableBlock
+//-----------------------------------------------------------------------------
+static DiskTableBlock* Datatable_BuildBlock(std::vector<std::string> colNames, const std::vector<int>& colTypes,
+	const std::vector<std::vector<std::string>>& rows, const char* assetPath, const char* csvPath)
+{
+	const int columnCount = static_cast<int>(colNames.size());
+	if (columnCount <= 0 || columnCount > DATATABLE_MAX_COLUMNS || colTypes.size() != colNames.size())
+	{
+		Warning(eDLL_T::RTECH, "[DiskDatatable] Invalid column count %d (max %d): %s\n",
+			columnCount, DATATABLE_MAX_COLUMNS, csvPath);
+		return nullptr;
+	}
+
+	std::vector<int> colByteOffsets(static_cast<size_t>(columnCount));
+	int rowSize = 0;
+
+	for (int i = 0; i < columnCount; i++)
+	{
 		colByteOffsets[static_cast<size_t>(i)] = rowSize;
 		const int stride = Datatable_GetColumnTypeSize(colTypes[static_cast<size_t>(i)]);
 		if (stride <= 0)
@@ -438,13 +500,13 @@ static DiskTableBlock* Datatable_ParseCSV(const char* csvPath, const char* asset
 		return nullptr;
 	}
 
-	const int rowCount = dataEndLine - dataStartLine;
-	if (rowCount < 0 || rowCount > DATATABLE_MAX_ROWS)
+	if (rows.size() > static_cast<size_t>(DATATABLE_MAX_ROWS))
 	{
-		Warning(eDLL_T::RTECH, "[DiskDatatable] Invalid row count %d (max %d): %s\n",
-			rowCount, DATATABLE_MAX_ROWS, csvPath);
+		Warning(eDLL_T::RTECH, "[DiskDatatable] Invalid row count %zu (max %d): %s\n",
+			rows.size(), DATATABLE_MAX_ROWS, csvPath);
 		return nullptr;
 	}
+	const int rowCount = static_cast<int>(rows.size());
 
 	// String pool: one permanent empty + column names + every string/asset cell
 	size_t stringPoolSize = 1; // permanent empty string
@@ -455,13 +517,9 @@ static DiskTableBlock* Datatable_ParseCSV(const char* csvPath, const char* asset
 		stringPoolSize += colNames[static_cast<size_t>(i)].size() + 1;
 	}
 
-	std::vector<std::vector<std::string>> parsedRows;
-	parsedRows.reserve(static_cast<size_t>(rowCount));
-
 	for (int r = 0; r < rowCount; r++)
 	{
-		std::vector<std::string> cells = Datatable_SplitCSVLine(lines[static_cast<size_t>(dataStartLine + r)].c_str());
-		parsedRows.push_back(cells);
+		const std::vector<std::string>& cells = rows[static_cast<size_t>(r)];
 
 		for (int c = 0; c < columnCount && c < static_cast<int>(cells.size()); c++)
 		{
@@ -519,7 +577,25 @@ static DiskTableBlock* Datatable_ParseCSV(const char* csvPath, const char* asset
 	}
 	totalSize += stringPoolSize;
 
-	char* memBlock = new char[totalSize];
+	if (s_bLoadBudget)
+	{
+		const size_t nDeltaBytes = (s_nLiveBytes >= s_nLoadBaseBytes)
+			? (s_nLiveBytes - s_nLoadBaseBytes) : 0;
+		if (s_nLiveBlocks >= s_nLoadBaseBlocks + DATATABLE_MAX_DISK_ENTRIES
+			|| nDeltaBytes > DATATABLE_MAX_LOAD_BYTES
+			|| totalSize > DATATABLE_MAX_LOAD_BYTES - nDeltaBytes)
+		{
+			Warning(eDLL_T::RTECH, "[DiskDatatable] Load budget reached, skipping %s\n", csvPath);
+			return nullptr;
+		}
+	}
+
+	char* const memBlock = new (std::nothrow) char[totalSize];
+	if (!memBlock)
+	{
+		Warning(eDLL_T::RTECH, "[DiskDatatable] Block allocation failed: %s\n", csvPath);
+		return nullptr;
+	}
 	memset(memBlock, 0, totalSize);
 
 	DTColumnData* columnData = reinterpret_cast<DTColumnData*>(memBlock);
@@ -543,7 +619,7 @@ static DiskTableBlock* Datatable_ParseCSV(const char* csvPath, const char* asset
 
 	for (int r = 0; r < rowCount; r++)
 	{
-		const std::vector<std::string>& cells = parsedRows[static_cast<size_t>(r)];
+		const std::vector<std::string>& cells = rows[static_cast<size_t>(r)];
 
 		for (int c = 0; c < columnCount; c++)
 		{
@@ -610,7 +686,13 @@ static DiskTableBlock* Datatable_ParseCSV(const char* csvPath, const char* asset
 		}
 	}
 
-	DiskTableBlock* block = new DiskTableBlock;
+	DiskTableBlock* const block = new (std::nothrow) DiskTableBlock;
+	if (!block)
+	{
+		delete[] memBlock;
+		Warning(eDLL_T::RTECH, "[DiskDatatable] Block allocation failed: %s\n", csvPath);
+		return nullptr;
+	}
 	memset(block, 0, sizeof(*block));
 	block->header.columnCount = columnCount;
 	block->header.rowCount = rowCount;
@@ -619,6 +701,9 @@ static DiskTableBlock* Datatable_ParseCSV(const char* csvPath, const char* asset
 	block->header.dataTableCRC = 0;
 	block->header.rowSize = rowSize;
 	block->memBlock = memBlock;
+	block->nBytes = totalSize;
+	s_nLiveBytes += totalSize;
+	++s_nLiveBlocks;
 	block->assetPath[0] = '\0';
 	if (assetPath)
 	{
@@ -643,12 +728,21 @@ static void Datatable_FreeBlock(DiskTableBlock* block)
 {
 	if (!block)
 		return;
+	if (s_nLiveBlocks > 0)
+		--s_nLiveBlocks;
+	if (s_nLiveBytes >= block->nBytes)
+		s_nLiveBytes -= block->nBytes;
+	else
+		s_nLiveBytes = 0;
 	delete[] block->memBlock;
 	delete block;
 }
 
+static void Datatable_FreeRetired(void);
+
 static void Datatable_Publish(std::unordered_map<uint64_t, DiskTableBlock*>&& next)
 {
+	Datatable_FreeRetired();
 	for (auto& pair : s_overrideMap)
 		s_retireList.push_back(pair.second);
 	s_overrideMap = std::move(next);
@@ -826,18 +920,38 @@ static int Datatable_ScanRoot(std::unordered_map<uint64_t, DiskTableBlock*>& nex
 	return loaded;
 }
 
-// asset "datatable/<x>.rpak" -> mod-relative "datatable/<x>.csv"
+// Declared DatatableOverrides stem, not the mod namespace. "datatable/<stem>.rpak"
+// or "datatable/<sub>/<stem>.rpak".
 static bool Datatable_ModOwnsAsset(const CModSystem::ModInstance_t* mod, const char* assetPath)
 {
-	char rel[DATATABLE_MAX_PATH_LEN];
-	V_strncpy(rel, assetPath, sizeof(rel));
-	const size_t len = strlen(rel);
-	if (len < 5 || _stricmp(rel + len - 5, ".rpak") != 0)
+	if (!mod || !assetPath)
 		return false;
 
-	rel[len - 5] = '\0';
-	V_strncat(rel, ".csv", sizeof(rel) - strlen(rel) - 1);
-	return mod->OwnsPath(rel);
+	const char* pszRel = assetPath;
+	if (_strnicmp(pszRel, "datatable/", 10) == 0 || _strnicmp(pszRel, "datatable\\", 10) == 0)
+		pszRel += 10;
+	else
+		return false;
+
+	char stem[DATATABLE_MAX_PATH_LEN];
+	V_strncpy(stem, pszRel, sizeof(stem));
+	const size_t nStem = strlen(stem);
+	if (nStem < 5 || _stricmp(stem + nStem - 5, ".rpak") != 0)
+		return false;
+	stem[nStem - 5] = '\0';
+	if (!stem[0])
+		return false;
+
+	const char* const pszSlash = strchr(stem, '/') ? strchr(stem, '/') : strchr(stem, '\\');
+	if (pszSlash && (strchr(pszSlash + 1, '/') || strchr(pszSlash + 1, '\\')))
+		return false;
+
+	FOR_EACH_VEC(mod->datatableOverrides, i)
+	{
+		if (!V_stricmp(mod->datatableOverrides[i].String(), stem))
+			return true;
+	}
+	return false;
 }
 
 //-----------------------------------------------------------------------------
@@ -935,6 +1049,341 @@ static int Datatable_MergeModTables(std::unordered_map<uint64_t, DiskTableBlock*
 	return loaded;
 }
 
+//-----------------------------------------------------------------------------
+// Mod row appends: "DatatableAppends" { "<stem>" "1" } + datatable_append/<stem>.csv.
+// Columns match the base by name and keep the base types; missing cells take the
+// type default. The key is the base's first string column; a mod key must be
+// namespaced ("<ns>__<name>") and new, so stock rows are never shadowed or
+// edited. Mods apply in id order so both engines build the same row order.
+//-----------------------------------------------------------------------------
+static std::string Datatable_CellToString(const DataTableHeader& h, const int r, const int c)
+{
+	const DTColumnData& col = h.columnData[c];
+	const char* const cell = h.rows + static_cast<size_t>(r) * static_cast<size_t>(h.rowSize)
+		+ static_cast<size_t>(col.byteOffset);
+	char buf[128];
+
+	switch (col.type)
+	{
+	case DTCOL_BOOL:
+		return *reinterpret_cast<const int*>(cell) ? "1" : "0";
+	case DTCOL_INT:
+		V_snprintf(buf, sizeof(buf), "%d", *reinterpret_cast<const int*>(cell));
+		return buf;
+	case DTCOL_FLOAT:
+		V_snprintf(buf, sizeof(buf), "%.9g", *reinterpret_cast<const float*>(cell));
+		return buf;
+	case DTCOL_VECTOR:
+	{
+		const float* const v = reinterpret_cast<const float*>(cell);
+		V_snprintf(buf, sizeof(buf), "<%.9g,%.9g,%.9g>", v[0], v[1], v[2]);
+		return buf;
+	}
+	case DTCOL_STRING:
+	case DTCOL_ASSET:
+	case DTCOL_ASSET_NOPRECACHE:
+	{
+		const char* const str = *reinterpret_cast<const char* const*>(cell);
+		return str ? str : "";
+	}
+	default:
+		return std::string();
+	}
+}
+
+static std::string Datatable_Lower(std::string s)
+{
+	for (char& c : s)
+		c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+	return s;
+}
+
+static std::string Datatable_Trimmed(const std::string& s)
+{
+	const size_t b = s.find_first_not_of(" \t");
+	if (b == std::string::npos)
+		return std::string();
+	const size_t e = s.find_last_not_of(" \t");
+	return s.substr(b, e - b + 1);
+}
+
+static bool Datatable_IsModRowKey(const std::string& key)
+{
+	if (key.size() < 5 || key.size() > 63)
+		return false;
+	const size_t sep = key.find("__");
+	if (sep == std::string::npos || sep == 0)
+		return false;
+	for (const char c : key)
+	{
+		if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'))
+			return false;
+	}
+	return true;
+}
+
+struct DatatableAppendWork
+{
+	DiskTableBlock* base = nullptr;
+	std::vector<std::string> names;
+	std::vector<int> types;
+	std::vector<std::vector<std::string>> rows;
+	int keyCol = -1;
+	std::unordered_map<std::string, std::string> keyOwner; // lowercase key -> mod id ("" = base)
+	int appended = 0;
+};
+
+static bool Datatable_InitAppendWork(DatatableAppendWork& w, DiskTableBlock* const base)
+{
+	const DataTableHeader& h = base->header;
+	w.base = base;
+	for (int c = 0; c < h.columnCount; c++)
+	{
+		w.names.push_back(h.columnData[c].name ? h.columnData[c].name : "");
+		w.types.push_back(h.columnData[c].type);
+		if (w.keyCol < 0 && h.columnData[c].type == DTCOL_STRING)
+			w.keyCol = c;
+	}
+	if (w.keyCol < 0)
+		return false;
+
+	w.rows.reserve(static_cast<size_t>(h.rowCount));
+	for (int r = 0; r < h.rowCount; r++)
+	{
+		std::vector<std::string> row(static_cast<size_t>(h.columnCount));
+		for (int c = 0; c < h.columnCount; c++)
+			row[static_cast<size_t>(c)] = Datatable_CellToString(h, r, c);
+		w.keyOwner.emplace(Datatable_Lower(row[static_cast<size_t>(w.keyCol)]), std::string());
+		w.rows.push_back(std::move(row));
+	}
+	return true;
+}
+
+// Appends one mod file's rows to w. Returns rows taken; a malformed file takes none.
+static int Datatable_AppendModFile(DatatableAppendWork& w, const char* modId, const char* csvPath, const char* assetPath)
+{
+	std::vector<std::string> lines;
+	if (!Datatable_ReadLines(csvPath, lines) || lines.empty())
+	{
+		Warning(eDLL_T::RTECH, "[DiskDatatable] Mod '%s' declares an append to '%s' but '%s' is missing or empty\n",
+			modId, assetPath, csvPath);
+		return 0;
+	}
+
+	std::vector<std::string> header = Datatable_SplitCSVLine(lines[0].c_str());
+	const int nModCols = static_cast<int>(header.size());
+	if (nModCols <= 0 || nModCols > DATATABLE_MAX_COLUMNS)
+	{
+		Warning(eDLL_T::RTECH, "[DiskDatatable] Mod '%s' append '%s': bad header\n", modId, csvPath);
+		return 0;
+	}
+
+	std::vector<int> colMap(static_cast<size_t>(nModCols), -1);
+	std::unordered_set<int> seen;
+	bool bHasKey = false;
+	for (int i = 0; i < nModCols; i++)
+	{
+		const std::string name = Datatable_Trimmed(header[static_cast<size_t>(i)]);
+		for (int c = 0; c < static_cast<int>(w.names.size()); c++)
+		{
+			if (!_stricmp(w.names[static_cast<size_t>(c)].c_str(), name.c_str()))
+			{
+				colMap[static_cast<size_t>(i)] = c;
+				break;
+			}
+		}
+		if (colMap[static_cast<size_t>(i)] < 0 || !seen.insert(colMap[static_cast<size_t>(i)]).second)
+		{
+			Warning(eDLL_T::RTECH, "[DiskDatatable] Mod '%s' append '%s': column '%s' is unknown or repeated in %s\n",
+				modId, csvPath, name.c_str(), assetPath);
+			return 0;
+		}
+		if (colMap[static_cast<size_t>(i)] == w.keyCol)
+			bHasKey = true;
+	}
+	if (!bHasKey)
+	{
+		Warning(eDLL_T::RTECH, "[DiskDatatable] Mod '%s' append '%s': key column '%s' is missing\n",
+			modId, csvPath, w.names[static_cast<size_t>(w.keyCol)].c_str());
+		return 0;
+	}
+
+	// An optional named type row (second or last line) must agree with the base.
+	size_t first = 1;
+	size_t last = lines.size();
+	for (int pass = 0; pass < 2 && last > first; pass++)
+	{
+		const size_t idx = pass == 0 ? first : last - 1;
+		const std::vector<std::string> cells = Datatable_SplitCSVLine(lines[idx].c_str());
+		if (!Datatable_IsTypeLine(cells, nModCols, false))
+			continue;
+		for (int i = 0; i < nModCols; i++)
+		{
+			std::string t = cells[static_cast<size_t>(i)];
+			Datatable_TrimInPlace(t);
+			if (Datatable_ParseColumnType(t.c_str(), false) != w.types[static_cast<size_t>(colMap[static_cast<size_t>(i)])])
+			{
+				Warning(eDLL_T::RTECH, "[DiskDatatable] Mod '%s' append '%s': column '%s' type '%s' differs from %s\n",
+					modId, csvPath, w.names[static_cast<size_t>(colMap[static_cast<size_t>(i)])].c_str(), t.c_str(), assetPath);
+				return 0;
+			}
+		}
+		if (pass == 0)
+			first++;
+		else
+			last--;
+	}
+
+	int taken = 0;
+	for (size_t l = first; l < last; l++)
+	{
+		const std::vector<std::string> cells = Datatable_SplitCSVLine(lines[l].c_str());
+		if (static_cast<int>(cells.size()) != nModCols)
+		{
+			Warning(eDLL_T::RTECH, "[DiskDatatable] Mod '%s' append '%s' line %zu: %zu cells, header has %d; row refused\n",
+				modId, csvPath, l + 1, cells.size(), nModCols);
+			continue;
+		}
+
+		std::vector<std::string> row(w.names.size());
+		for (int i = 0; i < nModCols; i++)
+			row[static_cast<size_t>(colMap[static_cast<size_t>(i)])] = cells[static_cast<size_t>(i)];
+
+		const std::string key = Datatable_Trimmed(row[static_cast<size_t>(w.keyCol)]);
+		if (!Datatable_IsModRowKey(key))
+		{
+			Warning(eDLL_T::RTECH, "[DiskDatatable] Mod '%s' append '%s': key '%s' must be <namespace>__<name> (a-z 0-9 _); row refused\n",
+				modId, csvPath, key.c_str());
+			continue;
+		}
+
+		const auto owner = w.keyOwner.find(key);
+		if (owner != w.keyOwner.end())
+		{
+			Warning(eDLL_T::RTECH, "[DiskDatatable] Mod '%s' append '%s': key '%s' already in %s (%s); row refused\n",
+				modId, csvPath, key.c_str(), assetPath, owner->second.empty() ? "base table" : owner->second.c_str());
+			continue;
+		}
+
+		if (taken >= DATATABLE_MAX_APPEND_ROWS || w.rows.size() >= static_cast<size_t>(DATATABLE_MAX_ROWS))
+		{
+			Warning(eDLL_T::RTECH, "[DiskDatatable] Mod '%s' append '%s': row cap reached at '%s'; rest refused\n",
+				modId, csvPath, key.c_str());
+			break;
+		}
+
+		w.keyOwner.emplace(key, modId);
+		w.rows.push_back(std::move(row));
+		++taken;
+	}
+	return taken;
+}
+
+static int Datatable_ApplyModAppends(std::unordered_map<uint64_t, DiskTableBlock*>& next)
+{
+	if (!ModSystem()->IsEnabled())
+		return 0;
+
+	struct PendingAppend
+	{
+		std::string modId;
+		std::string stem;
+		std::string csvPath;
+	};
+	std::vector<PendingAppend> pending;
+
+	ModSystem()->LockModList();
+	FOR_EACH_VEC(ModSystem()->GetResolvedModList(), i)
+	{
+		const CModSystem::ModInstance_t* const mod = ModSystem()->GetResolvedModList()[i];
+		if (!mod || !mod->IsEnabled() || !mod->datatableAppends.Count())
+			continue;
+
+		if (mod->realm != CModSystem::ModInstance_t::MOD_REALM_BOTH)
+		{
+			Warning(eDLL_T::RTECH, "[DiskDatatable] Mod '%s' appends data table rows but is not realm \"both\"; appends ignored\n",
+				mod->id.String());
+			continue;
+		}
+
+		FOR_EACH_VEC(mod->datatableAppends, j)
+		{
+			char csvPath[DATATABLE_MAX_PATH_LEN];
+			const int n = V_snprintf(csvPath, sizeof(csvPath), "%sdatatable_append\\%s.csv",
+				mod->GetBasePath().String(), mod->datatableAppends[j].String());
+			if (n <= 0 || static_cast<size_t>(n) >= sizeof(csvPath))
+				continue;
+			V_FixSlashes(csvPath, '\\');
+			pending.push_back({ mod->id.String(), mod->datatableAppends[j].String(), csvPath });
+		}
+	}
+	ModSystem()->UnlockModList();
+
+	std::stable_sort(pending.begin(), pending.end(), [](const PendingAppend& a, const PendingAppend& b)
+	{
+		return _stricmp(a.modId.c_str(), b.modId.c_str()) < 0;
+	});
+
+	std::unordered_map<uint64_t, DatatableAppendWork> work;
+	std::vector<uint64_t> order;
+
+	for (const PendingAppend& p : pending)
+	{
+		char assetPath[DATATABLE_MAX_PATH_LEN];
+		const int n = V_snprintf(assetPath, sizeof(assetPath), "datatable/%s.rpak", p.stem.c_str());
+		if (n <= 0 || static_cast<size_t>(n) >= sizeof(assetPath))
+			continue;
+		const uint64_t guid = Datatable_HashAssetPath(assetPath);
+
+		auto it = work.find(guid);
+		if (it == work.end())
+		{
+			const auto base = next.find(guid);
+			if (base == next.end())
+			{
+				Warning(eDLL_T::RTECH, "[DiskDatatable] Mod '%s' appends to '%s', which has no table under platform/datatable; ignored\n",
+					p.modId.c_str(), assetPath);
+				continue;
+			}
+
+			DatatableAppendWork w;
+			if (!Datatable_InitAppendWork(w, base->second))
+			{
+				Warning(eDLL_T::RTECH, "[DiskDatatable] '%s' has no string key column; mod appends ignored\n", assetPath);
+				continue;
+			}
+			it = work.emplace(guid, std::move(w)).first;
+			order.push_back(guid);
+		}
+
+		const int taken = Datatable_AppendModFile(it->second, p.modId.c_str(), p.csvPath.c_str(), assetPath);
+		it->second.appended += taken;
+		Msg(eDLL_T::RTECH, "[DiskDatatable] Append %s <- mod '%s': %d row(s)\n", assetPath, p.modId.c_str(), taken);
+	}
+
+	int tables = 0;
+	for (const uint64_t guid : order)
+	{
+		DatatableAppendWork& w = work[guid];
+		if (!w.appended)
+			continue;
+
+		DiskTableBlock* const merged = Datatable_BuildBlock(w.names, w.types, w.rows,
+			w.base->assetPath, w.base->assetPath);
+		if (!merged)
+		{
+			Warning(eDLL_T::RTECH, "[DiskDatatable] Could not rebuild '%s' with mod rows; base table kept\n",
+				w.base->assetPath);
+			continue;
+		}
+
+		next[guid] = merged;
+		Datatable_FreeBlock(w.base);
+		++tables;
+	}
+	return tables;
+}
+
 static void Datatable_LoadAllDiskFiles(void)
 {
 	std::unordered_map<uint64_t, DiskTableBlock*> next;
@@ -945,14 +1394,22 @@ static void Datatable_LoadAllDiskFiles(void)
 		return;
 	}
 
+	Datatable_FreeRetired();
+	s_nLoadBaseBlocks = s_nLiveBlocks;
+	s_nLoadBaseBytes = s_nLiveBytes;
+	s_bLoadBudget = true;
+
 	// Win32 against the process working directory, not IFileSystem: the S21
 	// client's filesystem vtable does not match this header's layout, and
 	// calling through it corrupts the caller's stack.
 	int loaded = Datatable_ScanRoot(next, s_datatableDiskBasePath);
 	const int loadedMods = Datatable_MergeModTables(next);
+	const int appendedTables = Datatable_ApplyModAppends(next);
+	s_bLoadBudget = false;
 
 	Datatable_Publish(std::move(next));
-	Msg(eDLL_T::RTECH, "[DiskDatatable] Loaded %d override(s), %d from mods\n", loaded + loadedMods, loadedMods);
+	Msg(eDLL_T::RTECH, "[DiskDatatable] Loaded %d override(s), %d from mods, %d table(s) with mod rows\n",
+		loaded + loadedMods, loadedMods, appendedTables);
 
 	{
 		WIN32_FIND_DATAA legacyFd;

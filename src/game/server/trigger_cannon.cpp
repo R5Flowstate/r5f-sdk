@@ -9,6 +9,7 @@
 
 #include "trigger_cannon.h"
 #include "jumppad_parity.h"
+#include "parallel_movement.h"
 #include "player.h"
 #include "baseentity.h"
 #include "entitylist.h" // g_serverEntityList
@@ -369,6 +370,21 @@ bool TriggerCannon_SetLaunchAirControlParams(void* pTrigger, float flSpeed, floa
 	return true;
 }
 
+bool TriggerCannon_GetAirControlParams(const void* pTrigger, float* pflSpeed, float* pflAccel)
+{
+	if (!pTrigger || !pflSpeed || !pflAccel)
+		return false;
+
+	if (TriggerCannon_ResolveNamed("m_airControlMoveSpeed", &s_nAirControlMoveSpeedOff) <= 0
+		|| TriggerCannon_ResolveNamed("m_airControlMoveAccel", &s_nAirControlMoveAccelOff) <= 0)
+		return false;
+
+	const uint8_t* const pBytes = static_cast<const uint8_t*>(pTrigger);
+	*pflSpeed = *reinterpret_cast<const float*>(pBytes + s_nAirControlMoveSpeedOff);
+	*pflAccel = *reinterpret_cast<const float*>(pBytes + s_nAirControlMoveAccelOff);
+	return true;
+}
+
 void TriggerCannon_OnJumpPadLaunched(void* pPlayer, void* pTrigger)
 {
 	if (!pPlayer || !pTrigger)
@@ -572,6 +588,60 @@ static bool TriggerCannon_IsFiniteVec(const float v[3])
 	return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
 }
 
+// Two view punches, soft then hard, both taking the trigger's m_punchRandomBoost.
+void TriggerPass_LaunchViewPunch(void* pPlayer, const void* pTrigger)
+{
+	if (!pPlayer || !pTrigger || !v_CalcPredictedViewPunch || !CPlayer__EyeAngles)
+		return;
+
+	uint8_t* const pPlayerBytes = static_cast<uint8_t*>(pPlayer);
+	const uint8_t* const pTrigBytes = static_cast<const uint8_t*>(pTrigger);
+	const float flRandomBoost = *reinterpret_cast<const float*>(pTrigBytes + TC_TRIG_OFF_PUNCHRANDOM);
+	const float* const pMins = reinterpret_cast<const float*>(pPlayerBytes + TC_PLAYER_OFF_MINS);
+	const float* const pMaxs = reinterpret_cast<const float*>(pPlayerBytes + TC_PLAYER_OFF_MAXS);
+	float softPunch[3] = {};
+	float hardPunch[3] = {};
+
+	for (int nPass = 0; nPass < 2; ++nPass)
+	{
+		TriggerCannon_EnsureAbsOrigin(pPlayer);
+
+		const float* const pOrigin = reinterpret_cast<const float*>(pPlayerBytes + TC_ENT_OFF_ABS_ORIGIN);
+		float originCopy[3] = { pOrigin[0], pOrigin[1], pOrigin[2] };
+
+		QAngle eyeAngles;
+		CPlayer__EyeAngles(reinterpret_cast<CPlayer*>(pPlayer), &eyeAngles);
+
+		const float flAmount = *reinterpret_cast<const float*>(
+			pTrigBytes + (nPass == 0 ? TC_TRIG_OFF_PUNCHSOFT : TC_TRIG_OFF_PUNCHHARD));
+
+		v_CalcPredictedViewPunch(nPass == 0 ? softPunch : hardPunch,
+			pOrigin, pMins, pMaxs,
+			reinterpret_cast<const float*>(&eyeAngles), originCopy,
+			flAmount, flRandomBoost);
+	}
+
+	if (v_CPlayer__ViewPunchBase)
+		v_CPlayer__ViewPunchBase(pPlayer, softPunch);
+
+	// The hard punch is added straight into m_vecPunchBase_Angle.
+	float* const pPunchBase = reinterpret_cast<float*>(pPlayerBytes + TC_PLAYER_OFF_PUNCHBASE);
+	if (TriggerCannon_IsFiniteVec(hardPunch)
+		&& (hardPunch[0] != 0.0f || hardPunch[1] != 0.0f || hardPunch[2] != 0.0f))
+	{
+		TriggerCannon_NotifyNetworkChange(pPlayerBytes, TC_PLAYER_OFF_PUNCHBASE_CB, TC_PLAYER_OFF_PUNCHBASE);
+		pPunchBase[0] += hardPunch[0];
+		pPunchBase[1] += hardPunch[1];
+		pPunchBase[2] += hardPunch[2];
+	}
+}
+
+void TriggerPass_GrappleDetach(void* pPlayer)
+{
+	if (pPlayer && *(static_cast<const uint8_t*>(pPlayer) + TC_PLAYER_OFF_GRAPPLEACTIVE) && v_CPlayer__GrappleDetach)
+		v_CPlayer__GrappleDetach(pPlayer);
+}
+
 //-----------------------------------------------------------------------------
 // Open a charge window at now + m_launchDelayAmount. One window, one presentation.
 //-----------------------------------------------------------------------------
@@ -653,8 +723,6 @@ static __int64 __fastcall Hook_CTriggerCylinderHeavy_EndTouch(void* self, void* 
 //-----------------------------------------------------------------------------
 // Strip wish along the launch; deny lurch. Window is solved flight time (no lock if unsolved).
 //-----------------------------------------------------------------------------
-static constexpr int TC_FLIGHT_LOCK_SLOTS = 32;
-
 // Horizontal launch dir is degenerate below this; a straight-up cannon has no
 // direction to lock against.
 static constexpr float TC_FLIGHT_LOCK_MIN_HORIZ = 1e-6f;
@@ -667,8 +735,15 @@ struct TriggerCannonFlightLock_t
 	float flDirY;
 };
 
-static TriggerCannonFlightLock_t s_flightLocks[TC_FLIGHT_LOCK_SLOTS] = {};
+// Indexed by edict so movement steps on different workers never share a slot.
+static TriggerCannonFlightLock_t s_flightLocks[MAX_PLAYERS] = {};
 static int s_nFlightLockDiagCount = 0;
+
+static TriggerCannonFlightLock_t* TriggerCannon_FlightLockSlot(const void* pPlayer)
+{
+	const int nSlot = pPlayer ? static_cast<int>(static_cast<const CBaseEntity*>(pPlayer)->GetEdict()) - 1 : -1;
+	return (nSlot >= 0 && nSlot < MAX_PLAYERS) ? &s_flightLocks[nSlot] : nullptr;
+}
 
 static float TriggerCannon_CurTime(void)
 {
@@ -681,13 +756,8 @@ static float TriggerCannon_CurTime(void)
 
 static TriggerCannonFlightLock_t* TriggerCannon_FindFlightLock(const void* pPlayer, float flNow)
 {
-	for (int i = 0; i < TC_FLIGHT_LOCK_SLOTS; ++i)
-	{
-		if (s_flightLocks[i].pPlayer == pPlayer && s_flightLocks[i].flExpireTime > flNow)
-			return &s_flightLocks[i];
-	}
-
-	return nullptr;
+	TriggerCannonFlightLock_t* const pSlot = TriggerCannon_FlightLockSlot(pPlayer);
+	return (pSlot && pSlot->pPlayer == pPlayer && pSlot->flExpireTime > flNow) ? pSlot : nullptr;
 }
 
 //-----------------------------------------------------------------------------
@@ -727,19 +797,7 @@ static void TriggerCannon_ArmFlightLock(const void* pPlayer, const void* pTrigge
 	const float flNow = TriggerCannon_CurTime();
 	const float flDuration = flFlight < flMax ? flFlight : flMax;
 
-	TriggerCannonFlightLock_t* pSlot = nullptr;
-	for (int i = 0; i < TC_FLIGHT_LOCK_SLOTS; ++i)
-	{
-		if (s_flightLocks[i].pPlayer == pPlayer)
-		{
-			pSlot = &s_flightLocks[i];
-			break;
-		}
-
-		if (!pSlot && s_flightLocks[i].flExpireTime <= flNow)
-			pSlot = &s_flightLocks[i];
-	}
-
+	TriggerCannonFlightLock_t* const pSlot = TriggerCannon_FlightLockSlot(pPlayer);
 	if (!pSlot)
 		return;
 
@@ -759,13 +817,9 @@ static void TriggerCannon_ArmFlightLock(const void* pPlayer, const void* pTrigge
 
 void TriggerCannon_CancelFlightLock(const void* pPlayer)
 {
-	if (!pPlayer)
-		return;
-	for (int i = 0; i < TC_FLIGHT_LOCK_SLOTS; ++i)
-	{
-		if (s_flightLocks[i].pPlayer == pPlayer)
-			s_flightLocks[i].flExpireTime = 0.0f;
-	}
+	TriggerCannonFlightLock_t* const pSlot = TriggerCannon_FlightLockSlot(pPlayer);
+	if (pSlot && pSlot->pPlayer == pPlayer)
+		pSlot->flExpireTime = 0.0f;
 }
 
 bool TriggerCannon_BeginFlightLock(void* pPlayer, void* pMoveData, float savedDir[3])
@@ -838,9 +892,7 @@ static void TriggerCannon_Launch(void* pCtx, void* pPlayer, void* pTrigger, floa
 
 	TriggerPass_EnterScriptCallback(pTrigger, pPlayer);
 
-	if (*reinterpret_cast<const uint8_t*>(pPlayerBytes + TC_PLAYER_OFF_GRAPPLEACTIVE)
-		&& v_CPlayer__GrappleDetach)
-		v_CPlayer__GrappleDetach(pPlayer);
+	TriggerPass_GrappleDetach(pPlayer);
 
 	// Straight set, and the direction is used raw -- the cannon has no
 	// normalisation and no vert-override fallback, unlike the jump pad.
@@ -852,51 +904,7 @@ static void TriggerCannon_Launch(void* pCtx, void* pPlayer, void* pTrigger, floa
 	if (v_CBaseEntity__SetGroundEntity)
 		v_CBaseEntity__SetGroundEntity(pPlayer, nullptr);
 
-	// Two view punches, soft then hard, both taking m_punchRandomBoost.
-	const float flRandomBoost = *reinterpret_cast<const float*>(pTrigBytes + TC_TRIG_OFF_PUNCHRANDOM);
-	float softPunch[3] = {};
-	float hardPunch[3] = {};
-
-	if (v_CalcPredictedViewPunch && CPlayer__EyeAngles)
-	{
-		const float* const pMins = reinterpret_cast<const float*>(pPlayerBytes + TC_PLAYER_OFF_MINS);
-		const float* const pMaxs = reinterpret_cast<const float*>(pPlayerBytes + TC_PLAYER_OFF_MAXS);
-
-		for (int nPass = 0; nPass < 2; ++nPass)
-		{
-			TriggerCannon_EnsureAbsOrigin(pPlayer);
-
-			const float* const pOrigin = reinterpret_cast<const float*>(
-				pPlayerBytes + TC_ENT_OFF_ABS_ORIGIN);
-			float originCopy[3] = { pOrigin[0], pOrigin[1], pOrigin[2] };
-
-			QAngle eyeAngles;
-			CPlayer__EyeAngles(reinterpret_cast<CPlayer*>(pPlayer), &eyeAngles);
-
-			const float flAmount = *reinterpret_cast<const float*>(
-				pTrigBytes + (nPass == 0 ? TC_TRIG_OFF_PUNCHSOFT : TC_TRIG_OFF_PUNCHHARD));
-
-			v_CalcPredictedViewPunch(nPass == 0 ? softPunch : hardPunch,
-				pOrigin, pMins, pMaxs,
-				reinterpret_cast<const float*>(&eyeAngles), originCopy,
-				flAmount, flRandomBoost);
-		}
-
-		if (v_CPlayer__ViewPunchBase)
-			v_CPlayer__ViewPunchBase(pPlayer, softPunch);
-
-		// The hard punch is added straight into m_vecPunchBase_Angle.
-		float* const pPunchBase = reinterpret_cast<float*>(pPlayerBytes + TC_PLAYER_OFF_PUNCHBASE);
-		if (TriggerCannon_IsFiniteVec(hardPunch)
-			&& (hardPunch[0] != 0.0f || hardPunch[1] != 0.0f || hardPunch[2] != 0.0f))
-		{
-			TriggerCannon_NotifyNetworkChange(pPlayerBytes,
-				TC_PLAYER_OFF_PUNCHBASE_CB, TC_PLAYER_OFF_PUNCHBASE);
-			pPunchBase[0] += hardPunch[0];
-			pPunchBase[1] += hardPunch[1];
-			pPunchBase[2] += hardPunch[2];
-		}
-	}
+	TriggerPass_LaunchViewPunch(pPlayer, pTrigger);
 
 	*reinterpret_cast<int*>(pPlayerBytes + TC_PLAYER_OFF_LANDINGTYPE) = 1;
 
@@ -981,6 +989,8 @@ static void TriggerCannon_FireCallback(void* pTrigger, const char* const pszFunc
 		nArgs = 2;
 	}
 
+	// The client script predicts neither the charge nor the launch presentation.
+	const CPredictionSuppressOff suppressOff;
 	g_pServerScript->ExecuteFunction(hFunc, args, nArgs, nullptr, nullptr);
 }
 
@@ -1143,6 +1153,12 @@ void TriggerPass_EnterScriptCallback(void* pTrigger, void* pOther)
 {
 	if (pTrigger && pOther && v_CTriggerCylinder__EnterScriptCallback)
 		v_CTriggerCylinder__EnterScriptCallback(pTrigger, pOther);
+}
+
+void TriggerPass_CylinderEndTouch(void* pTrigger, void* pOther)
+{
+	if (pTrigger && pOther && v_CTriggerCylinderHeavy__EndTouch)
+		v_CTriggerCylinderHeavy__EndTouch(pTrigger, pOther);
 }
 
 void TriggerPass_SetGroundEntityNull(void* pPlayer)

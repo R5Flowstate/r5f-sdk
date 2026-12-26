@@ -9,6 +9,8 @@
 
 inline void(*v_Physics_RunThinkFunctions)(bool bSimulating);
 
+bool Physics_TossAtRest(const void* pEnt);
+
 ///////////////////////////////////////////////////////////////////////////////
 class VPhysics_Main : public IDetour
 {

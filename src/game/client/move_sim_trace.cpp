@@ -15,7 +15,7 @@
 #include "game/client/autobunnyhop.h"
 #include "game/client/source_push.h"
 #if defined(SDK_WIP)
-#include "game/client/portal/portal_teleport.h"
+#include "slop/portal/client/portal_teleport.h"
 #endif // SDK_WIP
 
 //-----------------------------------------------------------------------------

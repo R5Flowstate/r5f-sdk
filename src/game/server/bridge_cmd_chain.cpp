@@ -24,7 +24,7 @@ static const char* const s_chainNames[CMDCHAIN_COUNT] = {
 	"intakeCalls", "intakeCmds", "intakeClamped",
 	"simCalls", "simStock", "simBot", "simExecuted", "simQueueLeft",
 	"wrapper", "wrapperBudgetDrop", "engineReturned", "startCmd",
-	"jetdrive", "energize", "laser", "execStamp", "simStarved",
+	"jetdrive", "energize", "laser", "execStamp", "simStarved", "simTrimmed",
 };
 
 // The stages a command must pass, in execution order. StartCommand is a witness
@@ -179,7 +179,7 @@ void CmdChain_Report(void)
 	CmdChain_FormatVerdict(szVerdict, sizeof(szVerdict));
 
 	Msg(eDLL_T::SERVER,
-		"[CHAIN] intake=%llu/%llu clamped=%llu sim=%llu(stock %llu bot %llu) exec=%llu queueLeft=%llu starve=%llu "
+		"[CHAIN] intake=%llu/%llu clamped=%llu sim=%llu(stock %llu bot %llu) exec=%llu trimmed=%llu queueLeft=%llu starve=%llu "
 		"wrap=%llu budgetDrop=%llu engRet=%llu startCmd=%llu jet=%llu nrg=%llu laser=%llu stamp=%llu "
 		"| last q=%d run=%d lead=%+.4f | %s\n",
 		static_cast<unsigned long long>(CmdChain_Get(CMDCHAIN_INTAKE_CALLS)),
@@ -189,6 +189,7 @@ void CmdChain_Report(void)
 		static_cast<unsigned long long>(CmdChain_Get(CMDCHAIN_SIM_STOCK)),
 		static_cast<unsigned long long>(CmdChain_Get(CMDCHAIN_SIM_BOT)),
 		static_cast<unsigned long long>(CmdChain_Get(CMDCHAIN_SIM_EXECUTED)),
+		static_cast<unsigned long long>(CmdChain_Get(CMDCHAIN_SIM_TRIMMED)),
 		static_cast<unsigned long long>(CmdChain_Get(CMDCHAIN_SIM_QUEUE_LEFT)),
 		static_cast<unsigned long long>(CmdChain_Get(CMDCHAIN_SIM_STARVED)),
 		static_cast<unsigned long long>(CmdChain_Get(CMDCHAIN_WRAPPER_ENTERED)),
@@ -231,9 +232,56 @@ static ConCommand bridge_cmd_chain_reset("bridge_cmd_chain_reset", CC_CmdChain_R
 // has no other code xrefs, so an entry here proves the RunCommand BODY executed
 // even in the case where our RunCommand detour is being skipped.
 //-----------------------------------------------------------------------------
+static ConVar bridge_cmd_nested_probe("bridge_cmd_nested_probe", "0", FCVAR_DEVELOPMENTONLY,
+	"[CMD-NESTED] logs the call stack when a command starts for a player already inside one "
+	"(its end clears the outer command's pointer). Value = how many to log.");
+
+static constexpr ptrdiff_t CHAIN_PLAYER_OFF_CURRENTCOMMAND = 0x6578;
+
+static void CmdChain_LogNestedStart(void* const player, void* const cmd)
+{
+	static std::atomic<int> s_nLogged{ 0 };
+	if (s_nLogged.fetch_add(1, std::memory_order_relaxed) >= bridge_cmd_nested_probe.GetInt())
+		return;
+
+	HMODULE hSelf = nullptr;
+	GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+		reinterpret_cast<LPCSTR>(&CmdChain_LogNestedStart), &hSelf);
+	const uintptr_t nSelf = reinterpret_cast<uintptr_t>(hSelf);
+	const uintptr_t nGame = g_GameDll.GetModuleBase();
+	const uintptr_t nGameSize = g_GameDll.GetModuleSize();
+
+	void* frames[32] = {};
+	const USHORT nFrames = RtlCaptureStackBackTrace(1, ARRAYSIZE(frames), frames, nullptr);
+	char szStack[768] = {};
+	size_t len = 0;
+	for (USHORT i = 0; i < nFrames && len < sizeof(szStack) - 24; i++)
+	{
+		const uintptr_t a = reinterpret_cast<uintptr_t>(frames[i]);
+		int n;
+		if (a >= nGame && a < nGame + nGameSize)
+			n = V_snprintf(szStack + len, sizeof(szStack) - len, " %llX", static_cast<unsigned long long>(a - nGame + 0x140000000ull));
+		else if (nSelf && a >= nSelf && a < nSelf + 0x4000000)
+			n = V_snprintf(szStack + len, sizeof(szStack) - len, " sv+%llX", static_cast<unsigned long long>(a - nSelf));
+		else
+			continue;
+		if (n <= 0)
+			break;
+		len += static_cast<size_t>(n);
+	}
+
+	const CPlayer* const pPlayer = static_cast<const CPlayer*>(player);
+	Warning(eDLL_T::SERVER, "[CMD-NESTED] edict %d: new cmd %p while cmd %p runs; callers:%s\n",
+		static_cast<int>(pPlayer->GetEdict()), cmd,
+		*reinterpret_cast<void* const*>(static_cast<const uint8_t*>(player) + CHAIN_PLAYER_OFF_CURRENTCOMMAND), szStack);
+}
+
 static void __fastcall Hook_CPlayerMove_StartCommand(void* thisp, void* player, void* moveHelper, void* cmd)
 {
 	CmdChain_Bump(CMDCHAIN_STARTCMD_ENTERED);
+	if (player && bridge_cmd_nested_probe.GetInt() > 0
+		&& *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(player) + CHAIN_PLAYER_OFF_CURRENTCOMMAND))
+		CmdChain_LogNestedStart(player, cmd);
 	v_CPlayerMove_StartCommand(thisp, player, moveHelper, cmd);
 }
 

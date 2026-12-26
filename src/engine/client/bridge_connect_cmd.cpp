@@ -14,7 +14,10 @@
 #include "tier1/convar.h"
 #include "tier1/strtools.h"
 #include "engine/cmd.h"
+#include "common/proto_oob.h"
 #include "engine/client/cl_rcon_launcher.h"
+#include "engine/client/local_lobby.h"
+#include "engine/client/mod_manager.h"
 
 static char s_deferredConnect[320];
 static bool s_insideDispatch = false;
@@ -211,6 +214,10 @@ static void Bridge_DispatchConnect(const char* host)
 	if (!host || !host[0])
 		host = "localhost";
 
+	const bool bOwnHost = LocalLobby_IsOwnHost(host);
+	LocalLobby_OnConnectRequest(host);
+	ModManager_OnConnect(bOwnHost);
+
 	if (!g_pCVar)
 	{
 		Warning(eDLL_T::ENGINE, "[BRIDGE-CONNECT] g_pCVar null\n");
@@ -272,13 +279,22 @@ static void Bridge_DispatchConnect(const char* host)
 	}
 
 	s_insideDispatch = true;
-	if (Bridge_IsTrueLoopbackHost(host))
+	const bool bLoopback = Bridge_IsTrueLoopbackHost(host);
+	if (bLoopback && (port <= 0 || port == PORT_SERVER))
 		V_snprintf(s_deferredConnect, sizeof(s_deferredConnect), "connect localhost\n");
+	else if (bLoopback)
+		V_snprintf(s_deferredConnect, sizeof(s_deferredConnect), "connect \"127.0.0.1:%d\"\n", port);
 	else
 		V_snprintf(s_deferredConnect, sizeof(s_deferredConnect), "connect \"%s\"\n", host);
 	s_insideDispatch = false;
-	Msg(eDLL_T::ENGINE, "[BRIDGE-CONNECT] deferred host='%s' port=%d loopback=%d\n",
-		host, port, Bridge_IsTrueLoopbackHost(host) ? 1 : 0);
+
+	char shown[320];
+	V_strncpy(shown, s_deferredConnect, sizeof(shown));
+	size_t nShown = strlen(shown);
+	while (nShown > 0 && (shown[nShown - 1] == '\n' || shown[nShown - 1] == '\r'))
+		shown[--nShown] = '\0';
+	Msg(eDLL_T::ENGINE, "[BRIDGE-CONNECT] deferred host='%s' port=%d loopback=%d line='%s'\n",
+		host, port, bLoopback ? 1 : 0, shown);
 }
 
 bool Bridge_ConnectToHost(const char* host, int port)

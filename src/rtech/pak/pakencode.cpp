@@ -94,16 +94,6 @@ bool Pak_EncodePakFile(const char* const inPakFile, const char* const outPakFile
 		return false;
 	}
 
-	CIOStream outPakStream;
-
-	if (!outPakStream.Open(outPakFile, CIOStream::Mode_e::Write))
-	{
-		Error(eDLL_T::RTECH, NO_ERROR, "%s: failed to open pak file '%s' for write!\n",
-			__FUNCTION__, outPakFile);
-
-		return false;
-	}
-
 	const size_t fileSize = inPakStream.GetSize();
 
 	// file appears truncated
@@ -199,7 +189,16 @@ bool Pak_EncodePakFile(const char* const inPakFile, const char* const outPakFile
 
 	Pak_ShowHeaderDetails(outPakHeader);
 
-	// this will be true if the entire buffer has been written
+	CIOStream outPakStream;
+
+	if (!outPakStream.Open(outPakFile, CIOStream::Mode_e::Write))
+	{
+		Error(eDLL_T::RTECH, NO_ERROR, "%s: failed to open pak file '%s' for write!\n",
+			__FUNCTION__, outPakFile);
+
+		return false;
+	}
+
 	outPakStream.Write(outPakBuf, outPakHeader->compressedSize);
 
 	Msg(eDLL_T::RTECH, "Compressed pak file to: '%s'\n", outPakFile);
@@ -326,16 +325,6 @@ bool Pak_EncodePakFileOodle(const char* const inPakFile, const char* const outPa
 		return false;
 	}
 
-	CIOStream outPakStream;
-
-	if (!outPakStream.Open(outPakFile, CIOStream::Mode_e::Write))
-	{
-		Error(eDLL_T::RTECH, NO_ERROR, "%s: failed to open pak file '%s' for write!\n",
-			__FUNCTION__, outPakFile);
-
-		return false;
-	}
-
 	const size_t fileSize = inPakStream.GetSize();
 
 	// file appears truncated
@@ -429,7 +418,16 @@ bool Pak_EncodePakFileOodle(const char* const inPakFile, const char* const outPa
 
 	Pak_ShowHeaderDetails(reinterpret_cast<const PakFileHeader_s*>(outPakBuf));
 
-	// this will be true if the entire buffer has been written
+	CIOStream outPakStream;
+
+	if (!outPakStream.Open(outPakFile, CIOStream::Mode_e::Write))
+	{
+		Error(eDLL_T::RTECH, NO_ERROR, "%s: failed to open pak file '%s' for write!\n",
+			__FUNCTION__, outPakFile);
+
+		return false;
+	}
+
 	outPakStream.Write(outPakBuf, finalSize);
 
 	Msg(eDLL_T::RTECH, "Oodle-compressed pak '%s' -> '%s' (%zu -> %llu bytes, %.1f%% of original)\n",
@@ -533,16 +531,6 @@ bool Pak_EncodePakFile(const char* const inPakFile, const char* const outPakFile
 		return false;
 	}
 
-	CIOStream outPakStream;
-
-	if (!outPakStream.Open(outPakFile, CIOStream::Mode_e::Write))
-	{
-		Error(eDLL_T::RTECH, NO_ERROR, "%s: failed to open pak file '%s' for write!\n",
-			__FUNCTION__, outPakFile);
-
-		return false;
-	}
-
 	const size_t fileSize = inPakStream.GetSize();
 
 	// file appears truncated
@@ -638,7 +626,16 @@ bool Pak_EncodePakFile(const char* const inPakFile, const char* const outPakFile
 
 	Pak_ShowHeaderDetails(outPakHeader);
 
-	// this will be true if the entire buffer has been written
+	CIOStream outPakStream;
+
+	if (!outPakStream.Open(outPakFile, CIOStream::Mode_e::Write))
+	{
+		Error(eDLL_T::RTECH, NO_ERROR, "%s: failed to open pak file '%s' for write!\n",
+			__FUNCTION__, outPakFile);
+
+		return false;
+	}
+
 	outPakStream.Write(outPakBuf, outPakHeader->compressedSize);
 
 	Msg(eDLL_T::RTECH, "Compressed pak file to: '%s'\n", outPakFile);

@@ -20,9 +20,10 @@
 #include "networksystem/spire.h"
 #include "networksystem/bansystem.h"
 #include "game/shared/scriptnetdata_limits.h"
+#include "game/server/sndc_s30_remap.h"
 #include "ebisusdk/EbisuSDK.h"
 #include "public/edict.h"
-#include "pluginsystem/pluginsystem.h"
+#include "pluginsystem/pluginhost.h"
 #include "game/server/gameinterface.h"
 #include "engine/server/datablock_oversized.h"
 #include "filesystem/filesystem.h"
@@ -438,8 +439,58 @@ void CServer::RejectConnection(int iSocket, netadr_t* pNetAdr, const char* szMes
 // *pChallenge - 
 // Output: pointer to client instance on success, nullptr on failure
 //---------------------------------------------------------------------------------
+static bool Loopback_AccountHeld(CServer* pServer, PlatformUserId_t nId)
+{
+	if (!pServer)
+		return false;
+
+	int nMax = pServer->GetMaxClients();
+	if (nMax < 0)
+		nMax = 0;
+	if (nMax > MAX_PLAYERS)
+		nMax = MAX_PLAYERS;
+
+	for (int i = 0; i < nMax; ++i)
+	{
+		CClient* const pClient = pServer->GetClient(i);
+		if (!pClient || !pClient->GetNetChan() || !pClient->IsConnected())
+			continue;
+		if (pClient->GetPlatformUserId() == nId)
+			return true;
+	}
+	return false;
+}
+
+static int Loopback_RewriteDuplicateAccount(CServer* pServer, user_creds_s* pChallenge)
+{
+	if (!ConnectLoopbackOnly_Enabled() || !pServer || !pChallenge)
+		return 0;
+	if (!Loopback_AccountHeld(pServer, pChallenge->personaId))
+		return 0;
+
+	const PlatformUserId_t nOld = pChallenge->personaId;
+	for (int n = 0; n < MAX_PLAYERS; ++n)
+	{
+		const PlatformUserId_t nNew = static_cast<PlatformUserId_t>(FAKE_BASE_NUCLEUD_ID) + 1 + static_cast<PlatformUserId_t>(n);
+		if (Loopback_AccountHeld(pServer, nNew))
+			continue;
+		pChallenge->personaId = nNew;
+		Warning(eDLL_T::SERVER, "[LOOPBACK-ONLY] duplicate account %llu -> %llu\n",
+			static_cast<unsigned long long>(nOld),
+			static_cast<unsigned long long>(nNew));
+		return n + 1;
+	}
+	return 0;
+}
+
 CClient* CServer::ConnectClient(CServer* pServer, user_creds_s* pChallenge)
 {
+	if (pServer && pChallenge && !ConnectLoopbackOnly_Allow(pChallenge->netAdr))
+	{
+		pServer->RejectConnection(pServer->m_Socket, &pChallenge->netAdr, "loopback only");
+		return nullptr;
+	}
+
 	// Challenge-bind the password tag before any validation reads it.
 	ConnectPasswordGate_FilterTag(pChallenge);
 
@@ -458,6 +509,10 @@ CClient* CServer::ConnectClient(CServer* pServer, user_creds_s* pChallenge)
 		}
 		return nullptr;
 	}
+
+	int nDupSuffix = 0;
+	if (pServer && pChallenge)
+		nDupSuffix = Loopback_RewriteDuplicateAccount(pServer, pChallenge);
 
 	char* pszPersonaName = pChallenge->personaName;
 	PlatformUserId_t nUserID = pChallenge->personaId;
@@ -562,17 +617,48 @@ CClient* CServer::ConnectClient(CServer* pServer, user_creds_s* pChallenge)
 		return nullptr;
 	}
 
+	char szDupName[40];
+	if (nDupSuffix > 0 && pszPersonaName && pszPersonaName[0])
+	{
+		LoopbackName_Format(pszPersonaName, nDupSuffix, szDupName, sizeof(szDupName));
+		Warning(eDLL_T::SERVER, "[LOOPBACK-ONLY] duplicate account name '%s' -> '%s'\n",
+			pszPersonaName, szDupName);
+		pszPersonaName = szDupName;
+		pChallenge->personaName = szDupName;
+		LoopbackName_Arm(nUserID, nDupSuffix);
+	}
+
 	if (g_bS21BridgeVerbose)
 		Msg(eDLL_T::SERVER, "S21 Bridge: Calling engine ConnectClient...\n");
 	CClient* const pClient = CServer__ConnectClient(pServer, pChallenge);
+	LoopbackName_Bind(pClient, nUserID, nDupSuffix);
 	if (g_bS21BridgeVerbose)
 		Msg(eDLL_T::SERVER, "S21 Bridge: Engine ConnectClient returned %p\n", pClient);
 
-	for (auto& callback : !PluginSystem()->GetConnectClientCallbacks())
+	if (pClient)
 	{
-		if (!pClient)
-			break;
-		if (!callback.Function()(pServer, pClient, pChallenge))
+		int nSlot = -1;
+		if (g_pServer)
+		{
+			for (int i = 0; i < MAX_PLAYERS; ++i)
+			{
+				if (g_pServer->GetClient(i) == pClient)
+				{
+					nSlot = i;
+					break;
+				}
+			}
+		}
+		if (nSlot < 0)
+		{
+			static bool s_bPluginSlotWarn = false;
+			if (!s_bPluginSlotWarn)
+			{
+				s_bPluginSlotWarn = true;
+				Warning(eDLL_T::SERVER, "[PLUGIN] connect client has no slot\n");
+			}
+		}
+		else if (!PluginHost_OnClientConnect(nSlot))
 		{
 			pClient->Disconnect(REP_MARK_BAD, "#Valve_Reject_Banned");
 			return nullptr;
@@ -640,6 +726,8 @@ void CServer::BroadcastMessage(CNetMessage* const msg, const bool onlyActive, co
 //---------------------------------------------------------------------------------
 void CServer::RunFrame(CServer* pServer)
 {
+	// S30 script netvar slot maps, before this frame's snapshots.
+	SNDCS30_Frame();
 	CServer__RunFrame(pServer);
 
 	// Flush dirty SNDC extension vars to clients via NET_ScriptMessage
@@ -647,11 +735,168 @@ void CServer::RunFrame(CServer* pServer)
 	DataBlockOversized_Pump(pServer);
 }
 
+//---------------------------------------------------------------------------------
+// Purpose: walk C2S_CONNECT with the stock handler's reads and reject a userinfo
+// nameIndex past the name table, or a body the walk cannot finish (the stock
+// handler rejects that as truncated too).
+//---------------------------------------------------------------------------------
+static constexpr unsigned int kConnectUserInfoNameCount = 36; // table entries; [0] marks an explicit name
+
+static bool ConnectPacket_Reject(const char* const pszWhy, const unsigned int nValue)
+{
+	static volatile LONG s_nRejects = 0;
+	if (InterlockedIncrement(&s_nRejects) <= 16)
+		Warning(eDLL_T::SERVER, "[CONNECT-GUARD] C2S_CONNECT rejected: %s (%u)\n", pszWhy, nValue);
+
+	return false;
+}
+
+static bool ConnectPacket_NameIndexesValid(const netpacket_t* const pPacket)
+{
+	if (!pPacket)
+		return true;
+
+	bf_read probe = pPacket->message;
+	if (probe.ReadByte() != 'A') // C2S_CONNECT
+		return true;
+
+	if (probe.IsOverflowed())
+		return true;
+
+	// C2S_CONNECT prefix, matching CServer::ProcessC2S_Connect.
+	probe.ReadLong(); // client protocol
+	probe.ReadLong(); // protocol version
+	probe.ReadLong(); // challenge
+	probe.ReadLong(); // reservation
+	probe.ReadByte(); // platform
+	probe.ReadLongLong(); // persona id
+
+	char text[1024];
+	probe.ReadString(text, 256, false); // persona name
+	probe.ReadString(text, 256, false); // server filter
+
+	probe.ReadLongLong(); // playlist CRC
+	probe.ReadLongLong(); // persistence version
+	probe.ReadLong();     // persistence CRC
+	probe.ReadLongLong(); // entitlements CRC
+
+	uint64_t entitlements = 0;
+	probe.ReadBits(&entitlements, 64);
+
+	const unsigned int balanceCount = probe.ReadUBitLong(8);
+	for (unsigned int i = 0; i < balanceCount; ++i)
+		probe.ReadUBitLong(16);
+
+	probe.ReadOneBit(); // requested spectator
+	probe.ReadOneBit(); // low violence
+	probe.ReadOneBit(); // trial
+	probe.ReadOneBit(); // force EA access
+	const bool hasOriginToken = probe.ReadOneBit() != 0;
+
+	if (hasOriginToken)
+		probe.ReadString(text, sizeof(text), false);
+
+	probe.ReadLong(); // CONNECTIONLESS_SENTINEL
+
+	if (probe.IsOverflowed())
+		return ConnectPacket_Reject("body ends before the userinfo block", 0);
+
+	const unsigned int userInfoCount = probe.ReadByte();
+	for (unsigned int i = 0; i < userInfoCount; ++i)
+	{
+		const unsigned int nameIndex = probe.ReadUBitLong(6);
+
+		if (probe.IsOverflowed())
+			return ConnectPacket_Reject("userinfo truncated at entry", i);
+
+		if (nameIndex >= kConnectUserInfoNameCount)
+			return ConnectPacket_Reject("userinfo nameIndex past the table", nameIndex);
+
+		if (nameIndex == 0)
+			probe.ReadString(text, 256, false); // explicit name
+
+		probe.ReadString(text, 256, false); // value
+
+		if (probe.IsOverflowed())
+			return ConnectPacket_Reject("userinfo truncated at entry", i);
+	}
+
+	return true;
+}
+
+static bool ChallengePacket_Valid(const netpacket_t* const pPacket)
+{
+	if (!pPacket)
+		return true;
+
+	bf_read probe = pPacket->message;
+	if (probe.ReadByte() != 'H') // C2S_CHALLENGE
+		return true;
+
+	char commandName[16] = {};
+	if (!probe.ReadString(commandName, sizeof(commandName), false))
+		return false;
+
+	probe.ReadLongLong(); // nucleus id
+
+	return !probe.IsOverflowed();
+}
+
+bool CServer::ProcessConnectionlessPacket(CServer* pServer, netpacket_t* pPacket)
+{
+	if (pPacket &&
+		(!ConnectPacket_NameIndexesValid(pPacket) || !ChallengePacket_Valid(pPacket)))
+	{
+		return false;
+	}
+
+	return CServer__ProcessConnectionlessPacket(pServer, pPacket);
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// The reason is the format string of the engine's variadic printf and no
+// arguments follow it, so a '%' in non-literal text reads (or %n writes) the
+// caller's frame. Every literal reason the engine passes is '%'-free.
+static int64_t CClient_DisconnectBySlot_NoFormat(int64_t pThis, int16_t nSlot, const char* szReason)
+{
+	if (!szReason)
+		return CClient__DisconnectBySlot(pThis, nSlot, szReason);
+
+	bool bSpecifier = false;
+	for (const char* p = szReason; *p != '\0'; ++p)
+	{
+		if (*p == '%')
+		{
+			bSpecifier = true;
+			break;
+		}
+	}
+
+	if (!bSpecifier)
+		return CClient__DisconnectBySlot(pThis, nSlot, szReason);
+
+	char szEscaped[0x400];
+	int nOut = 0;
+	for (const char* p = szReason; *p != '\0' && nOut < static_cast<int>(sizeof(szEscaped)) - 3; ++p)
+	{
+		if (*p == '%')
+			szEscaped[nOut++] = '%';
+
+		szEscaped[nOut++] = *p;
+	}
+	szEscaped[nOut] = '\0';
+
+	Warning(eDLL_T::SERVER, "[DISC-FMT] disconnect reason escaped (%d bytes)\n", nOut);
+	return CClient__DisconnectBySlot(pThis, nSlot, szEscaped);
+}
+
 ///////////////////////////////////////////////////////////////////////////////
 void VServer::Detour(const bool bAttach) const
 {
 	DetourSetup(&CServer__RunFrame, &CServer::RunFrame, bAttach);
 	DetourSetup(&CServer__ConnectClient, &CServer::ConnectClient, bAttach);
+	DetourSetup(&CServer__ProcessConnectionlessPacket, &CServer::ProcessConnectionlessPacket, bAttach);
+	DetourSetup(&CClient__DisconnectBySlot, &CClient_DisconnectBySlot_NoFormat, bAttach);
 }
 
 ///////////////////////////////////////////////////////////////////////////////

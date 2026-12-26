@@ -14,7 +14,7 @@
 #include <cstring>
 
 // gpGlobals is defined in the game module (same pattern as mantle_boost / jetdrive).
-extern CGlobalVars* gpGlobals;
+#include "game/server/game_globals.h"
 
 //-----------------------------------------------------------------------------
 // Raw layout -- -verified (r5apex_ds, base).
@@ -98,7 +98,7 @@ static ConVar sdk_slip_dump_auto("sdk_slip_dump_auto", "0", FCVAR_DEVELOPMENTONL
 	"When 1 and sdk_slip_diag>=1, auto [SLIP-MAP] dump once per map so you can "
 	"see every slip origin without hunting. Manual: sdk_slip_dump. Default 0.");
 
-// Materialize map-baked -1 sentinels into real force numbers. Default OFF.
+// Materialize map-baked -1 sentinels into real force numbers.
 static ConVar sdk_slip_materialize("sdk_slip_materialize", "0", FCVAR_RELEASE | FCVAR_GAMEDLL,
 	"When 1, replace entity m_slipSpeed/m_slipAcceleration < 0 with the player "
 	"class settings defaults (from resolved SettingsFieldFinders). Map KVs of "
@@ -428,8 +428,7 @@ static void SlipDiag_MaybeAutoDumpMap(void)
 }
 
 //-----------------------------------------------------------------------------
-// StartTouch -- enter-slip diagnostic (the primary ask).
-// Native path: BaseTrigger StartTouch, then if IsPlayer and
+// StartTouch -- enter-slip diagnostic (the primary ask).// Native path: BaseTrigger StartTouch, then if IsPlayer and
 // not already listed, append this trigger's EHANDLE and bump count (cap 16).
 //-----------------------------------------------------------------------------
 static __int64 __fastcall Hook_CTriggerSlip_StartTouch(void* self, void* other)
@@ -627,6 +626,12 @@ void SlipDiag_AfterFullWalkMove(void* ctx)
 //-----------------------------------------------------------------------------
 // IDetour
 //-----------------------------------------------------------------------------
+void TriggerSlip_StartTouchNow(void* pTrigger, void* pPlayer)
+{
+	if (pTrigger && pPlayer && v_CTriggerSlip__StartTouch)
+		v_CTriggerSlip__StartTouch(pTrigger, pPlayer);
+}
+
 void VTriggerSlipDiag::GetAdr(void) const
 {
 	LogFunAdr("CTriggerSlip::StartTouch", v_CTriggerSlip__StartTouch);

@@ -28,7 +28,8 @@
 #include "game/server/player.h"
 #include "engine/server/server.h"
 #include "engine/client/client.h"
-extern CGlobalVars* gpGlobals;
+#include "engine/world_extent.h"
+#include "game/server/game_globals.h"
 
 #include <cmath>
 #include <utility>
@@ -239,11 +240,38 @@ static void DeathField_EnsurePlayersInDefaultRealm(void)
 	}
 }
 
+static bool DeathField_ValueOk(const float v, const float flCeil)
+{
+	return std::isfinite(v) && fabsf(v) <= flCeil;
+}
+
+static bool DeathField_ParamsOk(float x, float y, float z,
+	float radiusStart, float radiusEnd, float timeStart, float timeEnd)
+{
+	const float flCoord = WorldExtent_MaxCoord();
+	if (!DeathField_ValueOk(x, flCoord) || !DeathField_ValueOk(y, flCoord) || !DeathField_ValueOk(z, flCoord))
+		return false;
+	return DeathField_ValueOk(radiusStart, 1e6f) && DeathField_ValueOk(radiusEnd, 1e6f)
+		&& DeathField_ValueOk(timeStart, 1e6f) && DeathField_ValueOk(timeEnd, 1e6f);
+}
+
+static void DeathField_WarnBadParams(void)
+{
+	static int s_nWarns = 0;
+	if (s_nWarns++ < 8)
+		Warning(eDLL_T::SERVER, "[DEATHFIELD] refused non-finite or huge ring params\n");
+}
+
 static void DeathField_ApplyParams(int index, float x, float y, float z,
 	float radiusStart, float radiusEnd, float timeStart, float timeEnd)
 {
 	if (index < 0 || index >= MAX_DEATHFIELDS)
 		return;
+	if (!DeathField_ParamsOk(x, y, z, radiusStart, radiusEnd, timeStart, timeEnd))
+	{
+		DeathField_WarnBadParams();
+		return;
+	}
 
 	DeathFieldData_t& df = s_deathFields[index];
 	df.isActive    = true;
@@ -958,6 +986,14 @@ SQRESULT Script_DeathField_SetOrigin(HSQUIRRELVM v)
 
 	if (index >= 0 && index < MAX_DEATHFIELDS)
 	{
+		const float flCoord = WorldExtent_MaxCoord();
+		if (!DeathField_ValueOk(origin->x, flCoord)
+			|| !DeathField_ValueOk(origin->y, flCoord)
+			|| !DeathField_ValueOk(origin->z, flCoord))
+		{
+			DeathField_WarnBadParams();
+			SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+		}
 		s_deathFields[index].originX = origin->x;
 		s_deathFields[index].originY = origin->y;
 		s_deathFields[index].originZ = origin->z;
@@ -978,6 +1014,12 @@ SQRESULT Script_DeathField_SetRadiusStartEnd(HSQUIRRELVM v)
 
 	if (index >= 0 && index < MAX_DEATHFIELDS)
 	{
+		if (!DeathField_ValueOk(static_cast<float>(start), 1e6f)
+			|| !DeathField_ValueOk(static_cast<float>(end), 1e6f))
+		{
+			DeathField_WarnBadParams();
+			SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+		}
 		s_deathFields[index].radiusStart = static_cast<float>(start);
 		s_deathFields[index].radiusEnd = static_cast<float>(end);
 		DeathField_Commit(static_cast<int>(index));
@@ -997,6 +1039,12 @@ SQRESULT Script_DeathField_SetTimeStartEnd(HSQUIRRELVM v)
 
 	if (index >= 0 && index < MAX_DEATHFIELDS)
 	{
+		if (!DeathField_ValueOk(static_cast<float>(start), 1e6f)
+			|| !DeathField_ValueOk(static_cast<float>(end), 1e6f))
+		{
+			DeathField_WarnBadParams();
+			SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+		}
 		s_deathFields[index].timeStart = static_cast<float>(start);
 		s_deathFields[index].timeEnd = static_cast<float>(end);
 		DeathField_Commit(static_cast<int>(index));

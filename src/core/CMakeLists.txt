@@ -1,11 +1,25 @@
 cmake_minimum_required( VERSION 3.16 )
 
-# Prefer the Windows `py` launcher, then python3/python from PATH. No machine-local
-# absolute fallbacks -- set SDK_PYTHON_EXECUTABLE on the cmake command line if needed.
+# Prefer the Windows `py` launcher, then python3/python from PATH. Probe each
+# candidate so a broken shim (for example the WindowsApps py.exe alias) is
+# skipped rather than failing every pre-build check. No machine-local absolute
+# fallbacks -- set SDK_PYTHON_EXECUTABLE on the cmake command line if needed.
 if( NOT SDK_PYTHON_EXECUTABLE )
-	find_program( SDK_PYTHON_EXECUTABLE NAMES py python3 python
-		DOC "Python launcher for build-time checks"
-	)
+	foreach( _sdk_py_name py python3 python )
+		unset( _sdk_py_candidate CACHE )
+		find_program( _sdk_py_candidate NAMES ${_sdk_py_name} )
+		if( _sdk_py_candidate )
+			execute_process(
+				COMMAND "${_sdk_py_candidate}" -c "import sys"
+				RESULT_VARIABLE _sdk_py_rc
+				OUTPUT_QUIET ERROR_QUIET
+			)
+			if( _sdk_py_rc EQUAL 0 )
+				set( SDK_PYTHON_EXECUTABLE "${_sdk_py_candidate}" CACHE FILEPATH "Python launcher for build-time checks" FORCE )
+				break()
+			endif()
+		endif()
+	endforeach()
 endif()
 
 macro( add_sdk_project PROJECT_NAME )
@@ -301,8 +315,18 @@ else()
 	message( STATUS "check_convar_names: no python found; skipping for ${PROJECT_NAME}" )
 endif()
 
+# Fail the build when a detour or send proxy newly reaches an expensive call.
+set( HOT_PATH_CHECK_SCRIPT "${ENGINE_SOURCE_DIR}/../tools/check_hot_path.py" )
+if( SDK_PYTHON_EXECUTABLE AND EXISTS "${HOT_PATH_CHECK_SCRIPT}" )
+	add_custom_command( TARGET ${PROJECT_NAME} PRE_BUILD
+		COMMAND "${SDK_PYTHON_EXECUTABLE}" "${HOT_PATH_CHECK_SCRIPT}"
+		COMMENT "check_hot_path (${PROJECT_NAME})"
+		VERBATIM
+	)
+endif()
+
 add_custom_command( TARGET ${PROJECT_NAME} POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -P ${ENGINE_SOURCE_DIR}/cmake/PostBuild.cmake
+    COMMAND ${CMAKE_COMMAND} "-DPRODUCT=${PROJECT_NAME}" -P ${ENGINE_SOURCE_DIR}/cmake/PostBuild.cmake
 )
 
 if( ${PROJECT_NAME} STREQUAL "server" )

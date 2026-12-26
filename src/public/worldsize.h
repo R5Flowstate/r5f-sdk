@@ -22,6 +22,11 @@
 #define MAX_COORD_FLOAT				(65536.0f)
 #define MIN_COORD_FLOAT				(-MAX_COORD_FLOAT)
 
+// The bridge runs the world 1<<WORLD_EXTENT_SHIFT times wider than stock. Client and dedi
+// must agree: the bitcoord integer width and the cell origin offset are wire format.
+#define WORLD_EXTENT_SHIFT			2
+#define MAX_WORLD_COORD_FLOAT		(MAX_COORD_FLOAT * (1 << WORLD_EXTENT_SHIFT))
+
 // Width of the coord system, which is TOO BIG to send as a client/server coordinate value
 #define COORD_EXTENT				(2*MAX_COORD_INTEGER)
 

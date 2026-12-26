@@ -126,6 +126,7 @@ constexpr uint32_t SP_FLAGS         = 0x58;
 constexpr uint32_t SP_OFFSET        = 0x78;
 constexpr uint32_t SP_EXCLUDEDTNAME = 0x30;
 constexpr uint32_t SP_CHILDTABLE    = 0x70;
+constexpr uint32_t SP_DATATABLEPROXY = 0x68; // DPT_DataTable: returns the child's struct base
 constexpr uint32_t SP_PARENTTABLE   = 0x08;
 
 constexpr uint32_t FACT_CLASSNAME = 0x00;
@@ -252,12 +253,20 @@ const uint8_t* DTExtend_FindPropTemplateInTree(const uint8_t* table, int type, i
 const uint8_t* DTExtend_FindCleanTemplateProp(int type);
 int DTExtend_FindExistingPropIdx(const uint8_t* props, const int nProps, const char* propName);
 void DTExtend_FixParentTablesInTree(uint8_t* table, int depth = 0);
+uint8_t* DTExtend_AllocSyntheticTable(const char* name, int nProps);
+void DTExtend_InitSyntheticDataTableProp(uint8_t* dst, const uint8_t* dataTableTemplate,
+	const char* propName, uint8_t* childTable);
 void DTExtend_RebuildSendTableCache(void** tables, int count, const char* reason);
 void DTExtend_RecursiveOffhandFind(uint8_t* table, OffhandFindCtx& ctx, int depth);
 void DTExtend_RetargetNonRewindSendProps(void);
 bool DTExtend_RetargetTriggerSlipSphereWrapper(uint8_t* wrapperRoot);
 bool DTExtend_BuildMaterialHarvesterWrapper(uint8_t* wrapperRoot, uint8_t* parentWrapper, ClonePool& pool);
 bool DTExtend_MaterialHarvesterStateHasBacking(void);
+bool DTExtend_BuildVoidNexusWrapper(uint8_t* wrapperRoot, uint8_t* parentWrapper, ClonePool& pool);
+bool DTExtend_VoidNexusStateHasBacking(void);
+bool DTExtend_ArsenalStateHasBacking(void);
+// m_cooldown[6] of a prop_void_nexus (end times per squad slot); null for any other entity.
+float* DTExtend_VoidNexusCooldowns(void* pEntity);
 bool DTExtend_AppendSuppressedByRename(const char* tableName, const char* propName);
 bool DTExtend_AppendSuppressedByWireLever(const char* tableName, const char* propName);
 int PatchEntityCreateAllocImm(uintptr_t createFn, uint32_t targetSize, const char* tag,

@@ -55,4 +55,7 @@ struct NetGameServer_t
 	// aggregate initialization in several places, and a field inserted higher up
 	// silently shifts every value after it.
 	string region;
+
+	// Simulation rate in Hz; 0 when the listing does not report it.
+	int tickRate = NULL;
 };

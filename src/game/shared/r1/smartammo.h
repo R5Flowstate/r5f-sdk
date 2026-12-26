@@ -1,5 +1,8 @@
 #ifndef SHARED_SMARTAMMO_H
 #define SHARED_SMARTAMMO_H
+#include "game/shared/predictioncopy.h"
+
+#define SMART_AMMO_TRACKER_MAX_TARGETS 8
 
 class SmartAmmo_WeaponData
 {
@@ -26,5 +29,28 @@ class SmartAmmo_WeaponData
 
 // Client's class is identical.
 typedef SmartAmmo_WeaponData SmartAmmo_WeaponData_Client;
+
+// Per active weapon in CUserCmd; the dedi's ReadUserCmd decodes every field as a raw
+// 32-bit value and lag compensation walks targetCount handles.
+struct SmartAmmo_UnlagData
+{
+	void Reset(void)
+	{
+		sourceEntHandle.Term();
+		targetCount = 0;
+
+		for (int i = 0; i < SMART_AMMO_TRACKER_MAX_TARGETS; ++i)
+		{
+			targetEntHandles[i].Term();
+			targetFlags[i] = 0;
+		}
+	}
+
+	CBaseHandle sourceEntHandle;
+	int targetCount;
+	CBaseHandle targetEntHandles[SMART_AMMO_TRACKER_MAX_TARGETS];
+	uint32_t targetFlags[SMART_AMMO_TRACKER_MAX_TARGETS];
+};
+static_assert(sizeof(SmartAmmo_UnlagData) == 0x48);
 
 #endif // SHARED_SMARTAMMO_H

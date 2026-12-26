@@ -25,7 +25,7 @@ enum class RemoteFuncClientState_e : int
 
 struct ClientRemoteFuncEntry_t
 {
-	char szName[128];
+	char szName[BRIDGE_S2C_SCRIPTREMOTE_MAX_NAME_LEN + 1];
 	uint16_t nIndex;  // Dictionary index for binary protocol
 	int nParamCount;
 	ScriptRemoteParamDesc_t params[SCRIPT_REMOTE_SERVER_MAX_PARAMS];

@@ -16,16 +16,20 @@
 // 3. This notice may not be removed or altered from any source distribution.
 //
 
+#include <cfloat>
+#include <unordered_map>
 #include "Shared/Include/SharedAssert.h"
 #include "Shared/Include/SharedCommon.h"
 #include "Recast/Include/Recast.h"
 #include "Detour/Include/DetourNavMesh.h"
 #include "Detour/Include/DetourNavMeshBuilder.h"
+#include "Detour/Include/DetourNavMeshQuery.h"
 #include "DebugUtils/Include/RecastDebugDraw.h"
 #include "DebugUtils/Include/DetourDebugDraw.h"
 #include "DebugUtils/Include/DetourDump.h"
 #include "NavEditor/Include/NavMeshTesterTool.h"
 #include "NavEditor/Include/NavMeshPruneTool.h"
+#include "NavEditor/Include/MeshLoaderBsp.h"
 #include "NavEditor/Include/OffMeshConnectionTool.h"
 #include "NavEditor/Include/ShapeVolumeTool.h"
 #include "NavEditor/Include/CrowdTool.h"
@@ -889,8 +893,77 @@ struct TileBuildResult
 };
 
 // Standalone tile build function — uses only local variables, safe to call from any thread.
+// Per-tile poly keep masks, indexed by the poly order a tile build produces.
+typedef std::unordered_map<int64_t, std::vector<unsigned char> > TilePolyKeepMap;
+
+static int64_t tilePolyKeepKey(const int tx, const int ty)
+{
+	return (static_cast<int64_t>(ty) << 32) | static_cast<uint32_t>(tx);
+}
+
+// Runs before the detail mesh is built. A poly and its in-tile neighbours always
+// share a component, so no surviving poly loses an in-tile neighbour.
+static void filterPolyMesh(rcPolyMesh& mesh, const std::vector<unsigned char>& keep)
+{
+	const int nvp = mesh.nvp;
+	std::vector<int> polyRemap(mesh.npolys, -1);
+	std::vector<int> vertRemap(mesh.nverts, -1);
+
+	int polyCount = 0;
+	for (int i = 0; i < mesh.npolys; ++i)
+	{
+		if (keep[i])
+			polyRemap[i] = polyCount++;
+	}
+
+	int vertCount = 0;
+	for (int i = 0; i < mesh.npolys; ++i)
+	{
+		const int to = polyRemap[i];
+		if (to < 0)
+			continue;
+
+		unsigned short* p = &mesh.polys[to * nvp * 2];
+		if (to != i)
+			memmove(p, &mesh.polys[i * nvp * 2], sizeof(unsigned short) * nvp * 2);
+
+		for (int j = 0; j < nvp; ++j)
+		{
+			if (p[j] == RD_MESH_NULL_IDX)
+				break;
+			if (vertRemap[p[j]] < 0)
+				vertRemap[p[j]] = vertCount++;
+			p[j] = static_cast<unsigned short>(vertRemap[p[j]]);
+		}
+		for (int j = 0; j < nvp; ++j)
+		{
+			unsigned short& nei = p[nvp + j];
+			if (nei == RD_MESH_NULL_IDX || (nei & 0x8000))
+				continue;
+			nei = polyRemap[nei] < 0 ? RD_MESH_NULL_IDX : static_cast<unsigned short>(polyRemap[nei]);
+		}
+
+		mesh.regs[to] = mesh.regs[i];
+		mesh.flags[to] = mesh.flags[i];
+		mesh.areas[to] = mesh.areas[i];
+		mesh.surfa[to] = mesh.surfa[i];
+	}
+
+	const std::vector<unsigned short> oldVerts(mesh.verts, mesh.verts + mesh.nverts * 3);
+	for (int i = 0; i < mesh.nverts; ++i)
+	{
+		const int to = vertRemap[i];
+		if (to >= 0)
+			memcpy(&mesh.verts[to * 3], &oldVerts[i * 3], sizeof(unsigned short) * 3);
+	}
+
+	mesh.npolys = polyCount;
+	mesh.nverts = vertCount;
+}
+
 static unsigned char* buildTileMeshStandalone(const TileBuildParams& params, rcContext* ctx,
-	const int tx, const int ty, const rdVec3D* bmin, const rdVec3D* bmax, int& dataSize)
+	const int tx, const int ty, const rdVec3D* bmin, const rdVec3D* bmax,
+	const std::vector<unsigned char>* keep, int& dataSize)
 {
 	const rdVec3D* verts = params.verts;
 	const int nverts = params.nverts;
@@ -953,6 +1026,31 @@ static unsigned char* buildTileMeshStandalone(const TileBuildParams& params, rcC
 	} while (!done);
 
 	delete[] triareas;
+
+	if (rcMeshLoaderBsp::hasPropInstances())
+	{
+		std::vector<float> propVerts;
+		rcMeshLoaderBsp::collectPropTriangles(cfg.bmin.x, cfg.bmin.y, cfg.bmax.x, cfg.bmax.y, propVerts);
+		const int propTriCount = static_cast<int>(propVerts.size() / 9);
+		if (propTriCount > 0)
+		{
+			std::vector<int> propTris(propTriCount * 3);
+			for (int i = 0; i < propTriCount * 3; ++i)
+				propTris[i] = i;
+			std::vector<unsigned char> propAreas(propTriCount, 0);
+			const rdVec3D* propVecs = reinterpret_cast<const rdVec3D*>(propVerts.data());
+
+			rcMarkWalkableTriangles(ctx, cfg.walkableSlopeAngle, propVecs, propTriCount * 3,
+				propTris.data(), propTriCount, propAreas.data(), cfg.ignoreWindingOrder);
+			if (!rcRasterizeTriangles(ctx, propVecs, propTriCount * 3, propTris.data(), propAreas.data(),
+				propTriCount, *solid, cfg.walkableClimb))
+			{
+				rcFreeHeightField(solid);
+				return 0;
+			}
+			tileTriCount += propTriCount;
+		}
+	}
 
 	if (tileTriCount == 0)
 	{
@@ -1042,6 +1140,19 @@ static unsigned char* buildTileMeshStandalone(const TileBuildParams& params, rcC
 		goto cleanup;
 	if (!rcBuildPolyMesh(ctx, *cset, cfg.maxVertsPerPoly, *pmesh))
 		goto cleanup;
+
+	if (keep)
+	{
+		if (static_cast<int>(keep->size()) != pmesh->npolys)
+		{
+			printf("[bake] ERROR tile %d,%d rebuilt with %d polys, reachability pass saw %zu. Tile dropped.\n",
+				tx, ty, pmesh->npolys, keep->size());
+			goto cleanup;
+		}
+		filterPolyMesh(*pmesh, *keep);
+		if (pmesh->npolys == 0)
+			goto cleanup;
+	}
 
 	dmesh = rcAllocPolyMeshDetail();
 	if (!dmesh)
@@ -1140,6 +1251,249 @@ cleanup:
 	return navData;
 }
 
+struct ZiplineEnds
+{
+	dtPolyRef startRef;
+	dtPolyRef endRef;
+	rdVec3D startPos;
+	rdVec3D endPos;
+};
+
+// Ziplines hang above the mesh, so each end drops onto the first ground beneath it.
+static void projectZiplines(const dtNavMesh* nav, std::vector<ZiplineEnds>& out)
+{
+	const std::vector<float>& lines = rcMeshLoaderBsp::getZiplines();
+	if (lines.empty())
+		return;
+
+	static const float kReachXY = 300.0f;
+	static const float kDropStep = 256.0f;
+	static const int kDropSteps = 24;
+	static const float kMinLength = 128.0f;
+
+	dtNavMeshQuery* query = dtAllocNavMeshQuery();
+	if (!query || dtStatusFailed(query->init(nav, 2048)))
+	{
+		printf("[bake] ERROR could not create a nav query; ziplines skipped\n");
+		dtFreeNavMeshQuery(query);
+		return;
+	}
+	dtQueryFilter filter;
+	filter.setIncludeFlags(DT_POLYFLAGS_ALL ^ DT_POLYFLAGS_DISABLED);
+	filter.setExcludeFlags(0);
+
+	const rdVec3D halfExtents(kReachXY, kReachXY, kDropStep * 0.5f);
+	auto dropToGround = [&](const float* origin, dtPolyRef& ref, rdVec3D& pos) -> bool
+	{
+		for (int step = 0; step < kDropSteps; ++step)
+		{
+			const rdVec3D center(origin[0], origin[1], origin[2] - kDropStep * step);
+			ref = 0;
+			if (dtStatusSucceed(query->findNearestPoly(&center, &halfExtents, &filter, &ref, &pos)) && ref)
+				return true;
+		}
+		return false;
+	};
+
+	for (size_t i = 0; i + 6 <= lines.size(); i += 6)
+	{
+		ZiplineEnds ends;
+		if (!dropToGround(&lines[i], ends.startRef, ends.startPos) || !dropToGround(&lines[i + 3], ends.endRef, ends.endPos))
+			continue;
+		// A vertical line over one spot drops both ends onto the same ground.
+		if (rdVdist(&ends.startPos, &ends.endPos) >= kMinLength)
+			out.push_back(ends);
+	}
+	dtFreeNavMeshQuery(query);
+}
+
+// Keeps the components over walk and traverse links that the map's spawns stand on.
+// Links run both ways for this purpose: a one-way drop still joins its landing to
+// the play space. By area alone the winner can be the sky brush's top on wide hulls.
+static void collectReachablePolys(const dtNavMesh* nav, const std::vector<ZiplineEnds>& ziplines,
+	TilePolyKeepMap& keepMap, std::vector<ZiplineEnds>& keptZiplines)
+{
+	const int maxTiles = nav->getMaxTiles();
+	std::vector<int> tileBase(maxTiles, 0);
+	int totalPolys = 0;
+	for (int i = 0; i < maxTiles; ++i)
+	{
+		const dtMeshTile* tile = nav->getTile(i);
+		tileBase[i] = totalPolys;
+		if (tile->header)
+			totalPolys += tile->header->polyCount;
+	}
+
+	std::vector<int> parent(totalPolys);
+	for (int i = 0; i < totalPolys; ++i)
+		parent[i] = i;
+
+	auto findRoot = [&](int x) -> int
+	{
+		while (parent[x] != x)
+		{
+			parent[x] = parent[parent[x]];
+			x = parent[x];
+		}
+		return x;
+	};
+
+	for (int i = 0; i < maxTiles; ++i)
+	{
+		const dtMeshTile* tile = nav->getTile(i);
+		if (!tile->header)
+			continue;
+		for (int p = 0; p < tile->header->polyCount; ++p)
+		{
+			for (unsigned int l = tile->polys[p].firstLink; l != DT_NULL_LINK; l = tile->links[l].next)
+			{
+				const dtPolyRef ref = tile->links[l].ref;
+				if (!ref)
+					continue;
+				unsigned int salt, it, ip;
+				nav->decodePolyId(ref, salt, it, ip);
+				const int a = findRoot(tileBase[i] + p);
+				const int b = findRoot(tileBase[it] + static_cast<int>(ip));
+				if (a != b)
+					parent[a] = b;
+			}
+		}
+	}
+
+	auto polyIndex = [&](const dtPolyRef ref) -> int
+	{
+		unsigned int salt, it, ip;
+		nav->decodePolyId(ref, salt, it, ip);
+		return tileBase[it] + static_cast<int>(ip);
+	};
+
+	for (const ZiplineEnds& line : ziplines)
+	{
+		const int a = findRoot(polyIndex(line.startRef));
+		const int b = findRoot(polyIndex(line.endRef));
+		if (a != b)
+			parent[a] = b;
+	}
+
+	std::vector<int64_t> area(totalPolys, 0);
+	int64_t areaTotal = 0;
+	for (int i = 0; i < maxTiles; ++i)
+	{
+		const dtMeshTile* tile = nav->getTile(i);
+		if (!tile->header)
+			continue;
+		for (int p = 0; p < tile->header->polyCount; ++p)
+		{
+			area[findRoot(tileBase[i] + p)] += tile->polys[p].surfaceArea;
+			areaTotal += tile->polys[p].surfaceArea;
+		}
+	}
+
+	int largest = 0;
+	int components = 0;
+	for (int i = 0; i < totalPolys; ++i)
+	{
+		if (parent[i] == i)
+			++components;
+		if (area[i] > area[largest])
+			largest = i;
+	}
+
+	// A spawn votes for the component of the closest ground poly in reach of it.
+	static const float kSeedReachXY = 512.0f;
+	static const float kSeedReachZ = 256.0f;
+	static const float kSeedMinVoteShare = 0.02f;
+	const std::vector<float>& seeds = rcMeshLoaderBsp::getSpawnSeeds();
+	const int seedCount = static_cast<int>(seeds.size() / 3);
+	std::vector<int> votes(totalPolys, 0);
+	int seedsPlaced = 0;
+	for (int s = 0; s < seedCount; ++s)
+	{
+		const float sx = seeds[s * 3 + 0];
+		const float sy = seeds[s * 3 + 1];
+		const float sz = seeds[s * 3 + 2];
+		float bestDist = FLT_MAX;
+		int bestPoly = -1;
+		for (int i = 0; i < maxTiles; ++i)
+		{
+			const dtMeshTile* tile = nav->getTile(i);
+			if (!tile->header || tile->header->polyCount == 0)
+				continue;
+			if (sx < tile->header->bmin.x - kSeedReachXY || sx > tile->header->bmax.x + kSeedReachXY ||
+				sy < tile->header->bmin.y - kSeedReachXY || sy > tile->header->bmax.y + kSeedReachXY)
+				continue;
+			for (int p = 0; p < tile->header->offMeshBase; ++p)
+			{
+				const rdVec3D& center = tile->polys[p].center;
+				const float dx = center.x - sx;
+				const float dy = center.y - sy;
+				const float dz = center.z - sz;
+				if (fabsf(dz) > kSeedReachZ || dx * dx + dy * dy > kSeedReachXY * kSeedReachXY)
+					continue;
+				const float dist = dx * dx + dy * dy + dz * dz;
+				if (dist < bestDist)
+				{
+					bestDist = dist;
+					bestPoly = tileBase[i] + p;
+				}
+			}
+		}
+		if (bestPoly >= 0)
+		{
+			++votes[findRoot(bestPoly)];
+			++seedsPlaced;
+		}
+	}
+
+	const int minVotes = rdMax(1, static_cast<int>(ceilf(static_cast<float>(seedsPlaced) * kSeedMinVoteShare)));
+	std::vector<unsigned char> keepRoot(totalPolys, 0);
+	int rootsKept = 0;
+	int64_t areaKept = 0;
+	for (int i = 0; i < totalPolys; ++i)
+	{
+		if (votes[i] >= minVotes)
+		{
+			keepRoot[i] = 1;
+			++rootsKept;
+			areaKept += area[i];
+		}
+	}
+	if (rootsKept == 0)
+	{
+		printf("[bake] WARNING no spawn landed on the mesh (%d seeds); keeping the largest component by area\n", seedCount);
+		keepRoot[largest] = 1;
+		rootsKept = 1;
+		areaKept = area[largest];
+	}
+
+	int kept = 0;
+	for (int i = 0; i < maxTiles; ++i)
+	{
+		const dtMeshTile* tile = nav->getTile(i);
+		if (!tile->header || tile->header->polyCount == 0)
+			continue;
+		// Off-mesh polys are appended past the ground polys the tile build indexes.
+		const int groundPolys = tile->header->offMeshBase;
+		std::vector<unsigned char>& keep = keepMap[tilePolyKeepKey(tile->header->x, tile->header->y)];
+		keep.resize(groundPolys);
+		for (int p = 0; p < groundPolys; ++p)
+		{
+			keep[p] = keepRoot[findRoot(tileBase[i] + p)];
+			kept += keep[p];
+		}
+	}
+
+	for (const ZiplineEnds& line : ziplines)
+	{
+		if (keepRoot[findRoot(polyIndex(line.startRef))])
+			keptZiplines.push_back(line);
+	}
+
+	printf("[bake] reachability: kept %d of %d polys; %d of %d components (%d of %d spawns placed, %zu of %zu ziplines), %.1f%% of the area\n",
+		kept, totalPolys, rootsKept, components, seedsPlaced, seedCount, keptZiplines.size(), ziplines.size(),
+		areaTotal ? 100.0 * static_cast<double>(areaKept) / static_cast<double>(areaTotal) : 0.0);
+}
+
 void Editor_TileMesh::buildAllTiles()
 {
 	if (!m_geom) return;
@@ -1153,6 +1507,13 @@ void Editor_TileMesh::buildAllTiles()
 	const int tw = (gw + ts-1) / ts;
 	const int th = (gh + ts-1) / ts;
 	const int totalTiles = tw * th;
+
+	// Zipline connections are per hull; the previous hull's must not carry over.
+	if (m_pruneUnreachable)
+	{
+		for (int i = m_geom->getOffMeshConnectionCount() - 1; i >= 0; --i)
+			m_geom->deleteOffMeshConnection(i);
+	}
 
 	// Prepare shared build parameters (read-only during build).
 	TileBuildParams params;
@@ -1207,10 +1568,12 @@ void Editor_TileMesh::buildAllTiles()
 	m_ctx->resetTimers();
 	m_ctx->startTimer(RC_TIMER_TEMP);
 
+	const int numWorkers = rdMax(1, (int)std::thread::hardware_concurrency() - 1);
+
+	auto buildAndAddTiles = [&](const TilePolyKeepMap* keepMap)
+	{
 	// Phase 1: Build all tile data in parallel.
 	std::vector<TileBuildResult> results(totalTiles);
-
-	const int numWorkers = rdMax(1, (int)std::thread::hardware_concurrency() - 1);
 	std::atomic<int> nextTile(0);
 
 	auto workerFunc = [&]()
@@ -1236,8 +1599,17 @@ void Editor_TileMesh::buildAllTiles()
 			tileBmax.y = bmin->y + (ty+1)*tileCs;
 			tileBmax.z = bmax->z;
 
+			const std::vector<unsigned char>* keep = nullptr;
+			if (keepMap)
+			{
+				const TilePolyKeepMap::const_iterator it = keepMap->find(tilePolyKeepKey(tx, ty));
+				if (it == keepMap->end())
+					continue;
+				keep = &it->second;
+			}
+
 			int dataSize = 0;
-			unsigned char* data = buildTileMeshStandalone(params, &threadCtx, tx, ty, &tileBmin, &tileBmax, dataSize);
+			unsigned char* data = buildTileMeshStandalone(params, &threadCtx, tx, ty, &tileBmin, &tileBmax, keep, dataSize);
 
 			results[tileIdx].data = data;
 			results[tileIdx].dataSize = dataSize;
@@ -1254,8 +1626,6 @@ void Editor_TileMesh::buildAllTiles()
 		w.join();
 
 	// Phase 2: Add tiles to navmesh sequentially (dtNavMesh is not thread-safe).
-	rdTimeType phaseStart = getPerfTime();
-
 	for (int i = 0; i < totalTiles; ++i)
 	{
 		if (results[i].data)
@@ -1270,6 +1640,11 @@ void Editor_TileMesh::buildAllTiles()
 				m_navMesh->connectTile(tileRef);
 		}
 	}
+	};
+
+	rdTimeType phaseStart = getPerfTime();
+
+	buildAndAddTiles(nullptr);
 
 	rdTimeType addTileEnd = getPerfTime();
 
@@ -1279,6 +1654,45 @@ void Editor_TileMesh::buildAllTiles()
 
 	if (m_buildTraversePortals)
 		createTraverseLinks();
+
+	if (m_pruneUnreachable && m_buildTraversePortals)
+	{
+		std::vector<ZiplineEnds> ziplines;
+		projectZiplines(m_navMesh, ziplines);
+
+		TilePolyKeepMap keepMap;
+		std::vector<ZiplineEnds> keptZiplines;
+		collectReachablePolys(m_navMesh, ziplines, keepMap, keptZiplines);
+
+		for (int y = 0; y < th; ++y)
+		{
+			for (int x = 0; x < tw; ++x)
+				m_navMesh->removeTile(m_navMesh->getTileRefAt(x, y, 0), 0, 0);
+		}
+
+		// 19 is the zipline traverse type; the radius matches shipped meshes.
+		static const float kZiplineConnectRadius = 118.11f;
+		static const unsigned char kZiplineTraverseType = 19;
+		const unsigned short ziplineFlags = DT_POLYFLAGS_WALK | DT_POLYFLAGS_JUMP;
+		for (const ZiplineEnds& line : keptZiplines)
+		{
+			m_geom->addOffMeshConnection(&line.startPos, &line.endPos, kZiplineConnectRadius, 1,
+				kZiplineTraverseType, 0, DT_POLYAREA_JUMP, ziplineFlags);
+		}
+		params.offMeshConCount = m_geom->getOffMeshConnectionCount();
+
+		buildAndAddTiles(&keepMap);
+		connectOffMeshLinks();
+		createTraverseLinks();
+	}
+
+	// The build over-allocates link slots for traverse links; save only the ones in use.
+	for (int i = 0; i < m_navMesh->getMaxTiles(); ++i)
+	{
+		const dtMeshTile* tile = static_cast<const dtNavMesh*>(m_navMesh)->getTile(i);
+		if (tile->header && tile->header->polyCount > 0)
+			dtUpdateNavMeshData(m_navMesh, static_cast<unsigned int>(i));
+	}
 
 	rdTimeType traverseEnd = getPerfTime();
 
@@ -1338,17 +1752,16 @@ void Editor_TileMesh::removeAllTiles()
 
 void Editor_TileMesh::buildAllHulls(const char* hullFilter, const float cellSizeOverride, const bool force)
 {
-	for (const NavMeshDefaults_s& h : g_navMeshDefaults)
+	for (int i = 0; i < NAVMESH_COUNT; i++)
 	{
+		const NavMeshDefaults_s& h = g_navMeshDefaults[i];
 		if (hullFilter && strcmp(h.name, hullFilter) != 0)
 			continue;
 
-		m_agentRadius = h.radius;
-		m_agentMaxClimb = h.climbHeight;
-		m_agentHeight = h.height;
-		m_navmeshName = h.name;
-		m_cellSize = (cellSizeOverride > 0.0f) ? cellSizeOverride : h.cellSize;
-		m_polyCellRes = h.polyCellResolution;
+		// The selected type picks the traverse masks for jump links and static pathing tables.
+		selectNavMeshType(NavMeshType_e(i));
+		if (cellSizeOverride > 0.0f)
+			m_cellSize = cellSizeOverride;
 
 		m_ctx->resetLog();
 

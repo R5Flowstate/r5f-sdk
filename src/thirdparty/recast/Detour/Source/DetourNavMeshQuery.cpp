@@ -341,6 +341,9 @@ dtStatus dtNavMeshQuery::findRandomPointAroundCircle(dtPolyRef startRef, const r
 	m_nav->getTileAndPolyByRefUnsafe(startRef, &startTile, &startPoly);
 	if (!filter->passFilter(startRef, startTile, startPoly))
 		return DT_FAILURE | DT_INVALID_PARAM;
+
+	if (!hasNodeSearch())
+		return DT_FAILURE;
 	
 	m_nodePool->clear();
 	m_openList->clear();
@@ -959,6 +962,13 @@ dtStatus dtNavMeshQuery::queryPolygonsInArea(const rdVec3D* center, const rdVec3
 /// passed to this function. The dtPolyQuery::process function is invoked multiple
 /// times until all overlapping polygons have been processed.
 ///
+static bool dtTileSpanInBounds(int minx, int maxx, int miny, int maxy)
+{
+	const long long nSpanX = static_cast<long long>(maxx) - static_cast<long long>(minx);
+	const long long nSpanY = static_cast<long long>(maxy) - static_cast<long long>(miny);
+	return nSpanX >= 0 && nSpanY >= 0 && nSpanX <= 256 && nSpanY <= 256;
+}
+
 dtStatus dtNavMeshQuery::queryPolygonsSmallArea(const rdVec3D* center, const rdVec3D* halfExtents,
 												const dtQueryFilter* filter, dtPolyQuery* query) const
 {
@@ -984,6 +994,9 @@ dtStatus dtNavMeshQuery::queryPolygonsSmallArea(const rdVec3D* center, const rdV
 		rdSwap(minx, maxx);
 	if (miny > maxy)
 		rdSwap(miny, maxy);
+
+	if (!dtTileSpanInBounds(minx, maxx, miny, maxy))
+		return DT_FAILURE | DT_INVALID_PARAM;
 
 	static const int MAX_NEIS = 32;
 	const dtMeshTile* neis[MAX_NEIS];
@@ -1034,6 +1047,10 @@ dtStatus dtNavMeshQuery::queryPolygonsLargeArea(const rdVec3D* center, const rdV
 
 	if (minx > maxx)
 		rdSwap(minx, maxx);
+	if (miny > maxy)
+		rdSwap(miny, maxy);
+	if (!dtTileSpanInBounds(minx, maxx, miny, maxy))
+		return DT_FAILURE | DT_INVALID_PARAM;
 
 	const int centerX = (minx+maxx) / 2;
 	minx -= centerX;
@@ -1140,6 +1157,9 @@ dtStatus dtNavMeshQuery::findPath(dtPolyRef startRef, dtPolyRef endRef,
 		*pathCount = 1;
 		return DT_SUCCESS;
 	}
+
+	if (!hasNodeSearch())
+		return DT_FAILURE;
 	
 	m_nodePool->clear();
 	m_openList->clear();
@@ -1409,6 +1429,12 @@ dtStatus dtNavMeshQuery::initSlicedFindPath(dtPolyRef startRef, dtPolyRef endRef
 		m_query.status = DT_SUCCESS;
 		return DT_SUCCESS;
 	}
+
+	if (!hasNodeSearch())
+	{
+		m_query.status = DT_FAILURE;
+		return DT_FAILURE;
+	}
 	
 	m_nodePool->clear();
 	m_openList->clear();
@@ -1435,6 +1461,12 @@ dtStatus dtNavMeshQuery::updateSlicedFindPath(const int maxIter, int* doneIters,
 
 	if (!dtStatusInProgress(m_query.status))
 		return m_query.status;
+
+	if (!hasNodeSearch())
+	{
+		m_query.status = DT_FAILURE;
+		return DT_FAILURE;
+	}
 
 	if (!filter)
 		return DT_FAILURE | DT_INVALID_PARAM;
@@ -1690,6 +1722,10 @@ dtStatus dtNavMeshQuery::finalizeSlicedFindPath(dtPolyRef* path, unsigned char* 
 		jump[n] = DT_NULL_TRAVERSE_TYPE;
 
 		n++;
+	}
+	else if (!m_nodePool || !m_query.lastBestNode)
+	{
+		return DT_FAILURE;
 	}
 	else
 	{
@@ -2477,6 +2513,8 @@ dtStatus dtNavMeshQuery::moveAlongSurface(dtPolyRef startRef, const rdVec3D* sta
 	int nstack = 0;
 
 	dtNodePool* nodePool = (options & DT_MOVEALONGSURFACE_USE_REGULAR_NODE_POOL) ? m_nodePool : m_tinyNodePool;
+	if (!nodePool)
+		return DT_FAILURE;
 	nodePool->clear();
 	
 	dtNode* startNode = nodePool->getNode(startRef);
@@ -3198,6 +3236,9 @@ dtStatus dtNavMeshQuery::findPolysAroundCircle(dtPolyRef startRef, const rdVec3D
 	{
 		return DT_FAILURE | DT_INVALID_PARAM;
 	}
+
+	if (!hasNodeSearch())
+		return DT_FAILURE;
 	
 	m_nodePool->clear();
 	m_openList->clear();
@@ -3388,6 +3429,9 @@ dtStatus dtNavMeshQuery::findPolysAroundShape(dtPolyRef startRef, const rdVec3D*
 	// Validate input
 	if (!startRef || !m_nav->isValidPolyRef(startRef))
 		return DT_FAILURE | DT_INVALID_PARAM;
+
+	if (!hasNodeSearch())
+		return DT_FAILURE;
 	
 	m_nodePool->clear();
 	m_openList->clear();
@@ -3594,6 +3638,9 @@ dtStatus dtNavMeshQuery::findLocalNeighbourhood(dtPolyRef startRef, const rdVec3
 	{
 		return DT_FAILURE | DT_INVALID_PARAM;
 	}
+
+	if (!m_tinyNodePool)
+		return DT_FAILURE;
 
 	static const int MAX_STACK = 256;
 	dtNode* stack[MAX_STACK];
@@ -3977,6 +4024,9 @@ dtStatus dtNavMeshQuery::findDistanceToWall(dtPolyRef startRef, const rdVec3D* c
 	{
 		return DT_FAILURE | DT_INVALID_PARAM;
 	}
+
+	if (!hasNodeSearch())
+		return DT_FAILURE;
 	
 	m_nodePool->clear();
 	m_openList->clear();

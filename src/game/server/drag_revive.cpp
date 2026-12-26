@@ -11,13 +11,14 @@
 #include "game/shared/sdk_entity_state.h"
 #include "game/shared/player_extend_sidecar.h"
 #include "game/shared/vscript_gamedll_defs.h"
+#include "vscript_server_natives.h"
 #include "vscript/languages/squirrel_re/include/sqvm.h"
 #include "vscript/languages/squirrel_re/vsquirrel.h"
 #include "vscript/languages/squirrel_re/include/squirrel.h"
 #include "public/edict.h"
 #include <cmath>
 
-extern CGlobalVars* gpGlobals;
+#include "game/server/game_globals.h"
 
 static constexpr int   DRAG_REVIVE_STATE_NONE = 0;
 static constexpr int   DRAG_REVIVE_STATE_ACTIVE = 1;
@@ -26,8 +27,15 @@ static constexpr float DRAG_REVIVE_NO_OUTRO = -1.0f;
 static void* DR_ScriptThis(HSQUIRRELVM v)
 {
 	void* pEntity = nullptr;
-	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pEntity)))
+	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pEntity)) || !pEntity)
 		return nullptr;
+	if (!ServerScript_EntityIsPlayer(pEntity))
+	{
+		static int s_nWarns = 0;
+		if (s_nWarns++ < 8)
+			Warning(eDLL_T::SERVER, "[DRAG-REVIVE] rejected non-player receiver\n");
+		return nullptr;
+	}
 	return pEntity;
 }
 
@@ -61,7 +69,13 @@ static SQRESULT Script_StartDragRevive(HSQUIRRELVM v)
 	{
 		void* const pTarget = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(o._unVal.pInstance) + 0x50);
 		if (pTarget)
-			nTarget = SDKEntityState_GetHandle(pTarget).Raw();
+		{
+			const SDKEntityHandle hTarget = SDKEntityState_GetHandle(pTarget);
+			if (SDKEntityState_Resolve(hTarget, ESide::Server) == pTarget)
+				nTarget = hTarget.Raw();
+			else
+				Warning(eDLL_T::SERVER, "[DRAG-REVIVE] Player_StartDragRevive rejected stale revive target\n");
+		}
 	}
 
 	PlayerStance_SetInstant(pPlayer, true);

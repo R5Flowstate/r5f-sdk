@@ -11,7 +11,6 @@
 //=============================================================================//
 #include "core/stdafx.h"
 
-#include "game/client/pred_authority.h"
 #include "game/client/jumppad_predict.h"
 
 // C_GameMovement ctx.
@@ -25,24 +24,15 @@ static constexpr ptrdiff_t JPP_OFF_SLOWMO           = 0x2D74; // bool m_slowMoEn
 static constexpr ptrdiff_t JPP_OFF_ZIP_COOLDOWN     = 0x2FA0; // float m_ziplineReattachCooldownTime
 static constexpr ptrdiff_t JPP_OFF_ZIP_COOLDOWN_IDX = 0x2FA4; // int m_ziplineCooldownIndex
 static constexpr ptrdiff_t JPP_OFF_GLIDE_GROUNDED   = 0x2FEC; // bool m_touchedGroundSinceLastGlide
-static constexpr ptrdiff_t JPP_OFF_CURRENTCOMMAND   = 0x34B8; // C_UserCmd* m_pCurrentCommand
 static constexpr ptrdiff_t JPP_OFF_LAST_GROUNDED    = 0x366C; // float m_flTimeLastTouchedGround, stamped before the move
 static constexpr ptrdiff_t JPP_OFF_HAS_JUMPED       = 0x36A8; // bool m_bHasJumpedSinceTouchedGround
 
-// C_UserCmd.
-static constexpr ptrdiff_t JPP_CMD_OFF_BASE_TICK = 0x20C; // int baseSnapshotTickCount
-
-// C_TriggerCylinderHeavy: m_nextLaunchTime, which the dedi sets on a pad to the
-// time of the first snapshot that carried it.
-static constexpr ptrdiff_t JPP_TRIG_OFF_LIVE_TIME = 0xA18;
-
 static constexpr int JPP_FL_ONGROUND = 1;
 
-// Same constants as the dedi: the launch's debounce window, the float error of
-// (now + window) - window, and half a tick of slack on the whole-tick live time.
+// Same constants as the dedi: the launch's debounce window and the float error
+// of (now + window) - window.
 static constexpr float JPP_LAUNCH_DEBOUNCE_WINDOW = 1.0f;
 static constexpr float JPP_RELAUNCH_GROUND_EPS = 0.01f;
-static constexpr float JPP_LIVE_TICK_MARGIN = 0.5f;
 
 // The entry, not a trampoline: a call passes through its detours (double-jump power).
 static void (*C_Player__TouchGround)(void* pPlayer) = nullptr;
@@ -117,33 +107,11 @@ static void JumpPadPredict_ResetAirStateOnRelaunch(uint8_t* pPlayer, const float
 	*reinterpret_cast<int*>(pPlayer + JPP_OFF_ZIP_COOLDOWN_IDX) = nZipCooldownIdx;
 }
 
-//-----------------------------------------------------------------------------
-// Purpose: a pad is live for a command whose base snapshot (the one its
-// prediction interpolates from) is newer than the pad's first snapshot, so this
-// side has had the pad, and touched it, for at least a snapshot interval.
-//-----------------------------------------------------------------------------
-static bool JumpPadPredict_IsLiveForCommand(const uint8_t* pPlayer, const void* pTrigger)
-{
-	if (!pTrigger)
-		return true;
-
-	const float flLiveTime = *reinterpret_cast<const float*>(static_cast<const uint8_t*>(pTrigger) + JPP_TRIG_OFF_LIVE_TIME);
-	const uint8_t* const pCmd = *reinterpret_cast<const uint8_t* const*>(pPlayer + JPP_OFF_CURRENTCOMMAND);
-	const float flInterval = PredNative_TickInterval();
-	if (!(flLiveTime > 0.0f) || !pCmd || !(flInterval > 0.0f))
-		return true;
-
-	return static_cast<float>(*reinterpret_cast<const int*>(pCmd + JPP_CMD_OFF_BASE_TICK)) > flLiveTime / flInterval + JPP_LIVE_TICK_MARGIN;
-}
-
 static char __fastcall Hook_C_GameMovement_JumpPadLaunch(void* ctx, void* pTrigger)
 {
 	uint8_t* const pPlayer = ctx ? *reinterpret_cast<uint8_t**>(static_cast<uint8_t*>(ctx) + JPP_CTX_OFF_PLAYER) : nullptr;
 	if (!pPlayer)
 		return C_GameMovement__JumpPadLaunch(ctx, pTrigger);
-
-	if (!JumpPadPredict_IsLiveForCommand(pPlayer, pTrigger))
-		return 0;
 
 	const float flDebounceBefore = *reinterpret_cast<const float*>(pPlayer + JPP_OFF_DEBOUNCE);
 	const float flLastGrounded = *reinterpret_cast<const float*>(pPlayer + JPP_OFF_LAST_GROUNDED);

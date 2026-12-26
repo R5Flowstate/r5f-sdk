@@ -1,7 +1,9 @@
 //=============================================================================
 //
 // Purpose: EHandle-keyed entity state. SDKEntityMap auto-evicts on destroy.
-// Single-threaded per side -- do not call from background threads.
+// Lookup, insert and erase are thread-safe (parallel movement steps share the
+// maps); the returned element belongs to the caller, and iteration is
+// frame-thread only.
 //
 //=============================================================================
 #ifndef SDK_ENTITY_STATE_H
@@ -11,6 +13,8 @@
 #include "public/const.h"
 #include "public/game/shared/basehandle.h"
 #include <unordered_map>
+#include <shared_mutex>
+#include <mutex>
 #include <cstdint>
 
 // Listen-server runs both lists; subscribers register for one side.
@@ -132,6 +136,14 @@ public:
 		if (!h.IsValid())
 			return m_invalidSink;
 
+		{
+			std::shared_lock<std::shared_mutex> read(m_lock);
+			auto it = m_storage.find(h);
+			if (it != m_storage.end())
+				return it->second;
+		}
+
+		std::unique_lock<std::shared_mutex> write(m_lock);
 		auto it = m_storage.find(h);
 		if (it == m_storage.end())
 		{
@@ -144,6 +156,7 @@ public:
 	T* Find(SDKEntityHandle h)
 	{
 		if (!h.IsValid()) return nullptr;
+		std::shared_lock<std::shared_mutex> read(m_lock);
 		auto it = m_storage.find(h);
 		return (it == m_storage.end()) ? nullptr : &it->second;
 	}
@@ -151,6 +164,7 @@ public:
 	bool Erase(SDKEntityHandle h)
 	{
 		if (!h.IsValid()) return false;
+		std::unique_lock<std::shared_mutex> write(m_lock);
 		auto it = m_storage.find(h);
 		if (it == m_storage.end()) return false;
 		m_storage.erase(it);
@@ -160,6 +174,7 @@ public:
 
 	void Clear()
 	{
+		std::unique_lock<std::shared_mutex> write(m_lock);
 		m_erases += static_cast<uint64_t>(m_storage.size());
 		m_storage.clear();
 	}
@@ -175,6 +190,18 @@ public:
 	const_iterator begin() const { return m_storage.begin(); }
 	const_iterator end()   const { return m_storage.end();   }
 
+	// Holds the map lock for the walk. fn returns false to stop. Do not re-enter this map from fn.
+	template <typename Fn>
+	void ForEach(Fn&& fn) const
+	{
+		std::shared_lock<std::shared_mutex> read(m_lock);
+		for (auto it = m_storage.begin(); it != m_storage.end(); ++it)
+		{
+			if (!fn(it->first, it->second))
+				break;
+		}
+	}
+
 private:
 	static void OnDestroyTrampoline(SDKEntityHandle h, void* /*pEnt*/, ESide /*side*/, void* userData)
 	{
@@ -187,15 +214,11 @@ private:
 			return;
 		}
 
-		auto it = self->m_storage.find(h);
-		if (it != self->m_storage.end())
-		{
-			self->m_storage.erase(it);
-			self->m_erases++;
-		}
+		self->Erase(h);
 	}
 
 	std::unordered_map<SDKEntityHandle, T, SDKEntityHandleHasher> m_storage;
+	mutable std::shared_mutex          m_lock;
 	T                                  m_invalidSink{};   // operator target for invalid handles
 	EntityDestroySubscription*         m_sub = nullptr;
 	ESide                              m_side;

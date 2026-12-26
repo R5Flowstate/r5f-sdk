@@ -7,7 +7,7 @@
 #include "engine/client/net_observer.h"
 #include "engine/client/net_bridge_internal.h"
 #if defined(SDK_WIP)
-#include "game/client/portal/c_prop_portal.h"
+#include "slop/portal/client/c_prop_portal.h"
 #endif // SDK_WIP
 #include "engine/client/demo_bridge.h"
 
@@ -18,10 +18,13 @@
 #include "engine/client/clientstate.h"
 #include "engine/client/client.h"
 #include "public/tier1/cmd.h"
+#include "public/client_class.h"
 #include "public/bspflags.h"
 #include "tier1/cvar.h"
 #include "tier0/commandline.h"
 #include "tier0/memvalidate.h"
+#include "tier0/module.h"
+#include "public/tier0/memaddr.h"
 
 #include "game/client/mantle_boost.h"
 #include "game/client/pred_authority.h"
@@ -159,6 +162,43 @@ static constexpr ptrdiff_t S21_PLAYER_OFF_FORCE_STANCE = 0x1DF8;   // int m_Loca
 static constexpr ptrdiff_t S21_PLAYER_OFF_FORCE_SLIDE  = 0x1DFC;   // bool m_Local.m_forceSlide
 static constexpr int       S3_FORCE_STANCE_SLIDE       = 3;
 
+static bool Bridge_LiveEntityIsPlayer(const uintptr_t pEnt)
+{
+	if (pEnt < 0x10000ull)
+		return false;
+
+	bool bPlayer = false;
+	__try
+	{
+		const uintptr_t pNetworkable = pEnt + 0x18;
+		const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(pNetworkable);
+		if (vt < 0x10000ull)
+			return false;
+		const uintptr_t pfn = *reinterpret_cast<const uintptr_t*>(vt + 3 * sizeof(uintptr_t));
+		if (pfn < 0x10000ull)
+			return false;
+		typedef const ClientClass* (__fastcall* GetClientClassFn)(const void*);
+		const ClientClass* const pClass = reinterpret_cast<GetClientClassFn>(pfn)(
+			reinterpret_cast<const void*>(pNetworkable));
+		if (!pClass || reinterpret_cast<uintptr_t>(pClass) < 0x10000ull)
+			return false;
+		const char* const pszName = pClass->m_pNetworkName;
+		if (!pszName || reinterpret_cast<uintptr_t>(pszName) < 0x10000ull)
+			return false;
+		if (strcmp(pszName, "C_Player") != 0 && strcmp(pszName, "CPlayer") != 0)
+			return false;
+		if (pClass->m_ClassSize > 0
+			&& pClass->m_ClassSize <= static_cast<int>(S21_PLAYER_OFF_FORCE_SLIDE))
+			return false;
+		bPlayer = true;
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER)
+	{
+		return false;
+	}
+	return bPlayer;
+}
+
 static void Bridge_OnForceStanceDecoded(const int nEntIndex)
 {
 	if (nEntIndex <= 0 || nEntIndex > MAX_PLAYERS)
@@ -169,7 +209,7 @@ static void Bridge_OnForceStanceDecoded(const int nEntIndex)
 		return;
 
 	const uintptr_t pEnt = *reinterpret_cast<const uintptr_t*>(pList + 32ull * static_cast<uint32_t>(nEntIndex));
-	if (!pEnt)
+	if (!pEnt || !Bridge_LiveEntityIsPlayer(pEnt))
 		return;
 
 	const int nStance = *reinterpret_cast<const int*>(pEnt + S21_PLAYER_OFF_FORCE_STANCE);
@@ -1147,6 +1187,11 @@ static void Bridge_MaybeDumpRecvFlat(const char* tableName, __int64 decoder)
 	Warning(eDLL_T::ENGINE, "[RECV-FLAT] %s end (flatN=%d)\n", tableName, nPre);
 }
 
+// Set by the DPT_Array count clamp cave (see NetBridge_InstallArrayCountClamp):
+// the wire count was above the table's declared length and got cut, so the
+// decode's cursor no longer matches the stream.
+static volatile unsigned char s_arrayCountClamped = 0;
+
 static __int64 __fastcall Hook_RecvTableDecode(__int64 recvTable, __int64 a2, __int64 a3, __int64 a4)
 {
 	SNAPB_T0(_sbT);
@@ -1157,6 +1202,11 @@ static __int64 __fastcall Hook_RecvTableDecode(__int64 recvTable, __int64 a2, __
 		// Fail loud: empty SEH would swallow a broken proxy attach.
 		Bridge_InstallApplyPipeHooks();
 	}
+
+	// The array-count cave sets this when it cuts a wire count down to the
+	// table's declared length; the decode's cursor is left mid-element, so the
+	// stream is not trusted afterwards.
+	s_arrayCountClamped = 0;
 
 	const char* tableName = nullptr;
 	if (recvTable)
@@ -1230,6 +1280,23 @@ static __int64 __fastcall Hook_RecvTableDecode(__int64 recvTable, __int64 a2, __
 	// without SEH; still fail the merge rather than return success.
 	if (s_decodeOobProp)
 		result = 0;
+
+	if (s_arrayCountClamped)
+	{
+		s_arrayCountClamped = 0;
+		static volatile LONG s_arrayClampN = 0;
+		const LONG n = InterlockedIncrement(&s_arrayClampN);
+		if (n <= 8 || (n % 512) == 0)
+		{
+			Warning(eDLL_T::ENGINE,
+				"[ARR-CLAMP] '%s' wire element count exceeded the RecvProp's "
+				"length -- write clipped, decode failed closed (#%ld)\n",
+				tableName ? tableName : "?", n);
+		}
+		Bridge_PropStreamIntegrityFail(a3, "ARRAY_COUNT_CLAMPED",
+			tableName, -1, n);
+		result = 0;
+	}
 
 	s_currentDecodeRecvTable = 0;
 	SNAPB_ADD_TOTAL(SNAPB_RTDECODE, _sbT);
@@ -1358,6 +1425,7 @@ static thread_local int  s_curDecCid    = -1;
 // Merge-loop reports lag one entity; s_curNewEnt* is set before the native call.
 static thread_local int s_curNewEntSlot = -1;
 static thread_local int s_curNewEntCid  = -1;
+static thread_local int s_nCopyNewDepth = 0;
 
 
 // Crash-time crumb dump. The enter-PVS SPAWN can heap-corrupt the engine
@@ -2061,7 +2129,10 @@ static __int64 __fastcall Hook_PropDecodeDispatch(__int64 a1, __int64 a2, int a3
 	}
 
 	if (s_forceStanceSendProp && static_cast<uintptr_t>(a1) == s_forceStanceSendProp)
-		Bridge_OnForceStanceDecoded(s_curDecEntIdx);
+	{
+		const int nStanceEnt = (s_nCopyNewDepth > 0) ? s_curNewEntSlot : s_curDecEntIdx;
+		Bridge_OnForceStanceDecoded(nStanceEnt);
+	}
 
 	if (diag && auditBefore >= 0 && a4)
 	{
@@ -2168,6 +2239,7 @@ static char __fastcall Hook_CL_CopyNewEntity_Body(__int64 a1, int* a2, int a3, c
 	const bool timeCreate = g_snapBudgetOn || g_snapProfOn;
 	if (timeCreate)
 		QueryPerformanceCounter(&_cnT0);
+	++s_nCopyNewDepth;
 	{
 		SNAPB_T0(_sbO);
 		if (bridge_decode_seh.GetBool())
@@ -2187,6 +2259,9 @@ static char __fastcall Hook_CL_CopyNewEntity_Body(__int64 a1, int* a2, int a3, c
 		}
 		SNAPB_ADD_ORIG(SNAPB_COPYNEWENT, _sbO);
 	}
+	--s_nCopyNewDepth;
+	s_curNewEntSlot = hookSlot;
+	s_curNewEntCid = hookCID;
 	if (s_copyNewOob)
 	{
 		if (a4) *a4 = 0;
@@ -2322,8 +2397,128 @@ static char __fastcall Hook_SVC_DatatableChecksum_Process(void* a1, void* a2)
 }
 
 
+//-----------------------------------------------------------------------------
+// DPT_Array wire-count clamp.
+//
+// The delta decoder reads an array property's element count straight off the
+// wire and writes that many elements to the entity record. The table's declared
+// element count is only used afterwards, to zero the remainder, so a count above
+// it appends past the record into whatever the allocator placed next.
+//
+// The clamp sits in a cave in front of the array branch: it cuts the wire count
+// down to the RecvProp's length. The cursor is then left mid-element, which fails
+// the decode closed -- the cave raises the flag this TU turns into a stream
+// integrity failure.
+//-----------------------------------------------------------------------------
+static ConVar sdk_array_count_clamp("sdk_array_count_clamp", "1",
+	FCVAR_DEVELOPMENTONLY,
+	"Clip a DPT_Array delta's wire element count to the RecvProp's length. "
+	"0 = native (the count is the write bound).");
+
+static void NetBridge_InstallArrayCountClamp()
+{
+	if (!sdk_array_count_clamp.GetBool())
+	{
+		SDK_Log("[ARR-CLAMP] dormant (sdk_array_count_clamp 0)\n");
+		return;
+	}
+
+	// mov eax,[rbp-30h] ; xor r8d,r8d ; test eax,eax ; jle <no array> ;
+	// movsxd rcx,[r14+58h] -- the array branch's count load and stride load.
+	uint8_t* const pSite = reinterpret_cast<uint8_t*>(Module_FindPattern(g_GameDll,
+		"8B 45 D0 45 33 C0 85 C0 0F 8E ?? ?? ?? ?? 49 63 4E 58").GetPtr());
+
+	if (!pSite)
+	{
+		Warning(eDLL_T::ENGINE,
+			"[ARR-CLAMP] array count site unresolved -- wire count reaches the "
+			"record unchecked.\n");
+		return;
+	}
+
+	static const uint8_t kSite[8] = { 0x8B, 0x45, 0xD0, 0x45, 0x33, 0xC0, 0x85, 0xC0 };
+	if (memcmp(pSite, kSite, sizeof(kSite)) != 0)
+	{
+		Warning(eDLL_T::ENGINE,
+			"[ARR-CLAMP] site %p mismatch (%02X %02X %02X %02X) -- not patched\n",
+			pSite, pSite[0], pSite[1], pSite[2], pSite[3]);
+		return;
+	}
+
+	const uintptr_t siteAddr = reinterpret_cast<uintptr_t>(pSite);
+	const uintptr_t resumeAddr = siteAddr + sizeof(kSite);
+	void* cave = nullptr;
+	for (uintptr_t probe = (siteAddr - 0x08000000) & ~0xFFFFULL;
+		 probe < siteAddr + 0x08000000;
+		 probe += 0x10000)
+	{
+		cave = VirtualAlloc(reinterpret_cast<void*>(probe), 64,
+			MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+		if (cave)
+			break;
+	}
+	if (!cave)
+	{
+		Warning(eDLL_T::ENGINE, "[ARR-CLAMP] no cave near %p\n", pSite);
+		return;
+	}
+
+	uint8_t* const c = reinterpret_cast<uint8_t*>(cave);
+	int pos = 0;
+
+	// mov eax, [rbp-30h] -- wire element count
+	static const uint8_t kLoadCount[] = { 0x8B, 0x45, 0xD0 };
+	memcpy(c + pos, kLoadCount, sizeof(kLoadCount)); pos += sizeof(kLoadCount);
+
+	// mov ecx, [r14+5Ch] -- RecvProp::m_nElements, owned by this client. The
+	// SendProp's count arrives in the server's send table and bounds nothing.
+	static const uint8_t kLoadDeclared[] = { 0x41, 0x8B, 0x4E, 0x5C };
+	memcpy(c + pos, kLoadDeclared, sizeof(kLoadDeclared)); pos += sizeof(kLoadDeclared);
+
+	// test ecx,ecx ; jle .native -- an unset length keeps the stock bound
+	c[pos++] = 0x85; c[pos++] = 0xC9;
+	c[pos++] = 0x7E; c[pos++] = 0x13;
+
+	// cmp eax,ecx ; jle .native
+	c[pos++] = 0x3B; c[pos++] = 0xC1;
+	c[pos++] = 0x7E; c[pos++] = 0x0F;
+
+	// mov eax, ecx -- clip
+	c[pos++] = 0x8B; c[pos++] = 0xC1;
+
+	// mov rcx, &flag ; mov byte ptr [rcx], 1 -- the cave sits by the game image
+	// and the flag in this module, too far apart for a rip-relative store.
+	const uint64_t flagAddr = reinterpret_cast<uint64_t>(&s_arrayCountClamped);
+	c[pos++] = 0x48; c[pos++] = 0xB9;
+	memcpy(c + pos, &flagAddr, sizeof(flagAddr)); pos += sizeof(flagAddr);
+	c[pos++] = 0xC6; c[pos++] = 0x01; c[pos++] = 0x01;
+
+	// .native: xor r8d,r8d ; test eax,eax ; jmp <jle>
+	c[pos++] = 0x45; c[pos++] = 0x33; c[pos++] = 0xC0;
+	c[pos++] = 0x85; c[pos++] = 0xC0;
+	c[pos++] = 0xE9;
+	int32_t backRel = static_cast<int32_t>(resumeAddr - (reinterpret_cast<uintptr_t>(c) + pos + 4));
+	memcpy(c + pos, &backRel, 4); pos += 4;
+
+	DWORD oldProt = 0;
+	VirtualProtect(cave, 64, PAGE_EXECUTE_READ, &oldProt);
+	VirtualProtect(pSite, sizeof(kSite), PAGE_EXECUTE_READWRITE, &oldProt);
+	pSite[0] = 0xE9;
+	int32_t caveRel = static_cast<int32_t>(reinterpret_cast<uintptr_t>(cave) - (siteAddr + 5));
+	memcpy(pSite + 1, &caveRel, 4);
+	memset(pSite + 5, 0x90, 3);
+	VirtualProtect(pSite, sizeof(kSite), oldProt, &oldProt);
+	FlushInstructionCache(GetCurrentProcess(), pSite, sizeof(kSite));
+
+	Warning(eDLL_T::ENGINE,
+		"[ARR-CLAMP] DPT_Array count clamp installed at %p (cave %p, %d bytes)\n",
+		pSite, cave, pos);
+}
+
 static void InstallDecodeHooks_S21()
 {
+	NetBridge_InstallArrayCountClamp();
+
 	int nHooked = 0;
 	// --- CreateDecoders prop rename pre-hook ---
 	// dedi->S21 renames (m_parentAttachmentIndex -> m_parentAttachment, etc.)

@@ -41,6 +41,29 @@ int ScriptNetData_FindVarSlot(const char* name, int expectedCategory);
 // FindVarSlot returns an index into a type-specific array; callers must use +0x0C SNVT.
 int ScriptNetData_FindVarSlotAndType(const char* name, int expectedCategory, int* outType);
 
+// The registered vars (client-chain table): count, and a sum of their hashes that
+// changes when the set does.
+int ScriptNetData_RegisteredSignature(uint64_t* pHashSum);
+
+// The script netvars registered since the last level shutdown, in registration order.
+struct ScriptNetDataVar_t
+{
+	std::string name;
+	int nCategory;
+	int nType = -1;
+	// The registered default; bools and ints in iDefault, times and floats in flDefault.
+	int iDefault = 0;
+	float flDefault = 0.0f;
+};
+const std::vector<ScriptNetDataVar_t>& ScriptNetData_GetRegisteredVars();
+
+// The registered var of this category by name, or null.
+const ScriptNetDataVar_t* ScriptNetData_FindRegisteredVar(const char* name, int nCategory);
+
+// The dedi's own entry for a registered var: type, slot(s), float range and the raw range default.
+bool ScriptNetData_GetVarEntry(const char* name, int expectedCategory, int& nType, int& nSlot, int& nSlot2,
+	float& flMin, float& flMax, uint16_t& nRangeDefault);
+
 // Lifecycle — clear entity pointer on map shutdown
 void ScriptNetDataExt_LevelShutdown();
 

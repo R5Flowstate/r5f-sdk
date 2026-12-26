@@ -90,6 +90,7 @@ inline CClient*(*CServer__ConnectClient)(CServer* pServer, user_creds_s* pCreds)
 inline void*(*CServer__RejectConnection)(CServer* pServer, int iSocket, netadr_t* pNetAdr, const char* szMessage);
 inline void (*CServer__BroadcastMessage)(CServer* pServer, CNetMessage* const msg, const bool onlyActive, const bool reliable);
 inline bool(*CServer__SpawnServer)(CServer* pServer, const char* pszMapName, const char* pszMapGroupName);
+inline bool(*CServer__ProcessConnectionlessPacket)(CServer* pServer, netpacket_t* pPacket);
 
 ///////////////////////////////////////////////////////////////////////////////
 class VServer : public IDetour
@@ -169,6 +170,7 @@ public:
 
 	void RejectConnection(int iSocket, netadr_t* pNetAdr, const char* szMessage);
 	static CClient* ConnectClient(CServer* pServer, user_creds_s* pChallenge);
+	static bool ProcessConnectionlessPacket(CServer* pServer, netpacket_t* pPacket);
 
 	void BroadcastMessage(CNetMessage* const msg, const bool onlyActive, const bool reliable);
 	static void RunFrame(CServer* pServer);
@@ -231,6 +233,10 @@ inline CClient*(*CServer__ConnectClient)(CServer* pServer, user_creds_s* pCreds)
 inline void*(*CServer__RejectConnection)(CServer* pServer, int iSocket, netadr_t* pNetAdr, const char* szMessage);
 inline void (*CServer__BroadcastMessage)(CServer* pServer, CNetMessage* const msg, const bool onlyActive, const bool reliable);
 inline bool(*CServer__SpawnServer)(CServer* pServer, const char* pszMapName, const char* pszMapGroupName);
+inline bool(*CServer__ProcessConnectionlessPacket)(CServer* pServer, netpacket_t* pPacket);
+
+// (server, slot, reason); the reason is the format string of a variadic printf.
+inline int64_t(*CClient__DisconnectBySlot)(int64_t pThis, int16_t nSlot, const char* szReason);
 
 ///////////////////////////////////////////////////////////////////////////////
 class VServer : public IDetour
@@ -242,6 +248,8 @@ class VServer : public IDetour
 		LogFunAdr("CServer::RejectConnection", CServer__RejectConnection);
 		LogFunAdr("CServer::BroadcastMessage", CServer__BroadcastMessage);
 		LogFunAdr("CServer::SpawnServer", CServer__SpawnServer);
+		LogFunAdr("CServer::ProcessConnectionlessPacket", CServer__ProcessConnectionlessPacket);
+		LogFunAdr("CClient::DisconnectBySlot", CClient__DisconnectBySlot);
 		LogVarAdr("g_Server", g_pServer);
 	}
 	virtual void GetFun(void) const
@@ -254,6 +262,10 @@ class VServer : public IDetour
 		Module_FindPattern(g_GameDll, "4C 89 4C 24 ?? 53 55 56 57 48 81 EC ?? ?? ?? ?? 49 8B D9").GetPtr(CServer__RejectConnection);
 		Module_FindPattern(g_GameDll, "4C 8B DC 45 88 43 18 56").GetPtr(CServer__BroadcastMessage);
 		Module_FindPattern(g_GameDll, "48 8B C4 53 55 56 57 41 54 41 55 41 57").GetPtr(CServer__SpawnServer);
+		Module_FindPattern(g_GameDll, "48 89 54 24 ? 48 89 4C 24 ? 55 53 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 ? ? ? ? 48 81 EC ? ? ? ? 0F 10 52").GetPtr(CServer__ProcessConnectionlessPacket);
+
+		// The tail-jmp into the formatter keeps it apart from the other slot-range checks with this head.
+		Module_FindPattern(g_GameDll, "8D 42 FF B9 80 00 00 00 66 3B C1 72 0A 33 C9 8D 51 02 E9").GetPtr(CClient__DisconnectBySlot);
 	}
 	virtual void GetVar(void) const
 	{

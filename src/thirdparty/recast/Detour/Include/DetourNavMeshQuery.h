@@ -659,6 +659,8 @@ public:
 	/// @}
 	
 private:
+	bool hasNodeSearch(void) const { return m_nodePool != 0 && m_openList != 0; }
+
 	// Explicitly disabled copy constructor and copy assignment operator
 	dtNavMeshQuery(const dtNavMeshQuery&);
 	dtNavMeshQuery& operator=(const dtNavMeshQuery&);

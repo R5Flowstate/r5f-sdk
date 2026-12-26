@@ -235,6 +235,20 @@ static bool DebugOverlay_GetEntityOriginClientOrServer(const int entNum, Vector3
     return true;
 }
 
+static bool DebugOverlay_AtCap(void)
+{
+    if (!s_pOverlays)
+        return false;
+
+    int nCount = 0;
+    for (const OverlayBase_t* p = *s_pOverlays; p; p = p->m_pNextOverlay)
+    {
+        if (++nCount >= 256)
+            return true;
+    }
+    return false;
+}
+
 //-----------------------------------------------------------------------------
 // Purpose: add new overlay sphere
 //-----------------------------------------------------------------------------
@@ -245,6 +259,9 @@ void CIVDebugOverlay::AddSphereOverlayInternal(CIVDebugOverlay* const thisptr, c
         return;
 
     AUTO_LOCK(*s_OverlayMutex);
+    if (DebugOverlay_AtCap())
+        return;
+
     OverlaySphere_t* const newOverlay = new OverlaySphere_t;
 
     if (!newOverlay)
@@ -281,6 +298,9 @@ void CIVDebugOverlay::AddSweptBoxInternal(CIVDebugOverlay* const thisptr, const 
         return;
 
     AUTO_LOCK(*s_OverlayMutex);
+    if (DebugOverlay_AtCap())
+        return;
+
     OverlaySweptBox_t* const newOverlay = new OverlaySweptBox_t;
 
     if (!newOverlay)
@@ -325,6 +345,9 @@ void CIVDebugOverlay::AddCapsuleOverlayInternal(CIVDebugOverlay* const thisptr, 
         return;
 
     AUTO_LOCK(*s_OverlayMutex);
+    if (DebugOverlay_AtCap())
+        return;
+
     OverlayCapsule_t* const newOverlay = new OverlayCapsule_t;
 
     if (!newOverlay)

@@ -12,6 +12,7 @@
 #include "game/client/zipline_disconnect.h"
 #include "game/client/mantle_boost_rui.h"   // v_C_BaseAnimating_SetCycle
 #include "game/client/trigger_cannon.h"
+#include "game/client/melee_lunge_probe.h"   // GetStatusEffectSeverityAndTime
 #include "game/shared/titan_gate.h"
 #include "mathlib/mathlib.h"
 
@@ -20,6 +21,14 @@
 // Local player's boost shape relative to the shared tuning; mirrors the dedi's per-player profile.
 static float s_flProfileHeightScale = 1.0f;
 static float s_flProfileSprintScale = 1.0f;
+
+// Engine status-effect type table built from scripts/status_effect_types.txt:
+// 256 entries of 0x28 bytes, name pointer at +0.
+static constexpr ptrdiff_t MB_SE_TABLE_STRIDE = 0x28;
+static constexpr int       MB_SE_TABLE_MAX    = 256;
+static const uint8_t* s_pStatusEffectTable = nullptr;
+static const int*     s_pStatusEffectCount = nullptr;
+static int            s_nBoostMantleBoostEffect = -1;
 
 void MantleBoostClient_SetProfile(const float flHeightScale, const float flSprintScale)
 {
@@ -35,7 +44,9 @@ static constexpr ptrdiff_t MB_MV_OFF_VIEWANGLES = 0x0C;   // QAngle m_vecAbsView
 static constexpr ptrdiff_t MB_MV_OFF_BUTTONS    = 0x24;   // int m_nButtons (held)
 static constexpr ptrdiff_t MB_MV_OFF_OLDBUTTONS = 0x28;   // int m_nOldButtons
 static constexpr ptrdiff_t MB_MV_OFF_PRESSED    = 0x2C;   // int m_nButtonsPressed -- activation press-edge input
+static constexpr ptrdiff_t MB_MV_OFF_MOVE_INPUT = 0x84;   // float[3] move input TraversalMove tests against the ledge forward
 static constexpr uint32_t  MB_IN_JUMP           = 0x2;    // IN_JUMP
+static constexpr uint32_t  MB_IN_DUCK           = 0x4;    // IN_DUCK
 
 // ConVars: names/defaults must match the dedi registration.
 static ConVar mantle_boost_enabled("mantle_boost_enabled", "1", FCVAR_RELEASE,
@@ -67,11 +78,14 @@ static ConVar mantle_boost_min_valid_traversal_frac("mantle_boost_min_valid_trav
 // uses the same fallback. State 4 multiplies by sprint_mult.
 static ConVar bridge_mantle_boost_exit_speed("bridge_mantle_boost_exit_speed", "260", FCVAR_RELEASE,
 	"[MB] base exit speed (u/s) when GetPoseSpeed_Sprint is unresolved. State 4 multiplies by sprint_mult. Must match dedi.");
-static ConVar bridge_mantle_boost_sprint_mult("bridge_mantle_boost_sprint_mult", "1.3", FCVAR_RELEASE,
+static ConVar bridge_mantle_boost_sprint_mult("bridge_mantle_boost_sprint_mult", "1.5", FCVAR_RELEASE,
 	"[MB] exit speed multiplier on BOOST (state 4). Must match dedi.");
-static ConVar bridge_mantle_boost_jump_height("bridge_mantle_boost_jump_height", "90", FCVAR_RELEASE,
+static ConVar bridge_mantle_boost_status_severity("bridge_mantle_boost_status_severity", "0", FCVAR_RELEASE | FCVAR_CHEAT,
+	"Floor for the boost_mantle_boost status-effect severity (0-1). A full boost's exit speed and "
+	"jump height scale by 2*severity+1. Must match the dedi.", true, 0.0f, true, 1.0f);
+static ConVar bridge_mantle_boost_jump_height("bridge_mantle_boost_jump_height", "56", FCVAR_RELEASE,
 	"[MB] jump height (u) for BOOST (state 4) via sqrt(2*gravity*height). "
-	"State 3 keeps player_jumpHeight (56). Must match dedi.");
+	"56 is the enable_mantle_boost settings mod; the base profile's 120 is dormant. Must match dedi.");
 static ConVar bridge_mantle_boost_gravity("bridge_mantle_boost_gravity", "750", FCVAR_RELEASE,
 	"[MB] fallback gravity for the BOOST (state 4) vz solve, used only if sv_gravity fails to resolve. "
 	"Real Jump reads sv_gravity directly ( JumpHeightToVelocity) -- this is a safety net, not the"
@@ -238,6 +252,8 @@ static void MantleBoost_ResolveOffsets(void* pPlayerEnt)
 //-----------------------------------------------------------------------------
 static int   s_nState                    = 0;      // 0 idle, 1 INVALID (hang), 3 FAILED, 4 BOOST
 static float s_flBoostAppliedTime        = 0.0f;   // curtime of the last state-4 finish apply (landing-reset anchor)
+static float s_flFinishTime              = 0.0f;   // curtime of this climb's finish apply, 0 while climbing
+static float s_flLastBoostTime           = 0.0f;   // curtime of the last forced exit jump
 static float s_flPrevDelta               = 0.0f;
 
 // Authoritative state from the dedi (DT_Player.m_mantleBoostState). The predicted
@@ -525,9 +541,15 @@ static void MantleBoost_PostBoostTrace(void)
 }
 
 static void MantleBoost_ClearIfLanded(uintptr_t pPlayer);
+static void MantleBoost_DropIfClockRestarted(const float flCurTime);
 
 void MantleBoostClient_FrameUpdate(void)
 {
+	const uintptr_t pFrameGlobalsAddr = NetObs_Sym(NetObsSym_t::GlobalVarsPtr);
+	const uintptr_t pFrameGlobals = pFrameGlobalsAddr ? *reinterpret_cast<const uintptr_t*>(pFrameGlobalsAddr) : 0;
+	const float flFrameTime = pFrameGlobals ? *reinterpret_cast<const float*>(pFrameGlobals + 0x10) : 0.0f;
+	MantleBoost_DropIfClockRestarted(flFrameTime);
+
 	MantleBoost_PostBoostTrace();
 
 	// The grapple mover bypasses AirMove, so the flight-state clear is sampled here too.
@@ -575,6 +597,8 @@ static void MantleBoost_ResetState()
 	s_nState                = 0;
 	s_nAuthState            = -1;
 	s_flBoostAppliedTime    = 0.0f;
+	s_flFinishTime          = 0.0f;
+	s_flLastBoostTime       = 0.0f;
 	s_flPrevDelta           = 0.0f;
 	s_bFxFiredThisTraversal = false;
 	s_bAuthFxPending        = false;
@@ -583,6 +607,16 @@ static void MantleBoost_ResetState()
 	s_flDecisionAnim        = 0.0f;
 	s_bDecisionNative       = false;
 	++s_nLocalClimb;
+}
+
+static void MantleBoost_DropIfClockRestarted(const float flCurTime)
+{
+	if (!isfinite(flCurTime))
+		return;
+	if (s_nRingCount > 0 && s_ring[0].m_flTime > flCurTime + 1.0f)
+		MantleBoost_ResetState();
+	else if (s_flBoostAppliedTime > flCurTime + 1.0f)
+		MantleBoost_ResetState();
 }
 
 void MantleBoostClient_OnSessionReset(void)
@@ -643,6 +677,7 @@ static bool MantleBoost_ClientEyeAngles(uintptr_t pMove, QAngle* pOut)
 
 static constexpr ptrdiff_t MB_PROXY_OFF_VIEWCORR       = 5568;   // 8 floats: view origin/angles correction + timestamps
 static constexpr ptrdiff_t MB_PROXY_OFF_CYCLE          = 0xF4;   // m_flCycle
+static constexpr ptrdiff_t MB_PROXY_OFF_ANIMSTARTCYCLE = 0xE30;  // cycle anchor; +0xE2C is its start time
 static constexpr ptrdiff_t MB_PROXY_OFF_PLAYBACKRATE   = 0xE34;  // Anim_SetPlaybackRate is inline
 static constexpr ptrdiff_t MB_PLAYER_OFF_ANIM_PROGRESS = 0x2234; // the value TraversalMove hands the proxy as its cycle
 
@@ -684,9 +719,15 @@ bool MantleBoostClient_SampleCameraDelta(uintptr_t pPlayer, float flCycle, const
 	float* const pRate = reinterpret_cast<float*>(pProxy + MB_PROXY_OFF_PLAYBACKRATE);
 	const float flSavedRate = *pRate;
 	const float flSavedCycle = *reinterpret_cast<const float*>(pProxy + MB_PROXY_OFF_CYCLE);
+	float* const pStartCycle = reinterpret_cast<float*>(pProxy + MB_PROXY_OFF_ANIMSTARTCYCLE);
+	const float flSavedStartCycle = *pStartCycle;
 
-	v_C_BaseAnimating_SetCycle(reinterpret_cast<void*>(pProxy), fminf(fmaxf(flCycle, 0.0f), 1.0f));
+	// Bone setup re-derives the cycle from the start anchor, so SetCycle alone
+	// leaves every sample at the proxy's current pose.
+	const float flSampleCycle = fminf(fmaxf(flCycle, 0.0f), 1.0f);
+	v_C_BaseAnimating_SetCycle(reinterpret_cast<void*>(pProxy), flSampleCycle);
 	*pRate = 0.0f;
+	*pStartCycle = flSampleCycle;
 
 	float flOrg[3] = { 0.0f, 0.0f, 0.0f };
 	float flAng[3] = { eyeAngles.x, eyeAngles.y, eyeAngles.z };
@@ -694,6 +735,7 @@ bool MantleBoostClient_SampleCameraDelta(uintptr_t pPlayer, float flCycle, const
 
 	v_C_BaseAnimating_SetCycle(reinterpret_cast<void*>(pProxy), flSavedCycle);
 	*pRate = flSavedRate;
+	*pStartCycle = flSavedStartCycle;
 	for (int i = 0; i < 8; ++i)
 		pCorr[i] = flSavedCorr[i];
 
@@ -830,12 +872,84 @@ static constexpr ptrdiff_t MB_PLAYER_OFF_MOVE_SCALE       = 12920; // m_cachedMo
 // m_cachedMoveScale = recentLanding * (weapon * m_playerMoveSpeedScale) * (1-moveSlow) * (1+2*statusSev).
 // Splitting the script-settable factor out separates a mode/class buff from a weapon or status effect.
 static constexpr ptrdiff_t MB_PLAYER_OFF_MOVE_SPEED_SCALE = 12916; // m_playerMoveSpeedScale
+static constexpr ptrdiff_t MB_PLAYER_OFF_DUCK_STATE       = 10864; // m_duckState (0 standing)
 
 static bool MantleBoost_LandedAfterBoost(uintptr_t pPlayer)
 {
 	if (!pPlayer || s_flBoostAppliedTime <= 0.0f)
 		return false;
 	return *reinterpret_cast<const float*>(pPlayer + MB_PLAYER_OFF_TIME_LAST_LANDED) > s_flBoostAppliedTime;
+}
+
+// A decided climb keeps the player standing until it lands, and every forced exit
+// jump holds that for 0.1s more; only a failed unduck still crouches. Duck would
+// otherwise read the boost's m_sliding at speed as a crouch and start a slide.
+static bool MantleBoost_DuckBlocked(uintptr_t pPlayer, float flCurTime)
+{
+	if (s_flLastBoostTime > 0.0f && flCurTime >= s_flLastBoostTime
+		&& flCurTime - s_flLastBoostTime < 0.1f)
+		return true;
+	if (MantleBoost_ApplyState() < 3 || s_flFinishTime <= 0.0f || flCurTime < s_flFinishTime)
+		return false;
+	return *reinterpret_cast<const float*>(pPlayer + MB_PLAYER_OFF_TIME_LAST_LANDED) <= s_flFinishTime;
+}
+
+void MantleBoostClient_BeforeDuck(void* const ctx, MantleBoostDuckGate_t& gate)
+{
+	gate.m_bActive = false;
+	if (!ctx || !mantle_boost_enabled.GetBool())
+		return;
+
+	const uintptr_t pPlayer = *reinterpret_cast<const uintptr_t*>(reinterpret_cast<uintptr_t>(ctx) + 8);    // ctx+8 C_Player*
+	uint8_t* const pMove = *reinterpret_cast<uint8_t**>(reinterpret_cast<uintptr_t>(ctx) + 16);             // ctx+16 C_MoveData*
+	const uintptr_t pGlobalsAddr = NetObs_Sym(NetObsSym_t::GlobalVarsPtr);
+	if (!pPlayer || !pMove || !pGlobalsAddr)
+		return;
+	const uintptr_t pGlobals = *reinterpret_cast<const uintptr_t*>(pGlobalsAddr);
+	if (!pGlobals)
+		return;
+	const float flCurTime = *reinterpret_cast<const float*>(pGlobals + 0x10);
+	MantleBoost_DropIfClockRestarted(flCurTime);
+
+	if (*reinterpret_cast<const int*>(pPlayer + MB_PLAYER_OFF_DUCK_STATE) != 0)
+		return;
+	if (!MantleBoost_DuckBlocked(pPlayer, flCurTime))
+		return;
+	MantleBoost_ResolveOffsets(reinterpret_cast<void*>(pPlayer));
+	if (s_offSliding <= 0)
+		return;
+
+	uint8_t* const pSliding = reinterpret_cast<uint8_t*>(pPlayer + s_offSliding);
+	uint32_t* const pButtons = reinterpret_cast<uint32_t*>(pMove + MB_MV_OFF_BUTTONS);
+	uint32_t* const pOld = reinterpret_cast<uint32_t*>(pMove + MB_MV_OFF_OLDBUTTONS);
+
+	gate.m_bActive     = true;
+	gate.m_nSliding    = *pSliding;
+	gate.m_nButtons    = *pButtons;
+	gate.m_nOldButtons = *pOld;
+
+	// Keep the duck-button edge so the toggle logic still sees a press or release.
+	const uint32_t nEdge = (*pButtons ^ *pOld) & MB_IN_DUCK;
+	*pSliding = 0;
+	*pButtons &= ~MB_IN_DUCK;
+	*pOld = (*pOld & ~MB_IN_DUCK) | nEdge;
+}
+
+void MantleBoostClient_AfterDuck(void* const ctx, const MantleBoostDuckGate_t& gate)
+{
+	if (!gate.m_bActive)
+		return;
+
+	const uintptr_t pPlayer = *reinterpret_cast<const uintptr_t*>(reinterpret_cast<uintptr_t>(ctx) + 8);
+	uint8_t* const pMove = *reinterpret_cast<uint8_t**>(reinterpret_cast<uintptr_t>(ctx) + 16);
+
+	*reinterpret_cast<uint32_t*>(pMove + MB_MV_OFF_BUTTONS) = gate.m_nButtons;
+	*reinterpret_cast<uint32_t*>(pMove + MB_MV_OFF_OLDBUTTONS) = gate.m_nOldButtons;
+
+	// A blocked unduck may have begun a real slide; that one stands.
+	uint8_t* const pSliding = reinterpret_cast<uint8_t*>(pPlayer + s_offSliding);
+	if (!*pSliding)
+		*pSliding = gate.m_nSliding;
 }
 
 // Landing and grapple detach both end the boost's flight state.
@@ -864,6 +978,64 @@ static float MantleBoost_Gravity(void)
 		s_pGravity = g_pCVar->FindVar("sv_gravity");
 	const float flGravity = s_pGravity ? s_pGravity->GetFloat() : bridge_mantle_boost_gravity.GetFloat();
 	return (isfinite(flGravity) && flGravity > 0.0f) ? flGravity : bridge_mantle_boost_gravity.GetFloat();
+}
+
+// Live type index of boost_mantle_boost in the engine's status-effect table, or -1.
+static int MantleBoost_StatusEffectIndex(void)
+{
+	if (s_nBoostMantleBoostEffect >= 0)
+		return s_nBoostMantleBoostEffect;
+	if (!s_pStatusEffectTable || !s_pStatusEffectCount)
+		return -1;
+
+	const int nCount = *s_pStatusEffectCount;
+	if (nCount <= 0 || nCount > MB_SE_TABLE_MAX)
+		return -1;
+
+	for (int i = 0; i < nCount; ++i)
+	{
+		const char* const pszName = *reinterpret_cast<const char* const*>(s_pStatusEffectTable + i * MB_SE_TABLE_STRIDE);
+		if (pszName && strcmp(pszName, "boost_mantle_boost") == 0)
+		{
+			s_nBoostMantleBoostEffect = i;
+			return i;
+		}
+	}
+
+	static bool s_bWarned = false;
+	if (!s_bWarned)
+	{
+		s_bWarned = true;
+		Warning(eDLL_T::CLIENT, "[MB] boost_mantle_boost missing from status_effect_types.txt -- "
+			"status scaling uses only bridge_mantle_boost_status_severity\n");
+	}
+	return -1;
+}
+
+// Full-boost speed and jump height scale: 2 * boost_mantle_boost severity + 1.
+static float MantleBoost_StatusFactor(uintptr_t pPlayer)
+{
+	float flSeverity = 0.0f;
+	const int nType = MantleBoost_StatusEffectIndex();
+	if (nType >= 0 && GetStatusEffectSeverityAndTime && pPlayer)
+	{
+		float flTime = 0.0f;
+		GetStatusEffectSeverityAndTime(reinterpret_cast<void*>(pPlayer), nType, &flSeverity, &flTime, false, false);
+	}
+	else if (nType >= 0 && !GetStatusEffectSeverityAndTime)
+	{
+		static bool s_bWarned = false;
+		if (!s_bWarned)
+		{
+			s_bWarned = true;
+			Warning(eDLL_T::CLIENT, "[MB] status-effect severity query unresolved -- "
+				"boost_mantle_boost scaling uses only bridge_mantle_boost_status_severity\n");
+		}
+	}
+	if (!isfinite(flSeverity))
+		flSeverity = 0.0f;
+	flSeverity = fminf(fmaxf(fmaxf(flSeverity, bridge_mantle_boost_status_severity.GetFloat()), 0.0f), 1.0f);
+	return flSeverity * 2.0f + 1.0f;
 }
 
 // Traversal ledge forward dir: datamap-resolved live field, engine getter fallback.
@@ -937,8 +1109,9 @@ static void MantleBoost_ApplyBoost(uintptr_t ctx, uintptr_t pPlayer, uintptr_t p
 			flSpeed = flPose;
 		}
 	}
+	const float flStatusFactor = (nApply == 4) ? MantleBoost_StatusFactor(pPlayer) : 1.0f;
 	if (nApply == 4)
-		flSpeed *= bridge_mantle_boost_sprint_mult.GetFloat() * s_flProfileSprintScale;
+		flSpeed *= bridge_mantle_boost_sprint_mult.GetFloat() * s_flProfileSprintScale * flStatusFactor;
 
 	if (bDirOk)
 	{
@@ -959,12 +1132,9 @@ static void MantleBoost_ApplyBoost(uintptr_t ctx, uintptr_t pPlayer, uintptr_t p
 	if ((nApply == 4 || !bCrouchMode) && C_GameMovement__Jump)
 	{
 		bDoJump = true;
-		uint32_t* pHeld    = reinterpret_cast<uint32_t*>(pMove + MB_MV_OFF_PRESSED);
-		uint32_t* pPressed = reinterpret_cast<uint32_t*>(pMove + MB_MV_OFF_OLDBUTTONS);
-		const uint32_t nHeldSaved    = *pHeld;
+		uint32_t* pPressed = reinterpret_cast<uint32_t*>(pMove + MB_MV_OFF_PRESSED);
 		const uint32_t nPressedSaved = *pPressed;
-		*pHeld    |= 2;
-		*pPressed |= 2;
+		*pPressed |= MB_IN_JUMP;
 
 		float* pTimeLastLanded = reinterpret_cast<float*>(pPlayer + 13952);   // m_flTimeLastLanded
 		const float flLandedSaved = *pTimeLastLanded;
@@ -977,7 +1147,7 @@ static void MantleBoost_ApplyBoost(uintptr_t ctx, uintptr_t pPlayer, uintptr_t p
 
 		// Jump for side effects; recompose vz as sqrt(2*g*h).
 		const float flHeight = (nApply == 4)
-			? bridge_mantle_boost_jump_height.GetFloat() * s_flProfileHeightScale
+			? bridge_mantle_boost_jump_height.GetFloat() * s_flProfileHeightScale * flStatusFactor
 			: 56.0f;   // player_jumpHeight authored default (state 3)
 		vel[0] = velBefore[0];
 		vel[1] = velBefore[1];
@@ -985,7 +1155,7 @@ static void MantleBoost_ApplyBoost(uintptr_t ctx, uintptr_t pPlayer, uintptr_t p
 
 		*pTimeLastLanded = flLandedSaved;
 		*pPressed = nPressedSaved;
-		*pHeld    = nHeldSaved;
+		s_flLastBoostTime = flCurTime;
 	}
 	else if (nApply == 3 && bCrouchMode)
 	{
@@ -1024,13 +1194,14 @@ static void MantleBoost_ApplyBoost(uintptr_t ctx, uintptr_t pPlayer, uintptr_t p
 		if (s_offLastSlideWasBoost > 0)
 			*reinterpret_cast<uint8_t*>(pPlayer + s_offLastSlideWasBoost) = 1;
 	}
+	s_flFinishTime = flCurTime;
 
 	if (bridge_mantle_boost_apply_log.GetBool())
 	{
 		const float* const v = reinterpret_cast<const float*>(pMove + 292);
 		const float flMoveSpeedScale = *reinterpret_cast<const float*>(pPlayer + MB_PLAYER_OFF_MOVE_SPEED_SCALE);
-		Msg(eDLL_T::CLIENT, "[MB-APPLY] t=%.3f state=%d dir=(%.3f %.3f %.3f) pose=%.1f scale=%.3f mss=%.3f speed=%.1f vel=(%.1f %.1f %.1f)\n",
-			flCurTime, nApply, dir[0], dir[1], dir[2], flPose, flScale, flMoveSpeedScale, flSpeed, v[0], v[1], v[2]);
+		Msg(eDLL_T::CLIENT, "[MB-APPLY] t=%.3f state=%d dir=(%.3f %.3f %.3f) pose=%.1f scale=%.3f mss=%.3f status=%.2f speed=%.1f vel=(%.1f %.1f %.1f)\n",
+			flCurTime, nApply, dir[0], dir[1], dir[2], flPose, flScale, flMoveSpeedScale, flStatusFactor, flSpeed, v[0], v[1], v[2]);
 	}
 
 	// Predicted finish FX on first-time only; one fire per traversal.
@@ -1044,8 +1215,10 @@ static void MantleBoost_ApplyBoost(uintptr_t ctx, uintptr_t pPlayer, uintptr_t p
 	}
 
 	if (nApply == 4)
+	{
 		s_flBoostAppliedTime = flCurTime;
 		s_bGrappledSinceBoost = false;
+	}
 
 	if (bFirstTime && bridge_mantle_boost_trig_log.GetBool())
 		Msg(eDLL_T::CLIENT, "[MB-CLIMB] side=cl climb=%d pred=%d auth=%d apply=%d "
@@ -1074,6 +1247,11 @@ static char __fastcall Hook_AirMove_TapStrafe(void* ctxRaw)
 {
 	if (!C_GameMovement__AirMove_TapStrafe)
 		return 0;
+
+	const uintptr_t pTapGlobalsAddr = NetObs_Sym(NetObsSym_t::GlobalVarsPtr);
+	const uintptr_t pTapGlobals = pTapGlobalsAddr ? *reinterpret_cast<const uintptr_t*>(pTapGlobalsAddr) : 0;
+	const float flTapTime = pTapGlobals ? *reinterpret_cast<const float*>(pTapGlobals + 0x10) : 0.0f;
+	MantleBoost_DropIfClockRestarted(flTapTime);
 
 	// Landing reset: m_flTimeLastLanded > boost-apply (`>` so finish-tick equal stays restricted).
 	if (ctxRaw)
@@ -1155,6 +1333,7 @@ static char __fastcall Hook_TraversalMove(void* ctxRaw, char justStarted)
 		const uintptr_t pGlobals = pGlobalsAddr
 			? *reinterpret_cast<const uintptr_t*>(pGlobalsAddr) : 0;
 		const float flCurTime = pGlobals ? *reinterpret_cast<const float*>(pGlobals + 0x10) : 0.0f;
+		MantleBoost_DropIfClockRestarted(flCurTime);
 
 		const uintptr_t pFirstPred = NetObs_Sym(NetObsSym_t::IsFirstTimePredicted);
 		if (!pFirstPred)
@@ -1205,8 +1384,40 @@ static char __fastcall Hook_TraversalMove(void* ctxRaw, char justStarted)
 	if (bMaskJump)
 		*pPressed &= ~MB_IN_JUMP;
 
+	// A decided climb also runs to the top with forward released: TraversalMove
+	// reads "pushing forward" as move input dot traversal forward > 0.1.
+	float* const pMoveInput = reinterpret_cast<float*>(pMove + MB_MV_OFF_MOVE_INPUT);
+	const float flMoveInputSave[3] = { pMoveInput[0], pMoveInput[1], pMoveInput[2] };
+	bool bForceForward = false;
+	if (bMaskJump && C_Player__GetTraversalForwardWorld)
+	{
+		__try
+		{
+			float fwd[3] = { 0.0f, 0.0f, 0.0f };
+			C_Player__GetTraversalForwardWorld(pPlayer, fwd);
+			const float flLenSq = fwd[0] * fwd[0] + fwd[1] * fwd[1] + fwd[2] * fwd[2];
+			if (isfinite(flLenSq) && flLenSq > 0.25f)
+			{
+				pMoveInput[0] = fwd[0];
+				pMoveInput[1] = fwd[1];
+				pMoveInput[2] = fwd[2];
+				bForceForward = true;
+			}
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER)
+		{
+			bForceForward = false;
+		}
+	}
+
 	const char ret = C_GameMovement__TraversalMove(ctxRaw, justStarted);
 
+	if (bForceForward)
+	{
+		pMoveInput[0] = flMoveInputSave[0];
+		pMoveInput[1] = flMoveInputSave[1];
+		pMoveInput[2] = flMoveInputSave[2];
+	}
 	if (bMaskJump)
 		*pPressed |= nJumpSave;
 
@@ -1282,6 +1493,29 @@ void VMantleBoostClient::GetFun(void) const
 	if (!C_PredictedFirstPersonProxy__GetTraversalViewPosition)
 		Warning(eDLL_T::CLIENT, "[MB] GetTraversalViewPosition pattern unresolved -- "
 			"sweet-spot delta falls back to reconstruction\n");
+
+	// Siblings share the prologue; the ledge-local field offset (+0x2B68) separates them.
+	Module_FindPattern(g_GameDll,
+		"48 89 5C 24 ?? 48 89 74 24 ?? 57 48 83 EC ?? 8B 81 ?? ?? ?? ?? 48 8B F2 48 8B F9 "
+		"83 F8 ?? 74 ?? 0F B7 D8 48 8D 0D ?? ?? ?? ?? 48 C1 E3 05 C1 E8 10 39 44 0B 08 75 06 "
+		"48 8B 1C 0B EB 02 33 DB 48 8B CB E8 ?? ?? ?? ?? F3 0F 10 93 ?? ?? ?? ?? 48 8B C6 "
+		"F3 0F 59 97 68 2B 00 00")
+		.GetPtr(C_Player__GetTraversalForwardWorld);
+	if (!C_Player__GetTraversalForwardWorld)
+		Warning(eDLL_T::CLIENT, "[MB] traversal forward getter unresolved -- "
+			"a decided climb stalls when forward is released\n");
+
+	// The status-effect type table init: memset of the 0x2800-byte table, then count = 0.
+	const CMemory seInit = Module_FindPattern(g_GameDll,
+		"48 8D 35 ?? ?? ?? ?? 33 D2 48 8B CE 41 B8 00 28 00 00 48 8B E8 E8 ?? ?? ?? ?? 8B DF 89 1D");
+	if (seInit)
+	{
+		s_pStatusEffectTable = seInit.ResolveRelativeAddress(3, 7).RCast<const uint8_t*>();
+		s_pStatusEffectCount = seInit.Offset(28).ResolveRelativeAddress(2, 6).RCast<const int*>();
+	}
+	else
+		Warning(eDLL_T::CLIENT, "[MB] status-effect table unresolved -- "
+			"boost_mantle_boost scaling uses only bridge_mantle_boost_status_severity\n");
 }
 
 ///////////////////////////////////////////////////////////////////////////////

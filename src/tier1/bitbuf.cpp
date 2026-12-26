@@ -41,6 +41,18 @@ public:
 };
 static CBitWriteMasksInit s_BitWriteMasksInit;
 
+static int s_nCoordIntegerBits = COORD_INTEGER_BITS;
+
+void BitBuf_SetCoordIntegerBits(const int nBits)
+{
+	s_nCoordIntegerBits = nBits;
+}
+
+int BitBuf_GetCoordIntegerBits(void)
+{
+	return s_nCoordIntegerBits;
+}
+
 const uint32 CBitBuffer::s_nMaskTable[33] = {
 	0,
 	(1 << 1) - 1,
@@ -227,7 +239,7 @@ float CBitRead::ReadBitCoord(void)
 		if (intval)
 		{
 			// Adjust the integers from [0..MAX_COORD_VALUE-1] to [1..MAX_COORD_VALUE]
-			intval = ReadUBitLong(COORD_INTEGER_BITS) + 1;
+			intval = ReadUBitLong(s_nCoordIntegerBits) + 1;
 		}
 
 		// If there's a fraction, read it in
@@ -1247,7 +1259,7 @@ void CBitWrite::WriteBitCoord(const float f)
 		{
 			// Adjust the integers from [1..MAX_COORD_VALUE] to [0..MAX_COORD_VALUE-1]
 			intval--;
-			WriteUBitLong((unsigned int)intval, COORD_INTEGER_BITS);
+			WriteUBitLong((unsigned int)intval, s_nCoordIntegerBits);
 		}
 
 		// Send the fraction if we have one

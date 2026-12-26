@@ -124,6 +124,8 @@ void SNDC_ExtensionLevelShutdown();
 void* SNDC_GetPEExpandedVtable(void);
 void  SNDC_ApplyPEExpandedVtable(void* entity);
 void  SNDC_ApplyNativeLayoutIfBacked(void);
+// PLAYER_EXCLUSIVE m_times to nTimes slots (m_entities moves up); returns the bytes moved.
+int   SNDC_GrowPlayerExclusiveTimes(int nTimes, int nUsableSize);
 
 // Callbacks
 void SNDC_QueueDeferredCallback(const char* name, int32_t oldVal, int32_t newVal);

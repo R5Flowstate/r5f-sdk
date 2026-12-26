@@ -45,6 +45,41 @@ const char* COM_FormatSeconds(int seconds)
 	return string;
 }
 
+#ifdef DEDICATED
+static char s_szHostShutdownReason[256];
+static double s_flHostShutdownReasonTime = 0.0;
+
+// A script error explains itself as a banner, a rule, then file, line and error.
+static void COM_NoteHostShutdownReason(const char* pszText)
+{
+	const char* const pszRule = strstr(pszText, "------");
+	const char* pszFrom = pszRule ? pszRule + strspn(pszRule, "-") : pszText;
+	while (*pszFrom && static_cast<unsigned char>(*pszFrom) <= 32)
+		pszFrom++;
+
+	size_t n = static_cast<size_t>(V_snprintf(s_szHostShutdownReason, sizeof(s_szHostShutdownReason), "%s",
+		pszRule ? "Script error: " : ""));
+	for (; *pszFrom && n + 1 < sizeof(s_szHostShutdownReason); pszFrom++)
+	{
+		const unsigned char c = static_cast<unsigned char>(*pszFrom);
+		if (c < 32 && n && s_szHostShutdownReason[n - 1] == ' ')
+			continue;
+		s_szHostShutdownReason[n++] = c < 32 ? ' ' : static_cast<char>(c);
+	}
+	s_szHostShutdownReason[n] = '\0';
+	s_flHostShutdownReasonTime = Plat_FloatTime();
+}
+
+bool COM_TakeHostShutdownReason(char* pszOut, size_t nOut)
+{
+	const bool bFresh = s_szHostShutdownReason[0] && Plat_FloatTime() - s_flHostShutdownReasonTime < 5.0;
+	if (bFresh)
+		V_snprintf(pszOut, nOut, "%s", s_szHostShutdownReason);
+	s_szHostShutdownReason[0] = '\0';
+	return bFresh;
+}
+#endif // DEDICATED
+
 /*
 ==============================
 COM_ExplainDisconnection
@@ -76,6 +111,10 @@ void COM_ExplainDisconnection(bool bPrint, const char* fmt, ...)
 			szBuf[--n] = '\0';
 		}
 	}
+
+#ifdef DEDICATED
+	COM_NoteHostShutdownReason(szBuf);
+#endif // DEDICATED
 
 	if (bPrint)
 	{

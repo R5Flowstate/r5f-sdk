@@ -38,8 +38,13 @@ void VOffhandDTResize::Detour(const bool bAttach) const
 	if (!bAttach) return;
 
 	// Anchor: mov r9, r15; mov r8d, 6; mov rdx, rbx; mov rcx, rax; call.
+	// The count imm is this patch's own site: stock 6, or 8 on an exe that already carries it.
+	// A wildcard there is not unique.
 	CMemory site = Module_FindPattern(g_GameDll,
 		"4D 8B CF 41 B8 06 00 00 00 48 8B D3 48 8B C8 E8");
+	if (!site)
+		site = Module_FindPattern(g_GameDll,
+			"4D 8B CF 41 B8 08 00 00 00 48 8B D3 48 8B C8 E8");
 	if (!site)
 	{
 		Warning(eDLL_T::SERVER,
@@ -57,8 +62,17 @@ void VOffhandDTResize::Detour(const bool bAttach) const
 	uint8_t* loopImm  = anchor - 0x31;
 	uint8_t* regImm   = anchor + 5;
 
-	// Abort if any site's expected bytes have moved.
-	if (memcmp(allocImm, "\x70\x02\x00\x00", 4) != 0)
+	// Each site holds the stock value or, on an exe that already carries it, the patched one.
+	const bool bAllocNew = !memcmp(allocImm, "\x40\x03\x00\x00", 4);
+	const bool bLoopNew = *loopImm == 0x08;
+	const bool bRegNew = !memcmp(regImm, "\x08\x00\x00\x00", 4);
+	if (bAllocNew && bLoopNew && bRegNew)
+	{
+		Msg(eDLL_T::SERVER, "[OFFHAND-DT-RESIZE] already 8 elements in this exe (alloc=%p loop=%p reg=%p)\n",
+			allocImm, loopImm, regImm);
+		return;
+	}
+	if (!bAllocNew && memcmp(allocImm, "\x70\x02\x00\x00", 4) != 0)
 	{
 		Warning(eDLL_T::SERVER,
 			"[OFFHAND-DT-RESIZE] alloc imm32 sig mismatch @ %p "
@@ -66,14 +80,14 @@ void VOffhandDTResize::Detour(const bool bAttach) const
 			allocImm, allocImm[0], allocImm[1], allocImm[2], allocImm[3]);
 		return;
 	}
-	if (*loopImm != 0x06)
+	if (!bLoopNew && *loopImm != 0x06)
 	{
 		Warning(eDLL_T::SERVER,
 			"[OFFHAND-DT-RESIZE] loop imm8 sig mismatch @ %p "
 			"(got %02X, expected 06); aborting\n", loopImm, *loopImm);
 		return;
 	}
-	if (memcmp(regImm, "\x06\x00\x00\x00", 4) != 0)
+	if (!bRegNew && memcmp(regImm, "\x06\x00\x00\x00", 4) != 0)
 	{
 		Warning(eDLL_T::SERVER,
 			"[OFFHAND-DT-RESIZE] register imm32 sig mismatch @ %p "

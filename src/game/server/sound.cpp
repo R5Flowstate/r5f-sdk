@@ -8,6 +8,12 @@
 #include "engine/server/server.h"
 #include "game/server/baseentity.h"
 #include "game/server/sound.h"
+#include "engine/server/edict_reserve.h"
+#include "game/shared/activity_s3_to_s21.h"
+
+#include <atomic>
+
+#include <atomic>
 
 static ConVar bridge_sound_csomet_bypass("bridge_sound_csomet_bypass", "1", FCVAR_RELEASE,
 	"Hand S21 a synthetic Miles event record when the dedicated server's permanently empty CSOMET cache misses, "
@@ -31,6 +37,24 @@ static ConVar bridge_sound_svc_broadcast("bridge_sound_svc_broadcast", "0", FCVA
 static ConVar bridge_sound_multi_exclude_diag("bridge_sound_multi_exclude_diag", "0",
 	FCVAR_DEVELOPMENTONLY,
 	"[SND-EXCLUDE] Log multi-player sound excludes (recipients removed from filter).");
+
+static std::atomic<uint64_t> s_nEmitClassFixes{ 0 };
+
+// Classes outside (0, 5) create an important_on_ent_sound entity per emit and
+// dereference it unchecked, so a full edict table would crash the emit.
+static constexpr float SOUND_CLASS_NO_ENTITY = 1.0f;
+
+float SoundBridge_EmitClass(const float flClass)
+{
+	if ((flClass <= 0.f || flClass >= 5.f) && EdictReserve_Low())
+		return SOUND_CLASS_NO_ENTITY;
+	if (flClass >= 0.f || !bridge_sound_csomet_bypass.GetBool())
+		return flClass;
+	if (s_nEmitClassFixes.fetch_add(1, std::memory_order_relaxed) == 0)
+		Msg(eDLL_T::SERVER, "[SOUND-BRIDGE] emit with sound class %.1f -> %.1f (no record; the per-recipient path "
+			"leaks an important_on_ent_sound per emit)\n", flClass, bridge_sound_class.GetFloat());
+	return bridge_sound_class.GetFloat();
+}
 
 // Handed back on a cache miss. Nothing reads the hash or chain fields once the
 // lookup has returned, so one shared instance is safe.
@@ -219,4 +243,188 @@ void SoundBridge_ArmRecipientExcludes(const int* pEdictSlots, int nCount)
 void SoundBridge_DisarmRecipientExcludes(void)
 {
 	s_nPendingExcludeCount = 0;
+}
+
+//-----------------------------------------------------------------------------
+// svc_Sounds positional entries
+//
+// The engine writes a sound at a position as [team bit][vec3] and ends the
+// entry. The client then reads a has-end-point bit (a line emitter), so without
+// it the entry decodes as a half-filled line and the client's emitter path reads
+// address 4. The position write is redirected to add that bit as 0.
+//-----------------------------------------------------------------------------
+#include "tier0/memory_patch.h"
+
+typedef void (*BfWriteVec_t)(void* pBuf, const float* pVec);
+static BfWriteVec_t v_BfWriteVec = nullptr;
+static uint8_t* s_pPositionCall = nullptr;
+static uint8_t s_positionCallStock[5] = {};
+
+// bf_write here: data +0x00, bit capacity +0x0C, current bit +0x10, overflow +0x14.
+static void SoundBridge_WritePositionEnd(void* pBuf, const float* pVec)
+{
+	v_BfWriteVec(pBuf, pVec);
+
+	uint8_t* const p = static_cast<uint8_t*>(pBuf);
+	uint8_t* const pData = *reinterpret_cast<uint8_t**>(p);
+	const int nBits = *reinterpret_cast<const int*>(p + 0x0C);
+	int& nCur = *reinterpret_cast<int*>(p + 0x10);
+	if (nCur + 1 > nBits)
+	{
+		p[0x14] = 1;
+		return;
+	}
+	pData[nCur >> 3] &= static_cast<uint8_t>(~(1u << (nCur & 7)));
+	++nCur;
+}
+
+void SoundBridge_InstallPositionEndBit(const bool bAttach)
+{
+	if (!bAttach)
+	{
+		if (s_pPositionCall)
+			Mem_PatchCode(s_pPositionCall, s_positionCallStock, sizeof(s_positionCallStock));
+		return;
+	}
+
+	CMemory site = Module_FindPattern(g_GameDll,
+		"48 8B 95 80 01 00 00 48 8D 4D B0 E8 ?? ?? ?? ?? 0F B6 BD 90 01 00 00 48 8B 75 D0 41 83 BF B0 03 00 00 08");
+	if (!site)
+	{
+		Warning(eDLL_T::SERVER, "[SOUND-BRIDGE] positional sound write not found -- positional sounds keep the short entry\n");
+		return;
+	}
+
+	uint8_t* const pCall = site.Offset(11).RCast<uint8_t*>();
+	if (pCall[0] != 0xE8)
+	{
+		Warning(eDLL_T::SERVER, "[SOUND-BRIDGE] positional sound write at %p is not a call -- left as is\n", pCall);
+		return;
+	}
+
+	uint8_t* const pThunk = Mem_AllocNearModule(g_GameDll, 16);
+	if (!pThunk)
+	{
+		Warning(eDLL_T::SERVER, "[SOUND-BRIDGE] no memory near the module -- positional sounds keep the short entry\n");
+		return;
+	}
+
+	v_BfWriteVec = reinterpret_cast<BfWriteVec_t>(pCall + 5 + *reinterpret_cast<const int32_t*>(pCall + 1));
+	memcpy(s_positionCallStock, pCall, sizeof(s_positionCallStock));
+
+	// jmp qword [rip+0] -> SoundBridge_WritePositionEnd
+	const uint8_t thunk[6] = { 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00 };
+	const uintptr_t target = reinterpret_cast<uintptr_t>(&SoundBridge_WritePositionEnd);
+	Mem_PatchCode(pThunk, thunk, sizeof(thunk));
+	Mem_PatchCode(pThunk + 6, &target, sizeof(target));
+	DWORD nOldProt = 0;
+	if (!VirtualProtect(pThunk, 16, PAGE_EXECUTE_READ, &nOldProt))
+	{
+		Warning(eDLL_T::SERVER, "[SOUND-BRIDGE] thunk %p not executable (gle=%lu) -- left as is\n", pThunk, GetLastError());
+		return;
+	}
+	FlushInstructionCache(GetCurrentProcess(), pThunk, 16);
+
+	uint8_t call[5] = { 0xE8 };
+	const int32_t rel = static_cast<int32_t>(pThunk - (pCall + 5));
+	memcpy(call + 1, &rel, sizeof(rel));
+	Mem_PatchCode(pCall, call, sizeof(call));
+	s_pPositionCall = pCall;
+
+	Msg(eDLL_T::SERVER, "[SOUND-BRIDGE] positional svc_Sounds entries end with the client's end-point bit (%p)\n", pCall);
+}
+
+//-----------------------------------------------------------------------------
+// Crouch and rise sounds
+//
+// S3 sends sound_standToCrouch and sound_crouchToStand from the duck code: the
+// 1p name to a crouching player who does not predict, the 3p name to everyone
+// else in range. The S30 client starts both itself, for its own player from the
+// duck state and for every other player from the animation, so each server copy
+// is a second one. Only these two calls of the movement sound function are
+// redirected; its other callers keep sending.
+//-----------------------------------------------------------------------------
+typedef void (*EmitMovementSound_t)(void* pPlayer, const char* psz1p, const char* psz3p);
+static EmitMovementSound_t v_EmitMovementSound = nullptr;
+static uint8_t* s_pCrouchSoundCalls[2] = {};
+static uint8_t s_crouchSoundStock[2][5] = {};
+
+static void SoundBridge_EmitCrouchSound(void* pPlayer, const char* psz1p, const char* psz3p)
+{
+	if (!Bridge_ClientIsS30())
+		v_EmitMovementSound(pPlayer, psz1p, psz3p);
+}
+
+void SoundBridge_InstallCrouchSounds(const bool bAttach)
+{
+	if (!bAttach)
+	{
+		for (int i = 0; i < 2; ++i)
+		{
+			if (s_pCrouchSoundCalls[i])
+				Mem_PatchCode(s_pCrouchSoundCalls[i], s_crouchSoundStock[i], sizeof(s_crouchSoundStock[i]));
+		}
+		return;
+	}
+
+	// CGameMovement::Duck, server half: duck state test, the two name loads, the call and what follows it.
+	const CMemory crouch = Module_FindPattern(g_GameDll,
+		"45 84 E4 75 49 48 8B 47 18 44 8B 05 ?? ?? ?? ?? 8B 15 ?? ?? ?? ?? 48 8B 4F 08 4D 8B 04 00 48 8B 14 02 "
+		"E8 ?? ?? ?? ?? 48 8B 57 08 45 33 C0 48 81 C2 4C 72 00 00");
+	const CMemory rise = Module_FindPattern(g_GameDll,
+		"45 84 E4 74 26 48 8B 47 18 44 8B 05 ?? ?? ?? ?? 8B 15 ?? ?? ?? ?? 4D 8B 04 00 48 8B 14 02 "
+		"E8 ?? ?? ?? ?? 48 8B CF E8 ?? ?? ?? ?? 4C 8B 64 24 78");
+	if (!crouch || !rise)
+	{
+		Warning(eDLL_T::SERVER, "[SOUND-BRIDGE] crouch sound calls not found (crouch %p, rise %p) -- S30 clients hear them twice\n",
+			crouch.RCast<void*>(), rise.RCast<void*>());
+		return;
+	}
+
+	const CMemory calls[2] = { crouch.Offset(0x22), rise.Offset(0x1E) };
+	const CMemory target = calls[0].FollowNearCall();
+	if (target != calls[1].FollowNearCall())
+	{
+		Warning(eDLL_T::SERVER, "[SOUND-BRIDGE] crouch and rise call different functions -- S30 clients hear them twice\n");
+		return;
+	}
+
+	uint8_t* const pThunk = Mem_AllocNearModule(g_GameDll, 16);
+	if (!pThunk)
+	{
+		Warning(eDLL_T::SERVER, "[SOUND-BRIDGE] no memory near the module -- S30 clients hear crouch sounds twice\n");
+		return;
+	}
+
+	// jmp qword [rip+0] -> SoundBridge_EmitCrouchSound
+	const uint8_t thunk[6] = { 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00 };
+	const uintptr_t hook = reinterpret_cast<uintptr_t>(&SoundBridge_EmitCrouchSound);
+	Mem_PatchCode(pThunk, thunk, sizeof(thunk));
+	Mem_PatchCode(pThunk + 6, &hook, sizeof(hook));
+	DWORD nOldProt = 0;
+	if (!VirtualProtect(pThunk, 16, PAGE_EXECUTE_READ, &nOldProt))
+	{
+		Warning(eDLL_T::SERVER, "[SOUND-BRIDGE] thunk %p not executable (gle=%lu) -- S30 clients hear crouch sounds twice\n", pThunk, GetLastError());
+		return;
+	}
+	FlushInstructionCache(GetCurrentProcess(), pThunk, 16);
+
+	target.GetPtr(v_EmitMovementSound);
+	for (int i = 0; i < 2; ++i)
+	{
+		uint8_t* const pCall = calls[i].RCast<uint8_t*>();
+		uint8_t call[5] = { 0xE8 };
+		const int32_t rel = static_cast<int32_t>(pThunk - (pCall + 5));
+		memcpy(call + 1, &rel, sizeof(rel));
+		memcpy(s_crouchSoundStock[i], pCall, sizeof(s_crouchSoundStock[i]));
+		if (!Mem_PatchCode(pCall, call, sizeof(call)))
+		{
+			Warning(eDLL_T::SERVER, "[SOUND-BRIDGE] crouch sound call %p not writable -- S30 clients hear crouch sounds twice\n", pCall);
+			return;
+		}
+		s_pCrouchSoundCalls[i] = pCall;
+	}
+
+	Msg(eDLL_T::SERVER, "[SOUND-BRIDGE] crouch and rise sounds are left to S30 clients (%p, %p)\n",
+		s_pCrouchSoundCalls[0], s_pCrouchSoundCalls[1]);
 }

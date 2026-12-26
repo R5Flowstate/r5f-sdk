@@ -509,6 +509,37 @@ double* g_pNetTime = nullptr;
 static const void* s_lzssCnetchanRet = nullptr;
 static uintptr_t s_lzssNative = 0;
 
+// Datagram being received right now; its length is the exact bound for a
+// compressed block carried inside it.
+static thread_local const netpacket_s* s_pLzssPacket = nullptr;
+
+static void Lzss_WarnNoLength(const unsigned char* pInput, unsigned int unBufSize)
+{
+	static int s_nWarns = 0;
+	if (s_nWarns >= 8)
+		return;
+	++s_nWarns;
+	Warning(eDLL_T::ENGINE,
+		"[LZSS] no published input length for %p (%u out), caller %p\n",
+		pInput, unBufSize, _ReturnAddress());
+}
+
+// Exact compressed length for the block about to decode, or 0 when no call site
+// published one. A datagram that carries a block starts with its message opcode,
+// so the block sits four bytes in.
+static unsigned int Lzss_ExactInputBytes(const unsigned char* pInput)
+{
+	if (s_pLzssPacket)
+	{
+		const unsigned char* const pData = s_pLzssPacket->pData;
+		const unsigned int nSize = static_cast<unsigned int>(s_pLzssPacket->size);
+		if (pData && nSize > 4 && pInput == pData + 4)
+			return nSize - 4;
+	}
+
+	return LZSS_ExactExtractedBlock(pInput);
+}
+
 static bool Lzss_WriteBytes(void* addr, const void* data, size_t len)
 {
 	DWORD oldProt = 0;
@@ -526,17 +557,24 @@ static void Lzss_InstallCnetchanInputPatch(void)
 	if (s_lzssCnetchanRet || !s_lzssNative)
 		return;
 
+	// Pinned from the load of rbp ([chan+0x120], the bytes actually stored)
+	// through the call, so the patched register is provably the block length.
 	CMemory site = Module_FindPattern(g_GameDll,
-		"8B 4A 04 48 3B CE 77 ?? 44 8B CE 4C 8B C0 E8 ?? ?? ?? ??");
+		"49 8B AD 20 01 00 00 48 85 D2 74 1F 81 3A 4C 5A 53 53 75 17 "
+		"8B 4A 04 48 3B CE 77 22 44 8B CE 4C 8B C0 E8");
 	if (!site)
 	{
 		Warning(eDLL_T::ENGINE, "[LZSS] CNetChan input-size site not found\n");
 		return;
 	}
 
+	constexpr int kPatchOffset = 0x14; // mov ecx, [rdx+4]
+	constexpr int kCallOffset  = 0x22;
+	constexpr int kCallRet     = 0x27;
+
 	uint8_t* const p = reinterpret_cast<uint8_t*>(site.GetPtr());
-	const int32_t rel = *reinterpret_cast<int32_t*>(p + 15);
-	const uintptr_t callSite = reinterpret_cast<uintptr_t>(p + 14);
+	const int32_t rel = *reinterpret_cast<int32_t*>(p + kCallOffset + 1);
+	const uintptr_t callSite = reinterpret_cast<uintptr_t>(p + kCallOffset);
 	const uintptr_t target = callSite + 5 + static_cast<intptr_t>(rel);
 	if (target != s_lzssNative)
 	{
@@ -546,15 +584,16 @@ static void Lzss_InstallCnetchanInputPatch(void)
 		return;
 	}
 
+	uint8_t* const pPatch = p + kPatchOffset;
 	const uint8_t patch[3] = { 0x8B, 0xCD, 0x90 };
-	if (!Lzss_WriteBytes(p, patch, sizeof(patch)))
+	if (!Lzss_WriteBytes(pPatch, patch, sizeof(patch)))
 	{
-		Warning(eDLL_T::ENGINE, "[LZSS] CNetChan input-size patch failed @ %p\n", p);
+		Warning(eDLL_T::ENGINE, "[LZSS] CNetChan input-size patch failed @ %p\n", pPatch);
 		return;
 	}
 
-	s_lzssCnetchanRet = p + 19;
-	Msg(eDLL_T::ENGINE, "[LZSS] CNetChan input-size patch @ %p (ecx=inputLen)\n", p);
+	s_lzssCnetchanRet = p + kCallRet;
+	Msg(eDLL_T::ENGINE, "[LZSS] CNetChan input-size patch @ %p (ecx=stored bytes)\n", pPatch);
 }
 
 static void NET_GetKey_f()
@@ -608,6 +647,12 @@ static ConVar net_tx_diag("net_tx_diag", "0", FCVAR_DEVELOPMENTONLY,
 static ConVar net_dumpWire("net_dumpWire", "0", FCVAR_DEVELOPMENTONLY | FCVAR_CHEAT,
     "Log [DEDI-WIRE] hex of each outgoing NET_SendDatagram (0 = disabled).");
 
+// 0 runs the native decoder, which reads its source and back-references without
+// bounds.
+static ConVar sdk_lzss_decompress_bounds("sdk_lzss_decompress_bounds", "1",
+	FCVAR_DEVELOPMENTONLY,
+	"Bound LZSS input reads and back-references. 0 = native decoder (unguarded).");
+
 static ConCommand net_getkey("net_getkey", NET_GetKey_f, "Gets the installed base64 net key", FCVAR_RELEASE | FCVAR_CHEAT);
 static ConCommand net_setkey("net_setkey", NET_SetKey_f, "Sets user specified base64 net key", FCVAR_RELEASE | FCVAR_CHEAT);
 static ConCommand net_generatekey("net_generatekey", NET_GenerateKey_f, "Generates and sets a random base64 net key", FCVAR_RELEASE | FCVAR_CHEAT);
@@ -622,7 +667,13 @@ static ConCommand net_generatekey("net_generatekey", NET_GenerateKey_f, "Generat
 bool NET_ReceiveDatagram(int iSocket, netpacket_s* pInpacket, bool bEncrypted)
 {
 	const bool decryptPacket = (bEncrypted && net_encryptionEnable.GetBool());
+
+	// The receive handler decompresses a compressed datagram before returning;
+	// publish the packet so that decode gets its exact length.
+	const netpacket_s* const pPrevPacket = s_pLzssPacket;
+	s_pLzssPacket = pInpacket;
 	const bool result = v_NET_ReceiveDatagram(iSocket, pInpacket, decryptPacket);
+	s_pLzssPacket = pPrevPacket;
 
 	// Drop leftover OOB delta-tick (FF FF FF FF BD 7C <int32>) from older clients.
 	if (result && pInpacket && pInpacket->pData && pInpacket->wiresize >= 10)
@@ -810,13 +861,27 @@ unsigned int NET_BufferToBufferDecompress(uint8_t* const source, size_t& sourceL
 //-----------------------------------------------------------------------------
 unsigned int NET_BufferToBufferDecompress_LZSS(CLZSS* lzss, unsigned char* pInput, unsigned char* pOutput, unsigned int unBufSize)
 {
+	// The reliable-read patch hands the stored block length in the first
+	// argument slot, which the decoder itself never reads.
 	unsigned int nInput = 0;
+
+	if (!sdk_lzss_decompress_bounds.GetBool())
+		return v_NET_BufferToBufferDecompress_LZSS(lzss, pInput, pOutput, unBufSize);
+
 	if (s_lzssCnetchanRet && _ReturnAddress() == s_lzssCnetchanRet && lzss)
 		nInput = static_cast<unsigned int>(reinterpret_cast<uintptr_t>(lzss));
 	else
+		nInput = Lzss_ExactInputBytes(pInput);
+
+	if (!nInput)
+	{
+		Lzss_WarnNoLength(pInput, unBufSize);
 		nInput = LZSS_BoundInputBytes(pInput, unBufSize);
+	}
+
 	if (!nInput)
 		return 0;
+
 	CLZSS decoder;
 	return decoder.SafeUncompress(pInput, pOutput, unBufSize, nInput);
 }

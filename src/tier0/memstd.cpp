@@ -28,7 +28,7 @@ static void InitAllocator()
     if (s_bAllocatorInitialized.exchange(true))
         return;
 
-    const QWORD imageBase = CModule::GetProcessEnvironmentBlock()->ImageBaseAddress;
+    const QWORD imageBase = CModule::GetGameImageBase();
 
     CreateGlobalMemAlloc = CModule::GetExportedSymbol(imageBase,
         "CreateGlobalMemAlloc").RCast<CStdMemAlloc * (*)(void)>();

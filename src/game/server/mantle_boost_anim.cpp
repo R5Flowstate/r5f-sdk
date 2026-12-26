@@ -1,13 +1,15 @@
 //=============================================================================//
 //
-// Purpose: ACT_MP_MANTLE_BOOST_AIR and armored leap activity selection in
-// CMultiPlayerAnimState.
+// Purpose: ACT_MP_MANTLE_BOOST_AIR, armored leap and hover vehicle seat activity
+// selection in CMultiPlayerAnimState.
 //
-// The activity chain in CalcMainActivity predates mantle boost, so the check
-// is grafted at the point later builds evaluate it: after the skydive states
-// and before the moving/float fallback. State 4 while the animstate reports
-// airborne selects the activity, so the sequence the server authors on the
-// wire is the one the client's own animstate picks from the same state.
+// The activity chain in CalcMainActivity predates mantle boost, so the checks
+// are grafted where later builds evaluate them. Armored leap sits after the
+// skydive states, before the moving/float fallback. The boost check sits
+// directly ahead of the slide handler: the boost sets m_sliding, and placed
+// after it the slide pose would win for the whole flight. State 4 while the
+// animstate reports airborne selects the activity, so the sequence the server
+// authors on the wire is the one the client's own animstate picks.
 //
 //=============================================================================//
 #include "core/stdafx.h"
@@ -16,54 +18,65 @@
 #include "game/server/mantle_boost.h"
 #include "game/server/mantle_boost_anim.h"
 #include "game/server/armored_leap.h"
+#include "game/server/hover_vehicle.h"
 #include "game/shared/activity.h"
 #include "game/shared/midfunc_jump_patch.h"
+
+#include <atomic>
 
 static ConVar bridge_mantle_boost_air_anim("bridge_mantle_boost_air_anim", "1", FCVAR_RELEASE,
 	"Select ACT_MP_MANTLE_BOOST_AIR while a mantle boost is airborne.");
 static ConVar bridge_mantle_boost_air_anim_log("bridge_mantle_boost_air_anim_log", "0", FCVAR_DEVELOPMENTONLY,
 	"Log [MB-ANIM] activity selections.");
-static ConVar bridge_mantle_boost_air_anim_early("bridge_mantle_boost_air_anim_early", "1", FCVAR_RELEASE,
-	"1 = select the boost-air activity ahead of the jump/slide handlers (plays on every boost); 0 = after them (late order: only once the slide flag clears).");
 
 static constexpr ptrdiff_t ANIMSTATE_OFF_PLAYER = 0x1C0;   // CMultiPlayerAnimState::m_player
 
-static uint8_t* s_pSelectSite  = nullptr;   // late order: after the late special states
-static uint8_t* s_pEarlySite   = nullptr;   // ahead of the jump/crouch/zipline/land/slide chain
+static uint8_t* s_pLeapSite    = nullptr;   // after the skydive states
+static uint8_t* s_pSlideSite   = nullptr;   // ahead of the m_sliding handler
 static uint8_t* s_pEpilogue    = nullptr;
-static CMidFuncJumpPatch s_patch;
+static CMidFuncJumpPatch s_leapPatch;
+static CMidFuncJumpPatch s_boostPatch;
 
+// Animation updates run on job workers: generation and id are published together.
 static int MantleBoostAnim_ActivityId(void)
 {
-	static int s_nId = -1;
-	static int s_nGeneration = -1;
+	static std::atomic<uint64_t> s_nCached{ 0 }; // (generation + 1) << 32 | id; 0 = none
 	const int gen = ActivityList_Generation();
-	if (gen != s_nGeneration)
-	{
-		s_nGeneration = gen;
-		s_nId = FindActivityByName("ACT_MP_MANTLE_BOOST_AIR");
-		if (s_nId < 0)
-			Warning(eDLL_T::SERVER, "[MB-ANIM] ACT_MP_MANTLE_BOOST_AIR is not registered -- boost-air activity disabled\n");
-	}
-	return s_nId;
+	const uint64_t nCached = s_nCached.load(std::memory_order_acquire);
+	if (nCached && static_cast<int>(static_cast<uint32_t>(nCached >> 32)) - 1 == gen)
+		return static_cast<int>(static_cast<uint32_t>(nCached));
+
+	const int nId = FindActivityByName("ACT_MP_MANTLE_BOOST_AIR");
+	const uint64_t nNew = (static_cast<uint64_t>(static_cast<uint32_t>(gen + 1)) << 32) | static_cast<uint32_t>(nId);
+	if (s_nCached.exchange(nNew, std::memory_order_acq_rel) != nNew && nId < 0)
+		Warning(eDLL_T::SERVER, "[MB-ANIM] ACT_MP_MANTLE_BOOST_AIR is not registered -- boost-air activity disabled\n");
+	return nId;
+}
+
+static const CPlayer* MantleBoostAnim_Player(void* const pAnimState)
+{
+	if (!pAnimState)
+		return nullptr;
+	return *reinterpret_cast<const CPlayer* const*>(reinterpret_cast<uintptr_t>(pAnimState) + ANIMSTATE_OFF_PLAYER);
+}
+
+static int __fastcall MantleBoostAnim_SelectLeap(void* const pAnimState)
+{
+	const CPlayer* const pPlayer = MantleBoostAnim_Player(pAnimState);
+	return pPlayer ? ArmoredLeap_AnimActivity(pPlayer) : -1;
 }
 
 static int __fastcall MantleBoostAnim_Select(void* const pAnimState)
 {
-	if (!pAnimState || !CMultiPlayerAnimState__IsOnGround)
-		return -1;
-
-	const CPlayer* const pPlayer = *reinterpret_cast<const CPlayer* const*>(
-		reinterpret_cast<uintptr_t>(pAnimState) + ANIMSTATE_OFF_PLAYER);
+	const CPlayer* const pPlayer = MantleBoostAnim_Player(pAnimState);
 	if (!pPlayer)
 		return -1;
 
-	// The armored leap states sit directly ahead of the boost-air check.
-	const int nLeapActivity = ArmoredLeap_AnimActivity(pPlayer);
-	if (nLeapActivity >= 0)
-		return nLeapActivity;
+	const int nSeatActivity = HoverVehicle_AnimActivity(pPlayer);
+	if (nSeatActivity >= 0)
+		return nSeatActivity;
 
-	if (!bridge_mantle_boost_air_anim.GetBool())
+	if (!bridge_mantle_boost_air_anim.GetBool() || !CMultiPlayerAnimState__IsOnGround)
 		return -1;
 
 	if (MantleBoost_GetState(pPlayer) != 4 || CMultiPlayerAnimState__IsOnGround(pAnimState))
@@ -90,7 +103,8 @@ static int __fastcall MantleBoostAnim_Select(void* const pAnimState)
 void VMantleBoostAnimServer::GetAdr(void) const
 {
 	LogFunAdr("CMultiPlayerAnimState::IsOnGround", CMultiPlayerAnimState__IsOnGround);
-	LogVarAdr("CMultiPlayerAnimState::CalcMainActivity boost-air site", s_pSelectSite);
+	LogVarAdr("CMultiPlayerAnimState::CalcMainActivity armored-leap site", s_pLeapSite);
+	LogVarAdr("CMultiPlayerAnimState::CalcMainActivity boost-air site", s_pSlideSite);
 }
 
 void VMantleBoostAnimServer::GetFun(void) const
@@ -107,56 +121,43 @@ void VMantleBoostAnimServer::GetFun(void) const
 		return;
 	}
 
-	s_pEpilogue   = base.Offset(0x9).FollowNearCall().RCast<uint8_t*>();
-	s_pSelectSite = base.Offset(0xE).RCast<uint8_t*>();
+	s_pEpilogue = base.Offset(0x9).FollowNearCall().RCast<uint8_t*>();
+	s_pLeapSite = base.Offset(0xE).RCast<uint8_t*>();
 	base.Offset(0x32).FollowNearCall().GetPtr(CMultiPlayerAnimState__IsOnGround);
 
-	// Same function, the register spill between `mov rcx, rdi` and the wallrun
-	// handler call; RCX is re-established by the trampoline tail.
-	const CMemory early = Module_FindPattern(g_GameDll,
-		"48 8B CF 4C 89 74 24 38 4C 89 7C 24 30 E8 ?? ?? ?? ?? 48 8B 8F C0 01 00 00 33 DB 44 0F B6 F8 84 C0 75 07");
-	if (early)
-	{
-		// The epilogue reloads rsi from a slot spilled 0x37 past the site; the trampoline
-		// head re-issues that store, so require it to be the expected instruction.
-		static const uint8_t kRsiSpill[] = { 0x48, 0x89, 0x74, 0x24, 0x48 };   // mov [rsp+48h], rsi
-		uint8_t* const pSite = early.Offset(0x3).RCast<uint8_t*>();
-		if (memcmp(pSite + 0x37, kRsiSpill, sizeof(kRsiSpill)) == 0)
-			s_pEarlySite = pSite;
-		else
-			Warning(eDLL_T::SERVER, "[MB-ANIM] early site rsi spill moved -- falling back to the late order\n");
-	}
+	// Same function, after the land handler: `movzx r14d, al ; test al, al ; jnz`
+	// then `mov rcx, [rdi+1C0h] ; cmp [rcx+m_sliding], bl ; jnz` opens the slide
+	// handler. r14d (not r15d) separates it from the client half. The site is the
+	// position-independent 7-byte load, replayed verbatim by the trampoline.
+	const CMemory slide = Module_FindPattern(g_GameDll,
+		"44 0F B6 F0 84 C0 75 0D 48 8B 8F C0 01 00 00 89 99 ?? ?? 00 00 48 8B 8F C0 01 00 00 38 99 ?? ?? 00 00 0F 85");
+	if (slide)
+		s_pSlideSite = slide.Offset(0x15).RCast<uint8_t*>();
 	else
-		Warning(eDLL_T::SERVER, "[MB-ANIM] early site pattern unresolved -- falling back to the late order\n");
+		Warning(eDLL_T::SERVER, "[MB-ANIM] slide-handler site pattern unresolved -- boost-air activity disabled\n");
 }
 
 void VMantleBoostAnimServer::Detour(const bool bAttach) const
 {
-	if (!s_pSelectSite || !s_pEpilogue || !CMultiPlayerAnimState__IsOnGround)
+	if (!s_pLeapSite || !s_pEpilogue || !CMultiPlayerAnimState__IsOnGround)
 		return;
 
 	if (bAttach)
 	{
-		static const uint8_t kRestoreRcx[] = { 0x48, 0x8B, 0xCF };   // mov rcx, rdi
-		// The epilogue reloads r14, r15 and rsi; at the early site none of them is spilled yet.
-		static const uint8_t kSpills[] = {
-			0x4C, 0x89, 0x74, 0x24, 0x38,   // mov [rsp+38h], r14
-			0x4C, 0x89, 0x7C, 0x24, 0x30,   // mov [rsp+30h], r15
-			0x48, 0x89, 0x74, 0x24, 0x48,   // mov [rsp+48h], rsi
-		};
-		const bool bEarly = bridge_mantle_boost_air_anim_early.GetBool() && s_pEarlySite;
-		const bool ok = bEarly
-			? s_patch.InstallReplay(s_pEarlySite, 5, kRestoreRcx, sizeof(kRestoreRcx), s_pEpilogue, &MantleBoostAnim_Select,
-				kSpills, sizeof(kSpills))
-			: s_patch.Install(s_pSelectSite, s_pEpilogue, &MantleBoostAnim_Select);
-		if (!ok)
-			Warning(eDLL_T::SERVER, "[MB-ANIM] CalcMainActivity site patch failed at %p\n", bEarly ? s_pEarlySite : s_pSelectSite);
+		if (!s_leapPatch.Install(s_pLeapSite, s_pEpilogue, &MantleBoostAnim_SelectLeap))
+			Warning(eDLL_T::SERVER, "[MB-ANIM] CalcMainActivity armored-leap site patch failed at %p\n", s_pLeapSite);
+
+		if (!s_pSlideSite)
+			return;
+		if (!s_boostPatch.InstallReplay(s_pSlideSite, 7, nullptr, 0, s_pEpilogue, &MantleBoostAnim_Select))
+			Warning(eDLL_T::SERVER, "[MB-ANIM] CalcMainActivity slide-handler site patch failed at %p\n", s_pSlideSite);
 		else
-			Msg(eDLL_T::SERVER, "[MB-ANIM] boost-air activity selector installed (%s site %p, trampoline %p)\n",
-				bEarly ? "early" : "late-order", bEarly ? s_pEarlySite : s_pSelectSite, s_patch.GetTrampoline());
+			Msg(eDLL_T::SERVER, "[MB-ANIM] boost-air activity selector installed ahead of the slide handler (site %p, trampoline %p)\n",
+				s_pSlideSite, s_boostPatch.GetTrampoline());
 	}
 	else
 	{
-		s_patch.Remove();
+		s_boostPatch.Remove();
+		s_leapPatch.Remove();
 	}
 }

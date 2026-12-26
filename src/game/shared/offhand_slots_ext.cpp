@@ -8,6 +8,7 @@
 #include "vscript/languages/squirrel_re/include/squirrel.h"
 #include "vscript/languages/squirrel_re/vsquirrel.h"
 #include "game/shared/vscript_gamedll_defs.h"
+#include "game/shared/dt_extend.h"
 #include "game/shared/sdk_entity_state.h"
 #include "game/shared/scriptremotefunctions_shared.h"
 #include "game/shared/weapon_script_vars.h"
@@ -17,7 +18,7 @@
 #include "tier1/convar.h"
 #include "tier0/commandline.h"  // CommandLine->CheckParm (init-time launch-arg read)
 #include "public/edict.h"
-extern CGlobalVars* gpGlobals;
+#include "game/server/game_globals.h"
 
 // Slots 6/7 are side-band only. Do not write engine offhandWeapons[6/7] (aliases other CBCC).
 static ConVar sdk_offhand_ext_diag("sdk_offhand_ext_diag", "0", FCVAR_DEVELOPMENTONLY,
@@ -126,6 +127,13 @@ bool OffhandSlotsExt_Set(void* pPlayer, int slot, uint32_t weaponEHandle, SQVM* 
 
 	(void)v; // server-authoritative; VM context no longer branches behaviour
 
+	if (weaponEHandle != kOffhandSlotExtInvalidHandle)
+	{
+		void* const pResolved = SDKEntityState_Resolve(SDKEntityHandle(weaponEHandle), ESide::Server);
+		if (pResolved && !DTExtend_EntityHasSendTable(pResolved, "DT_WeaponX"))
+			return false;
+	}
+
 	// Side-band write only; engine inventory bytes are never touched.
 	OffhandExt_WriteSlot(pPlayer, slot, weaponEHandle);
 	// Shadow does not dirty any entity field; the encoder only re-ships when
@@ -154,9 +162,14 @@ void OffhandSlotsExt_RequestSelect(void* pPlayer, int slot)
 
 // Dedi ammo-regen FSM is behind CWeaponX::IsPredicted / cl_predict and never
 // runs. First throw empties clip; engine then skips TossPrep. Refill here.
+static bool OffhandExt_IsWeapon(const void* pEnt)
+{
+	return pEnt && DTExtend_EntityHasSendTable(pEnt, "DT_WeaponX");
+}
+
 static void OffhandExt_ResetTossWeapon(void* pWeapon)
 {
-	if (!pWeapon)
+	if (!OffhandExt_IsWeapon(pWeapon))
 		return;
 
 	uint8_t* const w = static_cast<uint8_t*>(pWeapon);
@@ -217,6 +230,8 @@ void OffhandSlotsExt_ApplyPendingSelect(void* pPlayer)
 		int32_t clipBefore = -1;
 		if (eh != kOffhandSlotExtInvalidHandle)
 			pWeapon = SDKEntityState_Resolve(SDKEntityHandle(eh), ESide::Server);
+		if (pWeapon && !OffhandExt_IsWeapon(pWeapon))
+			pWeapon = nullptr;
 		if (pWeapon)
 		{
 			clipBefore = *reinterpret_cast<int32_t*>(
@@ -265,6 +280,8 @@ void OffhandSlotsExt_ApplyPendingSelect(void* pPlayer)
 	void* pWeapon = nullptr;
 	if (eh != kOffhandSlotExtInvalidHandle)
 		pWeapon = SDKEntityState_Resolve(SDKEntityHandle(eh), ESide::Server);
+	if (pWeapon && !OffhandExt_IsWeapon(pWeapon))
+		pWeapon = nullptr;
 
 	int32_t weapState = -1;
 	if (pWeapon)
@@ -592,7 +609,9 @@ bool OffhandSlotsExt_Take(void* pPlayer, int slot, SQVM* v)
 	if (eh == kOffhandSlotExtInvalidHandle)
 		return false; // slot empty; no-op is not an error
 
-	void* const pWeapon = SDKEntityState_Resolve(SDKEntityHandle(eh), ESide::Server);
+	void* pWeapon = SDKEntityState_Resolve(SDKEntityHandle(eh), ESide::Server);
+	if (pWeapon && !OffhandExt_IsWeapon(pWeapon))
+		pWeapon = nullptr;
 
 	// Clear the shadow slot + dirty-mark so the proxy ships EMPTY next encode.
 	OffhandSlotsExt_Set(pPlayer, slot, kOffhandSlotExtInvalidHandle, v);

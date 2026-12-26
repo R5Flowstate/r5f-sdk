@@ -15,11 +15,18 @@
 #include "public/tier0/memaddr.h"
 #include "thirdparty/detours/include/detours.h"
 #include "game/shared/dt_extend.h"
+#include "game/shared/activity_s3_to_s21.h" // Bridge_ClientIsS30
+#include "game/server/arsenal_prop.h"
+#include "game/server/spike_strip_info.h"
+#include "game/server/cover_wall_charge_tracker.h"
+#include "game/server/passives.h"
+#include "game/server/breachable_glass.h"
 #include "game/shared/s21_dt_schema.h"
 #include "game/shared/scriptnetdata_ext.h"
 #include "common/global.h" // host_timescale
 #include "game/server/consumable_inv.h"
 #include "game/server/jetdrive.h"
+#include "game/server/hover_vehicle.h"
 #include "game/server/trigger_gravity.h"
 #include "game/server/trigger_updraft.h"
 #include "game/server/poseparam_ext.h"
@@ -28,8 +35,9 @@
 #include "game/shared/heap_canary.h"
 #include "game/shared/scriptnetdata_limits.h"
 #include "game/shared/deathfield_system.h"
+#include "game/shared/alliance_compat.h"
 #if defined(SDK_WIP)
-#include "game/server/portal/prop_portal.h"
+#include "slop/portal/server/prop_portal.h"
 #endif // SDK_WIP
 #include "game/shared/offhand_slots_ext.h"
 #include "game/shared/activity_s3_to_s21.h"
@@ -41,6 +49,8 @@
 #include "game/shared/globalnonrewind_vars.h"
 #include "engine/server/server.h"
 #include "engine/client/client.h"
+
+static bool AllianceMask_IsProxy(const void* fn);
 
 #include <cstdint>
 #include <cstring>
@@ -373,9 +383,9 @@ static int DTExtend_AuditTreeBacking(uint8_t* table, const char* className, int 
 		// memory at that offset.
 		const void* const proxy = *reinterpret_cast<void**>(p + 0x60);
 #if defined(SDK_WIP)
-		if (DeathField_IsRingProxy(proxy) || Portal_IsTailProxy(proxy))
+		if (DeathField_IsRingProxy(proxy) || Portal_IsTailProxy(proxy) || AllianceMask_IsProxy(proxy))
 #else
-		if (DeathField_IsRingProxy(proxy))
+		if (DeathField_IsRingProxy(proxy) || AllianceMask_IsProxy(proxy))
 #endif // SDK_WIP
 		{
 			++ringExempted;
@@ -689,6 +699,30 @@ static int DTExtend_AuditExtendBacking()
 // DTExtend_Apply -- the core: for each table that has registered props, grow its SendProp array, clone a same-type template (for m_ProxyFn inheritance), patch the fields, bump count.
 // Runs BEFORE SetupFlatPropertyArray so the precalcs/baselines pick up the new props automatically.
 //-----------------------------------------------------------------------------
+// Per-type template capture for builders that run inside DTExtend_Apply, before the
+// death-field / non-rewind passes would otherwise fill s_canonTmpl. Idempotent.
+static void DTExtend_EnsureCanonTemplates(void** tables, int count)
+{
+	if (!tables || count <= 0)
+		return;
+	if (s_canonS3IndexCount == 0)
+		for (int i = 0; i < count; ++i)
+			CanonDiscoverTable((uintptr_t)tables[i], 0);
+	for (int i = 0; i < s_canonS3IndexCount; ++i)
+	{
+		uint8_t* props = *(uint8_t**)(s_canonS3Index[i].table + ST_PROPS);
+		const int n    = *(int*)(s_canonS3Index[i].table + ST_NPROPS);
+		for (int j = 0; j < n && props; ++j)
+		{
+			const uint8_t* p = props + (uint64_t)j * SP_SIZE;
+			const int ty = *(const int*)(p + SP_TYPE);
+			if ((unsigned)ty < 16 && !s_canonTmpl[ty] &&
+				!(*(const int*)(p + SP_FLAGS) & 0x40 /* SPROP_EXCLUDE */))
+				s_canonTmpl[ty] = p;
+		}
+	}
+}
+
 void DTExtend_Apply(void** tables, int count)
 {
 	// Must run before any DTExtend_BaseOffset / zero-proxy decision: the Heavy
@@ -740,7 +774,7 @@ void DTExtend_Apply(void** tables, int count)
 
 	// [TMPL-PICK] One line per leaf type -- which donor prop won the pre-scan and what +0x60 ProxyFn rides along.
 	// Pack calls the proxy for every type; non-proxied appends inherit the donor's proxy verbatim (a translating EHANDLE donor would transform every appended value of that type).
-	const char* s_nestedExtendTables[7];
+	const char* s_nestedExtendTables[8];
 	int kNumNestedExtendTables = 0;
 	s_nestedExtendTables[kNumNestedExtendTables++] = "DT_WeaponX_LocalWeaponData";
 	// m_akimboDisabled (value-proxied). The S21 Recv leaf exists only on
@@ -760,6 +794,8 @@ void DTExtend_Apply(void** tables, int count)
 	s_nestedExtendTables[kNumNestedExtendTables++] = "DT_Local";
 	// The 20 track-entity camera extras (value-proxied).
 	s_nestedExtendTables[kNumNestedExtendTables++] = "DT_ThirdPersonView";
+	// m_duckTransitionRemainderMsec (value-proxied), restored with the duck state before a replay.
+	s_nestedExtendTables[kNumNestedExtendTables++] = "DT_CurrentData_LocalPlayer";
 	if (!JetDrive_WireEnabled())
 		Msg(eDLL_T::ENGINE,
 			"[dt_extend] DT_LocalPlayerExclusive: bridge_jetdrive_wire 0 -- the 14 "
@@ -1188,6 +1224,9 @@ void DTExtend_Apply(void** tables, int count)
 		DTExtend_FixParentTablesInTree(reinterpret_cast<uint8_t*>(table));
 	}
 
+	DTExtend_EnsureCanonTemplates(tables, count);
+	HoverVehicle_ApplySend(tables, count);
+
 	{
 		const int nDupLever = bridge_dt_dup_append_suppress.GetInt();
 		const char* const pszDupAct = nDupLever
@@ -1356,7 +1395,8 @@ void DTExtend_Apply(void** tables, int count)
 			}
 			else
 			{
-				constexpr int kS21PassiveWords = 3;  // S21 RecvProp array[3] (192 passives)
+				// S21 RecvProp array[3]; S30 array[5] carries passives 128..319 from the sidecar.
+				const int kS21PassiveWords = Bridge_ClientIsS30() ? PASSIVE_WIRE_WORDS : 3;
 				constexpr int kPassiveElemSize = 8;  // Int64
 				const int oldNElem = *(int*)(arrayProp + SP_NELEMENTS);
 
@@ -1590,6 +1630,79 @@ void DTExtend_PostApplyS21Overrides(void** tables, int count)
 		// Replace slot.wrapperTable contents with the cloned wrapper (preserves
 		// the slot.wrapperTable address that the factory's m_pSendTable still
 		// points at -- engine reads through that pointer post-this step).
+		if (strcmp(def.dtName, "DT_BreachableGlassManager") == 0)
+		{
+			if (!BreachableGlass_BuildManagerWrapper(slot.wrapperTable, clonedWrapper, slot.treePool, tables, count))
+			{
+				Warning(eDLL_T::ENGINE, "[dt_extend] breachable glass manager: flat wrapper NOT built\n");
+				continue;
+			}
+			clonedAny = true;
+			continue;
+		}
+
+		if (strcmp(def.dtName, "DT_ArsenalProp") == 0)
+		{
+			if (!DTExtend_ArsenalStateHasBacking() || !ArsenalProp_BuildWrapper(slot.wrapperTable, clonedWrapper,
+				slot.treePool, tables, count, slot.factory))
+			{
+				Warning(eDLL_T::ENGINE, "[dt_extend] arsenal: flat wrapper NOT built (backing %d)\n",
+					DTExtend_ArsenalStateHasBacking() ? 1 : 0);
+				continue;
+			}
+			clonedAny = true;
+			continue;
+		}
+
+		if (strcmp(def.dtName, "DT_SpikeStripInfo") == 0)
+		{
+			if (!SpikeStripInfo_BuildWrapper(slot.wrapperTable, clonedWrapper, slot.treePool, tables, count, slot.factory))
+			{
+				Warning(eDLL_T::ENGINE, "[dt_extend] spike strip info: flat wrapper NOT built\n");
+				continue;
+			}
+			clonedAny = true;
+			continue;
+		}
+
+		if (strcmp(def.dtName, "DT_CoverWallChargeTracker") == 0)
+		{
+			if (!CoverWallChargeTracker_BuildWrapper(slot.wrapperTable, clonedWrapper, slot.treePool, tables, count,
+				slot.factory))
+			{
+				Warning(eDLL_T::ENGINE, "[dt_extend] cover wall charge tracker: wrapper NOT built\n");
+				continue;
+			}
+			clonedAny = true;
+			continue;
+		}
+
+		if (strcmp(def.dtName, "DT_DynamicBreachableGlass") == 0)
+		{
+			if (!BreachableGlass_BuildDynamicWrapper(slot.wrapperTable, clonedWrapper, slot.treePool, tables, count))
+			{
+				Warning(eDLL_T::ENGINE, "[dt_extend] dynamic breachable glass: wrapper NOT built\n");
+				continue;
+			}
+			clonedAny = true;
+			continue;
+		}
+
+		if (strcmp(def.dtName, "DT_VoidNexus") == 0)
+		{
+			if (!DTExtend_VoidNexusStateHasBacking() ||
+				!DTExtend_BuildVoidNexusWrapper(slot.wrapperTable, clonedWrapper, slot.treePool))
+			{
+				Warning(eDLL_T::ENGINE, "[dt_extend] void nexus: m_cooldown wrapper NOT built (backing %d)\n",
+					DTExtend_VoidNexusStateHasBacking() ? 1 : 0);
+				continue;
+			}
+			clonedAny = true;
+			Warning(eDLL_T::ENGINE, "[dt_extend] void nexus: built wrapper with m_cooldown[6] (pool %zu/%zu)\n",
+				slot.treePool.used, CLONE_POOL_SIZE);
+			continue;
+		}
+
 		if (strcmp(def.dtName, "DT_MaterialHarvester") == 0)
 		{
 			if (!DTExtend_MaterialHarvesterStateHasBacking())
@@ -1930,7 +2043,7 @@ void DTExtend_PostApplyS21Overrides(void** tables, int count)
 
 		*(uintptr_t*)(slot.wrapperTable + 0x4C0) = 0;
 		// For CZiprail this precalc is built from THIS wrapper's own tree
-		// post-SendTable_Init by DTExtend_ZiprailBuildOwnPrecalc (the wrapper is
+		// post-SendTable_Init by DTExtend_BuildWrapperPrecalcs (the wrapper is
 		// unreachable from tables, so the engine never builds one here).
 		*(uintptr_t*)(slot.wrapperTable + 0x508) = 0;
 		// Factory m_pSendTable points at slot.wrapperTable, but DeepClone fixed
@@ -2076,71 +2189,48 @@ void DTExtend_PostApplyS21Overrides(void** tables, int count)
 // [ZIPRAIL-ISO] isolation suite retired with the array-flatten wall. Do not
 // re-add firehose dumps without a fresh need.
 
-// The synthetic CZiprail wrapper (DT_Ziprail) is only referenced by its entity factory, never by tables, so the engine's SendTable_Init precalc build never reaches it -- its +0x4C0 precalc is cleared at clone time and stays NULL, so the encoder sees zero flat props (header-only entities + an empty class instancebaseline, and the S21 client correctly never instantiates it).
-// The previous fix ADOPTED the parent CZipline's just-built precalc into the wrapper's +0x4C0.
-void DTExtend_ZiprailBuildOwnPrecalc(void)
+// A synthetic wrapper is reachable only through its entity factory, never through
+// tables, so SendTable_Init does not build its precalc. With a null precalc the
+// encoder packs every instance and the class baseline as header-only.
+static void DTExtend_BuildWrapperPrecalc(int slotIndex)
 {
-	if (s_ziprailSlotIndex < 0 || !s_s21Slots)
+	const char* const pszClass = s_s21Classes[slotIndex].className;
+	uint8_t* const slotWrapper = s_s21Slots[slotIndex].wrapperTable;
+	// A slot whose clone was skipped has an empty wrapper and no factory pointing at it.
+	if (!*(uintptr_t*)(slotWrapper + ST_PROPS) || *(int*)(slotWrapper + ST_NPROPS) <= 0)
 		return;
 
-	uint8_t* slotWrapper = s_s21Slots[s_ziprailSlotIndex].wrapperTable;
-	if (!slotWrapper)
-	{
-		Warning(eDLL_T::ENGINE, "[ZIPRAIL-PACK] build: no wrapper table\n");
-		return;
-	}
-
-	if (!v_SendTable_BuildPrecalc)
-	{
-		Warning(eDLL_T::ENGINE,
-			"[ZIPRAIL-PACK] build: v_SendTable_BuildPrecalc unresolved -- cannot build precalc\n");
-		return;
-	}
-
-	const uintptr_t wpc = *(uintptr_t*)(slotWrapper + 0x4C0); // SendTable precalc
+	const uintptr_t wpc = *(uintptr_t*)(slotWrapper + 0x4C0);
 	if (wpc != 0)
 	{
-		// The engine already built the wrapper a precalc through its own (lazy) path, and that precalc is CORRECT: flatN=206 INCLUDING the 32 zipline array element leaves (flat[97..128] on the native layout; elements are named '[0000]'..'[0015]', not after the parent array -- see the RETRACTION above).
-		// Leave it completely alone: the old re-flatten + 0x100 un-exclude here rebuilt an already-correct precalc and mutated the wire-visible prop flags for zero gain.
-		static bool s_loggedExisting = false;
-		if (!s_loggedExisting)
-		{
-			s_loggedExisting = true;
-			__try
-			{
-				Msg(eDLL_T::ENGINE,
-					"[ZIPRAIL-PACK] wrapper precalc already present (0x%p flatN=%d) -- left untouched\n",
-					(void*)wpc, *(int*)(wpc + 0x10));
-			}
-			__except (EXCEPTION_EXECUTE_HANDLER) {}
-		}
+		// Built already through the engine's lazy path; that flatten is the right one.
+		Msg(eDLL_T::ENGINE, "[WRAPPER-PRECALC] %s: precalc already present (0x%p flatN=%d)\n",
+			pszClass, (void*)wpc, *(int*)(wpc + 0x10));
 		return;
 	}
 
-	// Same allocator the engine's SendTable_Init loop uses for the precalc object
-	// (16496 bytes = sizeof(CSendTablePrecalc)); it is never freed (the engine
-	// leaks precalcs across changelevel too), so no engine-owned free path exists.
+	// Same allocator and size SendTable_Init uses (sizeof(CSendTablePrecalc));
+	// never freed, as the engine's own precalcs.
 	IMemAlloc* pAlloc = g_pMemAllocSingleton;
 	if (!pAlloc) pAlloc = CreateGlobalMemAlloc();
 	if (!pAlloc)
 	{
-		Warning(eDLL_T::ENGINE, "[ZIPRAIL-PACK] build: no allocator -- skipped\n");
+		Warning(eDLL_T::ENGINE, "[WRAPPER-PRECALC] %s: no allocator -- skipped\n", pszClass);
 		return;
 	}
 
-	constexpr size_t kPrecalcSize = 16496; // sizeof(CSendTablePrecalc), from SendTable_Init
+	constexpr size_t kPrecalcSize = 16496;
 	uint8_t* precalc = reinterpret_cast<uint8_t*>(pAlloc->Alloc(kPrecalcSize));
 	if (!precalc)
 	{
-		Warning(eDLL_T::ENGINE, "[ZIPRAIL-PACK] build: precalc alloc failed -- skipped\n");
+		Warning(eDLL_T::ENGINE, "[WRAPPER-PRECALC] %s: precalc alloc failed -- skipped\n", pszClass);
 		return;
 	}
 	memset(precalc, 0, kPrecalcSize);
 
 	__try
 	{
-		// The CSendTablePrecalc vftable ptr lives at precalc+0x00.
-		// Read it from the parent CZipline wrapper's own (already-built) precalc so we need no extra symbol resolve; if unavailable, leave it null (the encoder reads the flat arrays, not the vftable, when packing).
+		// CSendTablePrecalc vftable at +0x00, taken from the parent class's built precalc.
 		uintptr_t parentWrapper = 0;
 		if (g_pFactoryListHead && *g_pFactoryListHead)
 		{
@@ -2148,7 +2238,7 @@ void DTExtend_ZiprailBuildOwnPrecalc(void)
 			for (int guard = 0; node && guard < 4096; ++guard)
 			{
 				const char* cn = *(const char**)(node + FACT_CLASSNAME);
-				if (cn && strcmp(cn, s_s21Classes[s_ziprailSlotIndex].parentDT) == 0)
+				if (cn && strcmp(cn, s_s21Classes[slotIndex].parentDT) == 0)
 				{
 					parentWrapper = *(uintptr_t*)(node + 0x08);
 					break;
@@ -2160,37 +2250,39 @@ void DTExtend_ZiprailBuildOwnPrecalc(void)
 		{
 			const uintptr_t ppc = *(uintptr_t*)(parentWrapper + 0x4C0);
 			if (ppc)
-				*(uintptr_t*)(precalc + 0x00) = *(uintptr_t*)ppc; // CSendTablePrecalc vftable
+				*(uintptr_t*)(precalc + 0x00) = *(uintptr_t*)ppc;
 		}
 
-		*(uintptr_t*)(precalc + 0x48) = (uintptr_t)slotWrapper; // precalc -> table back-link
+		*(uintptr_t*)(precalc + 0x48) = (uintptr_t)slotWrapper; // precalc -> table
 		*(uintptr_t*)(slotWrapper + 0x4C0) = (uintptr_t)precalc; // table -> precalc
-		*(uintptr_t*)(slotWrapper + 0x508) = 0;                  // list next: clean terminator
+		*(uintptr_t*)(slotWrapper + 0x508) = 0;
 
-		// Native flatten: builds precalc+0x08 (flat SendProp**) / +0x10 (count) and
-		// the datatable-props/proxy stack from the wrapper's OWN tree.
 		v_SendTable_BuildPrecalc(precalc, 1 /*bServerSide*/);
 
-		const uintptr_t flatArr = *(uintptr_t*)(precalc + 0x08);
-		const int       flatN   = *(int*)(precalc + 0x10);
-
-		Warning(eDLL_T::ENGINE,
-			"[ZIPRAIL-PACK] built own precalc for CZiprail wrapper: precalc=0x%p flatN=%d flatArr=0x%p -- promoted entities and the class baseline now pack base origin + m_ziplineRestPositions[]\n",
-			(void*)precalc, flatN, (void*)flatArr);
-
+		const int flatN = *(int*)(precalc + 0x10);
+		Msg(eDLL_T::ENGINE, "[WRAPPER-PRECALC] %s: built own precalc 0x%p flatN=%d\n",
+			pszClass, (void*)precalc, flatN);
 		if (flatN <= 0 || flatN > 4096)
-		{
-			Warning(eDLL_T::ENGINE,
-				"[ZIPRAIL-PACK] WARNING: built precalc flatN=%d looks wrong\n",
-				flatN);
-		}
+			Warning(eDLL_T::ENGINE, "[WRAPPER-PRECALC] %s: flatN=%d looks wrong\n", pszClass, flatN);
 	}
 	__except (EXCEPTION_EXECUTE_HANDLER)
 	{
-		Warning(eDLL_T::ENGINE,
-			"[ZIPRAIL-PACK] build: SEH fault building CZiprail precalc -- wrapper left with %s precalc\n",
-			*(uintptr_t*)(slotWrapper + 0x4C0) ? "partial" : "NULL");
+		Warning(eDLL_T::ENGINE, "[WRAPPER-PRECALC] %s: SEH fault building precalc -- wrapper left with %s precalc\n",
+			pszClass, *(uintptr_t*)(slotWrapper + 0x4C0) ? "partial" : "NULL");
 	}
+}
+
+void DTExtend_BuildWrapperPrecalcs(void)
+{
+	if (!s_s21Slots)
+		return;
+	if (!v_SendTable_BuildPrecalc)
+	{
+		Warning(eDLL_T::ENGINE, "[WRAPPER-PRECALC] v_SendTable_BuildPrecalc unresolved -- synthetic classes pack header-only\n");
+		return;
+	}
+	for (int i = 0; i < kNumS21Classes; ++i)
+		DTExtend_BuildWrapperPrecalc(i);
 }
 
 // Extend DT_WeaponInventory.offhandWeapons from 6 props to 8. verified from [OFFHAND-SUB-DUMP]: the sub-table at depth=1 inside DT_WeaponInventory holds a contiguous 136-byte SendProp array (same SP_SIZE as top-level props).
@@ -2407,6 +2499,27 @@ static bool s_deathFieldArraysBuilt = false;
 static uint8_t* s_dfChildren[DF_FIELD_COUNT] = {};
 static int      s_dfChildrenN = 0;
 
+// Per-type SendProp templates, captured from the live dedi tables. Idempotent + read-only.
+static void DTExtend_CaptureCanonTemplates(void** tables, int count)
+{
+	if (s_canonS3IndexCount == 0)
+		for (int i = 0; i < count; ++i)
+			CanonDiscoverTable((uintptr_t)tables[i], 0);
+	for (int i = 0; i < s_canonS3IndexCount; ++i)
+	{
+		uint8_t* props = *(uint8_t**)(s_canonS3Index[i].table + ST_PROPS);
+		const int n    = *(int*)(s_canonS3Index[i].table + ST_NPROPS);
+		for (int j = 0; j < n && props; ++j)
+		{
+			const uint8_t* p = props + (uint64_t)j * SP_SIZE;
+			const int ty = *(const int*)(p + SP_TYPE);
+			if ((unsigned)ty < 16 && !s_canonTmpl[ty] &&
+				!(*(const int*)(p + SP_FLAGS) & 0x40 /* SPROP_EXCLUDE */))
+				s_canonTmpl[ty] = p;
+		}
+	}
+}
+
 void DTExtend_BuildDeathFieldArrays(void** tables, int count)
 {
 	if (s_deathFieldArraysBuilt) return;
@@ -2425,24 +2538,8 @@ void DTExtend_BuildDeathFieldArrays(void** tables, int count)
 	if (!tables || count <= 0) return;
 	s_deathFieldArraysBuilt = true;
 
-	// Self-sufficient discovery + per-type template capture (CANON's pass is
-	// gated off, so it may not have populated these). Idempotent + read-only.
-	if (s_canonS3IndexCount == 0)
-		for (int i = 0; i < count; ++i)
-			CanonDiscoverTable((uintptr_t)tables[i], 0);
-	for (int i = 0; i < s_canonS3IndexCount; ++i)
-	{
-		uint8_t* props = *(uint8_t**)(s_canonS3Index[i].table + ST_PROPS);
-		const int n    = *(int*)(s_canonS3Index[i].table + ST_NPROPS);
-		for (int j = 0; j < n && props; ++j)
-		{
-			const uint8_t* p = props + (uint64_t)j * SP_SIZE;
-			const int ty = *(const int*)(p + SP_TYPE);
-			if ((unsigned)ty < 16 && !s_canonTmpl[ty] &&
-				!(*(const int*)(p + SP_FLAGS) & 0x40 /* SPROP_EXCLUDE */))
-				s_canonTmpl[ty] = p;
-		}
-	}
+	// CANON's pass is gated off, so it may not have populated these.
+	DTExtend_CaptureCanonTemplates(tables, count);
 	if (s_canonS3IndexCount == 0 || !s_canonTmpl[0] || !s_canonTmpl[1] ||
 		!s_canonTmpl[2] || !s_canonTmpl[10])
 	{
@@ -2587,12 +2684,113 @@ void DTExtend_BuildDeathFieldArrays(void** tables, int count)
 		DF_CHILD_BASE, DF_LAYOUT[DF_TIMEEND].firstChild + N * DF_LAYOUT[DF_TIMEEND].stride);
 }
 
+//-----------------------------------------------------------------------------
+// m_civilTeamsMaskA / B: two arrays of 2 x 64 bits the client copies into its
+// friend/foe mirror. The dedi has no such props; they are built on DT_WORLD and
+// value-proxied from the alliance matrix, the same way as the deathfield arrays.
+//-----------------------------------------------------------------------------
+static constexpr int ALLIANCE_MASK_COUNT = 2;
+static constexpr int ALLIANCE_MASK_WORDS = 2;
+static constexpr int ALLIANCE_MASK_CHILD_BASE = DF_CHILD_BASE + 2048; // past the deathfield block
+static const char* const s_allianceMaskNames[ALLIANCE_MASK_COUNT] = { "m_civilTeamsMaskA", "m_civilTeamsMaskB" };
+static uint8_t* s_allianceMaskChildren[ALLIANCE_MASK_COUNT] = {};
+
+template <int nAlliance, int nWord>
+static void __fastcall AllianceMask_ValueProxy(void* /*pProp*/, void* /*pStruct*/,
+	void* /*pData*/, void* pOut, int /*iElement*/, int /*objectID*/)
+{
+	if (!pOut) return;
+	*(uint64_t*)pOut       = 0;
+	*((uint64_t*)pOut + 1) = 0;
+	*((uint64_t*)pOut + 2) = 0;
+	*(uint64_t*)pOut = AllianceCompat_GetTeamMaskWord(nAlliance, nWord);
+}
+
+static void* const s_allianceMaskProxies[ALLIANCE_MASK_COUNT][ALLIANCE_MASK_WORDS] = {
+	{ (void*)&AllianceMask_ValueProxy<0, 0>, (void*)&AllianceMask_ValueProxy<0, 1> },
+	{ (void*)&AllianceMask_ValueProxy<1, 0>, (void*)&AllianceMask_ValueProxy<1, 1> },
+};
+
+static bool AllianceMask_IsProxy(const void* fn)
+{
+	for (const auto& mask : s_allianceMaskProxies)
+		for (const void* const proxy : mask)
+			if (proxy == fn)
+				return true;
+	return false;
+}
+
+void DTExtend_BuildAllianceMaskArrays(void** tables, int count)
+{
+	if (s_allianceMaskChildren[0] || !tables || count <= 0)
+		return;
+	DTExtend_CaptureCanonTemplates(tables, count);
+
+	const uintptr_t world = CanonS3TableFind("DT_WORLD");
+	if (!world || s_canonS3IndexCount == 0 || !s_canonTmpl[7] || !s_canonTmpl[10])
+	{
+		Warning(eDLL_T::ENGINE, "[ALLIANCE-DT] world=%p Int64=%p DT=%p -- masks not built, allies read as enemies on the client\n",
+			(void*)world, (void*)s_canonTmpl[7], (void*)s_canonTmpl[10]);
+		return;
+	}
+
+	uint8_t* const oldProps = *(uint8_t**)(world + ST_PROPS);
+	const int nOld = *(int*)(world + ST_NPROPS);
+	uint8_t* const newProps = static_cast<uint8_t*>(malloc((size_t)(nOld + ALLIANCE_MASK_COUNT) * SP_SIZE));
+	if (!newProps)
+		return;
+	memcpy(newProps, oldProps, (size_t)nOld * SP_SIZE);
+
+	int built = 0;
+	for (int m = 0; m < ALLIANCE_MASK_COUNT; ++m)
+	{
+		uint8_t* const children = static_cast<uint8_t*>(malloc((size_t)ALLIANCE_MASK_WORDS * SP_SIZE));
+		uint8_t* const sub = static_cast<uint8_t*>(malloc(NR_SENDTABLE_SIZE));
+		if (!children || !sub)
+		{
+			free(children);
+			free(sub);
+			break;
+		}
+		for (int w = 0; w < ALLIANCE_MASK_WORDS; ++w)
+		{
+			uint8_t* const c = children + (uint64_t)w * SP_SIZE;
+			memcpy(c, s_canonTmpl[7], SP_SIZE);
+			*(const char**)(c + SP_VARNAME) = w ? "[0001]" : "[0000]";
+			// A changeframe slot only: the value comes from the proxy.
+			*(int*)(c + SP_OFFSET)    = ALLIANCE_MASK_CHILD_BASE + (m * ALLIANCE_MASK_WORDS + w) * 8;
+			*(int*)(c + SP_NELEMENTS) = 1;
+			*(uintptr_t*)(c + 0x60)   = (uintptr_t)s_allianceMaskProxies[m][w];
+			*(uintptr_t*)(c + 0x70)   = 0;
+		}
+		memcpy(sub, (void*)s_canonS3Index[0].table, NR_SENDTABLE_SIZE);
+		*(uint8_t**)(sub + ST_PROPS)           = children;
+		*(int*)(sub + ST_NPROPS)               = ALLIANCE_MASK_WORDS;
+		*(const char**)(sub + ST_NETTABLENAME) = s_allianceMaskNames[m];
+		*(uintptr_t*)(sub + 0x4C0)             = 0; // precalc, rebuilt by SendTable_Init
+		*(uintptr_t*)(sub + 0x508)             = 0;
+
+		uint8_t* const parent = newProps + (uint64_t)(nOld + built) * SP_SIZE;
+		memcpy(parent, s_canonTmpl[10], SP_SIZE);
+		*(int*)(parent + SP_TYPE)            = 10;
+		*(const char**)(parent + SP_VARNAME) = s_allianceMaskNames[m];
+		*(int*)(parent + SP_NELEMENTS)       = 1;
+		*(int*)(parent + SP_OFFSET)          = 0;
+		*(uintptr_t*)(parent + 0x70)         = (uintptr_t)sub;
+		s_allianceMaskChildren[m] = children;
+		++built;
+	}
+	*(uint8_t**)(world + ST_PROPS) = newProps;
+	*(int*)(world + ST_NPROPS)     = nOld + built;
+	Msg(eDLL_T::ENGINE, "[ALLIANCE-DT] built %d/%d mask arrays on DT_WORLD\n", built, ALLIANCE_MASK_COUNT);
+}
+
 // SendTable_Init rebinds DataTable children BY NAME, discarding our malloc'd
 // sub-tables. Re-point the engine's bound sub at our children and rebuild the
 // DT_WORLD precalc so the flat array the encoder walks includes them.
 void DTExtend_DeathFieldReinstallPostInit(void)
 {
-	if (s_dfChildrenN <= 0)
+	if (s_dfChildrenN <= 0 && !s_allianceMaskChildren[0])
 	{
 		Warning(eDLL_T::ENGINE,
 			"[DEATHFIELD-REINSTALL] disabled -- no children arrays from builder\n");
@@ -2650,6 +2848,27 @@ void DTExtend_DeathFieldReinstallPostInit(void)
 					*reinterpret_cast<uintptr_t*>(sub + 0x4C0)   = 0;
 					*reinterpret_cast<uintptr_t*>(sub + 0x508)   = 0;
 					++installed;
+					break;
+				}
+			}
+			for (int m = 0; m < ALLIANCE_MASK_COUNT; ++m)
+			{
+				if (!s_allianceMaskChildren[m])
+					continue;
+				for (int j = 0; j < wn; ++j)
+				{
+					uint8_t* const prop = wprops + static_cast<size_t>(j) * SP_SIZE;
+					const char* const nm = *reinterpret_cast<const char* const*>(prop + SP_VARNAME);
+					if (!nm || strcmp(nm, s_allianceMaskNames[m]) != 0)
+						continue;
+					uint8_t* const sub = *reinterpret_cast<uint8_t**>(prop + 0x70);
+					if (*reinterpret_cast<int*>(prop + SP_TYPE) == 10 && sub)
+					{
+						*reinterpret_cast<uint8_t**>(sub + ST_PROPS) = s_allianceMaskChildren[m];
+						*reinterpret_cast<int*>(sub + ST_NPROPS)     = ALLIANCE_MASK_WORDS;
+						*reinterpret_cast<uintptr_t*>(sub + 0x4C0)   = 0;
+						*reinterpret_cast<uintptr_t*>(sub + 0x508)   = 0;
+					}
 					break;
 				}
 			}
@@ -3533,6 +3752,7 @@ struct PropRelocation {
 	const char* sourceTableName;
 	const char* propName;
 	const char* destTableName;
+	bool        bS30Only;
 };
 static const PropRelocation s_propRelocations[] = {
 	// m_animSequence: dedi has at DT_BaseAnimating top-level (idx 9, off=4064); S21 schema has it nested in DT_ServerAnimationData (s21_dt_schema.h `s_sch_DT_ServerAnimationData[0]`).
@@ -3548,6 +3768,8 @@ static const PropRelocation s_propRelocations[] = {
 	{ "DT_TriggerCylinderHeavy", "m_radius",            "DT_TriggerCylinderNetworked" },
 	{ "DT_TriggerCylinderHeavy", "m_aboveHeight",       "DT_TriggerCylinderNetworked" },
 	{ "DT_TriggerCylinderHeavy", "m_belowHeight",       "DT_TriggerCylinderNetworked" },
+	// S30 receives the glide meter on DT_Player itself, not in localdata.
+	{ "DT_LocalPlayerExclusive", "m_glideMeter",        "DT_Player", true },
 };
 static constexpr int kNumPropRelocations =
 	sizeof(s_propRelocations) / sizeof(s_propRelocations[0]);
@@ -3564,6 +3786,8 @@ void DTExtend_RelocateProps()
 	for (int r = 0; r < kNumPropRelocations; ++r)
 	{
 		const PropRelocation& reloc = s_propRelocations[r];
+		if (reloc.bS30Only && !Bridge_ClientIsS30())
+			continue;
 
 		uint8_t* source = DTExtend_FindTableByName(reloc.sourceTableName);
 		if (!source)
@@ -3860,6 +4084,52 @@ static uint8_t* DTExtend_FindAnyNonExcludeSourceWithProp(const char* propName,
 	return nullptr;
 }
 
+// Depth-first search of `table`'s DataTable children (not its own top level) for a
+// non-EXCLUDE SendProp named `propName`.
+static uint8_t* DTExtend_FindNonExcludePropInBaseTree(const char* propName, uint8_t* table,
+	int depth, int* outIdx)
+{
+	if (!propName || !table || depth > 32)
+		return nullptr;
+	uint8_t* props = nullptr;
+	int nProps = 0;
+	__try
+	{
+		props = *reinterpret_cast<uint8_t**>(table + ST_PROPS);
+		nProps = *reinterpret_cast<int*>(table + ST_NPROPS);
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
+	if (!props || nProps <= 0 || nProps > 4096)
+		return nullptr;
+
+	for (int i = 0; i < nProps; ++i)
+	{
+		uint8_t* const p = props + static_cast<uint64_t>(i) * SP_SIZE;
+		__try
+		{
+			if (depth > 0)
+			{
+				const char* const nm = *reinterpret_cast<const char**>(p + SP_VARNAME);
+				const int flags = *reinterpret_cast<int*>(p + SP_FLAGS);
+				if (nm && !(flags & 0x40) && strcmp(nm, propName) == 0)
+				{
+					*outIdx = i;
+					return table;
+				}
+			}
+			if (*reinterpret_cast<int*>(p + SP_TYPE) == 10)
+			{
+				uint8_t* const found = DTExtend_FindNonExcludePropInBaseTree(propName,
+					*reinterpret_cast<uint8_t**>(p + SP_CHILDTABLE), depth + 1, outIdx);
+				if (found)
+					return found;
+			}
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER) {}
+	}
+	return nullptr;
+}
+
 static bool s_propCopyApplied = false;
 void DTExtend_CopyProps()
 {
@@ -3879,8 +4149,11 @@ void DTExtend_CopyProps()
 			continue;
 		}
 		int srcIdx = -1;
-		// Skip SPROP_EXCLUDE sources when auto-discovering the donor prop.
-		uint8_t* source = DTExtend_FindAnyNonExcludeSourceWithProp(cp.propName, dest, &srcIdx);
+		// The donor must be the prop this class already sends: same-named props on
+		// unrelated tables differ in encoding (cell-relative vs absolute m_localOrigin).
+		uint8_t* source = DTExtend_FindNonExcludePropInBaseTree(cp.propName, dest, 0, &srcIdx);
+		if (!source)
+			source = DTExtend_FindAnyNonExcludeSourceWithProp(cp.propName, dest, &srcIdx);
 		if (!source || srcIdx < 0)
 		{
 			++skipNoSrc;
@@ -3987,7 +4260,7 @@ static void DTExtend_CacheSyntheticTable(uint8_t* table)
 			reinterpret_cast<uintptr_t>(table);
 }
 
-static uint8_t* DTExtend_AllocSyntheticTable(const char* name, int nProps)
+uint8_t* DTExtend_AllocSyntheticTable(const char* name, int nProps)
 {
 	uint8_t* table = static_cast<uint8_t*>(calloc(1, NR_SENDTABLE_SIZE));
 	if (!table)
@@ -4010,7 +4283,7 @@ static uint8_t* DTExtend_AllocSyntheticTable(const char* name, int nProps)
 	return table;
 }
 
-static void DTExtend_InitSyntheticDataTableProp(uint8_t* dst, const uint8_t* dataTableTemplate,
+void DTExtend_InitSyntheticDataTableProp(uint8_t* dst, const uint8_t* dataTableTemplate,
 	const char* propName, uint8_t* childTable)
 {
 	if (dataTableTemplate)

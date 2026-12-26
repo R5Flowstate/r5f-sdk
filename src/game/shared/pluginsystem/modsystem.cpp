@@ -41,7 +41,8 @@ static CSquirrelVM* ModSystem_ResolveScriptVM(HSQUIRRELVM v, SQCONTEXT* const pC
 #endif
 }
 
-static SQRESULT SharedScript_ModSystem_RunCallbacks(HSQUIRRELVM v)
+// Runs <prefix>_<mod id>_<pszEntry>() for every enabled mod with scripts, in load order.
+static SQRESULT ModSystem_RunEntryPoints(HSQUIRRELVM v, const char* const pszEntry, bool (&bRunning)[4])
 {
 	if (!ModSystem()->IsEnabled())
 		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
@@ -56,15 +57,14 @@ static SQRESULT SharedScript_ModSystem_RunCallbacks(HSQUIRRELVM v)
 		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 	}
 
-	// A ModInit that calls back in here would recurse under the list lock.
-	static bool s_bRunning[4] = {};
+	// An entry point that calls back in here would recurse under the list lock.
 	const int nCtx = static_cast<int>(context) & 3;
-	if (s_bRunning[nCtx])
+	if (bRunning[nCtx])
 	{
-		Warning(eDLL_T::MODSYSTEM, "[MOD-CB] ModSystem_RunCallbacks re-entered; ignored\n");
+		Warning(eDLL_T::MODSYSTEM, "[MOD-CB] %s callbacks re-entered; ignored\n", pszEntry);
 		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 	}
-	s_bRunning[nCtx] = true;
+	bRunning[nCtx] = true;
 
 	ModSystem()->LockModList();
 
@@ -81,7 +81,7 @@ static SQRESULT SharedScript_ModSystem_RunCallbacks(HSQUIRRELVM v)
 		const CUtlString& modIdNormalized = ModSystem()->GetNormalizedModID(mod);
 		CUtlString modCodeCBName;
 
-		modCodeCBName.Format("%s_%s_ModInit", Script_GetCodeCallbackPrefixForContext(context), modIdNormalized.String());
+		modCodeCBName.Format("%s_%s_%s", Script_GetCodeCallbackPrefixForContext(context), modIdNormalized.String(), pszEntry);
 		HSCRIPT modCodeCB = s->FindFunction(modCodeCBName.String(), "void functionref()", NULL);
 
 		if (!modCodeCB)
@@ -103,8 +103,22 @@ static SQRESULT SharedScript_ModSystem_RunCallbacks(HSQUIRRELVM v)
 	}
 
 	ModSystem()->UnlockModList();
-	s_bRunning[nCtx] = false;
+	bRunning[nCtx] = false;
 	SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+}
+
+// ModInit: as remote functions start registering (netvars, remote functions, damage sources).
+static SQRESULT SharedScript_ModSystem_RunCallbacks(HSQUIRRELVM v)
+{
+	static bool s_bRunning[4] = {};
+	return ModSystem_RunEntryPoints(v, "ModInit", s_bRunning);
+}
+
+// ModPostInit: after the stock shared/server/client inits, before remote function registration closes.
+static SQRESULT SharedScript_ModSystem_RunPostInitCallbacks(HSQUIRRELVM v)
+{
+	static bool s_bRunning[4] = {};
+	return ModSystem_RunEntryPoints(v, "ModPostInit", s_bRunning);
 }
 
 // A container returned through "var" or "array< table >" reaches script as an int,
@@ -162,8 +176,34 @@ static SQRESULT SharedScript_GetInstalledMods(HSQUIRRELVM v)
 	SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 }
 
+static SQRESULT SharedScript_GetModItemFlavors(HSQUIRRELVM v)
+{
+	const SQChar* pszRoot = nullptr;
+	sq_getstring(v, 2, &pszRoot);
+	sq_newarray(v, 0);
+
+	if (!pszRoot || !ModSystem()->IsEnabled())
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+
+	std::vector<ModItemFlavorEntry_t> flavors;
+	ModSystem_CollectItemFlavors(flavors);
+
+	for (const ModItemFlavorEntry_t& flavor : flavors)
+	{
+		if (flavor.root != pszRoot)
+			continue;
+		const std::string rec = flavor.path + "|" + std::to_string(flavor.id);
+		sq_pushstring(v, rec.c_str(), (SQInteger)rec.length());
+		sq_arrayappend(v, -2);
+	}
+
+	SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+}
+
 void Script_RegisterModSystemFunctions(CSquirrelVM* const s)
 {
 	DEFINE_SHARED_SCRIPTFUNC_NAMED(s, ModSystem_RunCallbacks, "Initiates the code callbacks for all mods registered by the modsystem", "void", "", false);
+	DEFINE_SHARED_SCRIPTFUNC_NAMED(s, ModSystem_RunPostInitCallbacks, "Runs each enabled mod's <prefix>_<id>_ModPostInit after the stock inits", "void", "", false);
 	DEFINE_SHARED_SCRIPTFUNC_NAMED(s, GetInstalledMods, "Returns each installed mod as one '|' delimited record: id|name|version|author|realm|state|enabled|hasScripts|order", "array< string >", "", false);
+	DEFINE_SHARED_SCRIPTFUNC_NAMED(s, GetModItemFlavors, "'<settings asset path>|<unique id>' for each item flavor enabled mods add to a base_itemflavors root, in mod load order", "array< string >", "string root", false);
 }

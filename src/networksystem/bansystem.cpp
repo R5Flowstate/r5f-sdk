@@ -461,6 +461,7 @@ CBanSystem g_BanSystem;
 #include "core/stdafx.h"
 #include "tier1/strtools.h"
 #include "tier2/jsonutils.h"
+#include "common/callback.h"
 #include "engine/net.h"
 #include "engine/server/server.h"
 #include "engine/client/client.h"
@@ -968,6 +969,19 @@ enum KickType_e
 	BAN_ID
 };
 
+static bool BanSystem_FromNetClient(const char* const pszVerb)
+{
+	if (g_nCommandClientIndex && *g_nCommandClientIndex >= 0)
+	{
+		static int s_nWarns = 0;
+		if (s_nWarns++ < 8)
+			Warning(eDLL_T::SERVER, "%s: refused from a connected client\n", pszVerb);
+		return true;
+	}
+
+	return false;
+}
+
 static void _Author_Client_f(const CCommand& args, const KickType_e type)
 {
 	if (args.ArgC() < 2)
@@ -1008,22 +1022,37 @@ static void _Author_Client_f(const CCommand& args, const KickType_e type)
 }
 static void Host_Kick_f(const CCommand& args)
 {
+	if (BanSystem_FromNetClient("kick"))
+		return;
+
 	_Author_Client_f(args, KickType_e::KICK_NAME);
 }
 static void Host_KickID_f(const CCommand& args)
 {
+	if (BanSystem_FromNetClient("kickid"))
+		return;
+
 	_Author_Client_f(args, KickType_e::KICK_ID);
 }
 static void Host_Ban_f(const CCommand& args)
 {
+	if (BanSystem_FromNetClient("ban"))
+		return;
+
 	_Author_Client_f(args, KickType_e::BAN_NAME);
 }
 static void Host_BanID_f(const CCommand& args)
 {
+	if (BanSystem_FromNetClient("banid"))
+		return;
+
 	_Author_Client_f(args, KickType_e::BAN_ID);
 }
 static void Host_Unban_f(const CCommand& args)
 {
+	if (BanSystem_FromNetClient("unban"))
+		return;
+
 	if (args.ArgC() < 2)
 	{
 		return;
@@ -1033,6 +1062,9 @@ static void Host_Unban_f(const CCommand& args)
 }
 static void Host_ReloadBanList_f()
 {
+	if (BanSystem_FromNetClient("banlist_reload"))
+		return;
+
 	g_BanSystem.Clear();
 	g_BanSystem.LoadList(); // Reload banned list.
 }

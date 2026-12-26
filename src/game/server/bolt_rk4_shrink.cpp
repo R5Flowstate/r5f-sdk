@@ -89,7 +89,7 @@ void VBoltRk4Shrink::GetVar(void) const
 	// Inside the server bolt re-simulation step loop:
 	// the sv_gravity load, the RK4 argument setup and the call frame stores.
 	g_pBoltResimRetrySite = Module_FindPattern(g_GameDll,
-		"48 8B 05 ?? ?? ?? ?? 48 8D 4D D0 41 0F 28 DA 0F 28 D6 F3 0F 59 40 68 "
+		"48 8B 05 ?? ?? ?? ?? 48 8D 4D D0 ?? ?? ?? ?? ?? ?? ?? F3 0F 59 40 68 " // +11 is the patch site
 		"48 8D 44 24 70 48 89 44 24 28 48 8D 45 C0")
 		.Offset(11).RCast<uint8_t*>();
 
@@ -105,8 +105,11 @@ void VBoltRk4Shrink::Detour(const bool bAttach) const
 
 	if (memcmp(g_pBoltResimRetrySite, s_siteStock, sizeof(s_siteStock)) != 0)
 	{
-		Warning(eDLL_T::SERVER,
-			"[RK4-SHRINK] retry site bytes differ from stock -- shrink disabled\n");
+		if (g_pBoltResimRetrySite[0] == 0xE9)
+			Msg(eDLL_T::SERVER, "[RK4-SHRINK] retry site already redirected -- left as is\n");
+		else
+			Warning(eDLL_T::SERVER,
+				"[RK4-SHRINK] retry site bytes differ from stock -- shrink disabled\n");
 		return;
 	}
 

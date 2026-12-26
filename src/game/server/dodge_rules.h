@@ -8,6 +8,9 @@
 
 #include "thirdparty/detours/include/idetour.h"
 
+// The client's m_dodgedInAir: dodged since leaving the ground, not a ground dodge.
+bool DodgeRules_HasDodgedInAir(const void* pPlayer);
+
 ///////////////////////////////////////////////////////////////////////////////
 class VDodgeRules : public IDetour
 {

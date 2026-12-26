@@ -21,6 +21,7 @@
 #include "game/shared/weapon_enforce.h"
 #include "game/server/akimbo.h"
 #include "weapon_realm_follow.h"
+#include "pred_watch.h"
 
 #include <cstring>
 
@@ -41,6 +42,7 @@ static ConVar bridge_weap_select_mirror_hold("bridge_weap_select_mirror_hold", "
 
 // Server CBaseCombatCharacter offsets (dedi): m_selectedWeapons +0x16D8,
 // activeWeapons +0x16CC + 4*slot. Do not use client-half offsets.
+static constexpr uintptr_t WEAPSEL_ACTIVE_OFF       = 0x16CC; // m_inventory.activeWeapons[3]
 static constexpr uintptr_t WEAPSEL_SELECTED_OFF     = 0x16D8; // m_selectedWeapons[2], int8 per active slot
 static constexpr uintptr_t WEAPSEL_ACTIVE_NATIVE    = 0x16CC; // server activeWeapons[3] (DT-visible), EHandle per slot
 static constexpr ptrdiff_t WEAPON_OFF_FIREMODE      = 0x2750; // CWeaponX fire mode; 1..5 = offhand
@@ -198,9 +200,13 @@ static void WeapSelMirror_OnSetActiveWeapon(void* player, unsigned int slot, __i
 			return;
 	}
 
+	const int nSelectedBefore = *reinterpret_cast<const int8_t*>(reinterpret_cast<uintptr_t>(player) + WEAPSEL_SELECTED_OFF + slot);
 	const int wrote = WeapSelMirror_Apply(player, slot, weaponEnt, oldActiveEH);
 	if (wrote < 0)
 		return;
+	if (PredWatch_ShouldLog())
+		Msg(eDLL_T::SERVER, "[WEAP-SEL] write slot=%u prev=%d new=%d emptyHand=%d\n",
+			slot, nSelectedBefore, wrote, oldActiveEH == 0xFFFFFFFFu ? 1 : 0);
 
 	MarkEntityEdictDirty(player);
 
@@ -243,12 +249,23 @@ void WeaponSelectMirror_TickServer()
 				reinterpret_cast<uintptr_t>(player) + WEAPSEL_SELECTED_OFF + e.slot);
 			if (*pSel == e.wroteVal) // untouched since our mirror -> consume
 			{
+				if (PredWatch_ShouldLog())
+					Msg(eDLL_T::SERVER, "[WEAP-SEL] reset slot=%u value=%d active=%08X\n", e.slot, e.wroteVal,
+						*reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(player) + WEAPSEL_ACTIVE_OFF + 4 * e.slot));
 				*pSel = WEAPSEL_SLOT_INVALID;
 				MarkEntityEdictDirty(player);
 			}
 		}
 		e.playerEH = 0xFFFFFFFFu; // free the entry (player gone counts as done)
 	}
+}
+
+static bool WeapSelMirror_IsOffhand(const uint32_t nWeaponEH)
+{
+	const void* const pWeapon = nWeaponEH != 0xFFFFFFFFu
+		? SDKEntityState_Resolve(SDKEntityHandle(nWeaponEH), ESide::Server) : nullptr;
+	return pWeapon && static_cast<unsigned int>(*reinterpret_cast<const int*>(
+		static_cast<const uint8_t*>(pWeapon) + WEAPON_OFF_FIREMODE) - 1) <= 4;
 }
 
 static __int64 __fastcall Hook_SetActiveWeapon(void* player, unsigned int slot, __int64 weaponEnt)
@@ -277,17 +294,21 @@ static __int64 __fastcall Hook_SetActiveWeapon(void* player, unsigned int slot, 
 
 		// A spent offhand switching back to a disabled weapon leaves the hand empty;
 		// keeping it raised lets it fire again (Skyward Dive relaunching).
-		const void* const pCur = oldActiveEH != 0xFFFFFFFFu
-			? SDKEntityState_Resolve(SDKEntityHandle(oldActiveEH), ESide::Server) : nullptr;
-		if (pCur && static_cast<unsigned int>(*reinterpret_cast<const int*>(
-			static_cast<const uint8_t*>(pCur) + WEAPON_OFF_FIREMODE) - 1) <= 4)
+		if (WeapSelMirror_IsOffhand(oldActiveEH))
 			return v_SetActiveWeapon(player, slot, 0);
 		return 0;
 	}
 
 	if (player && weaponEnt && slot == 1
 		&& !AkimboBridge_CanActivateAlthand(player, reinterpret_cast<void*>(weaponEnt)))
-		return 0;
+	{
+		// A spent offhand hands the alt hand back to its last gun. When the main no
+		// longer pairs with that gun the hand empties; a kept offhand is drawn again
+		// every time its holster ends.
+		if (!WeapSelMirror_IsOffhand(oldActiveEH))
+			return 0;
+		weaponEnt = 0;
+	}
 
 	const __int64 result = v_SetActiveWeapon(player, slot, weaponEnt);
 
@@ -303,21 +324,9 @@ static __int64 __fastcall Hook_SetActiveWeapon(void* player, unsigned int slot, 
 	return result;
 }
 
-static __int16 __fastcall Hook_WeaponDirectSelect(void* player, uint16_t word)
-{
-	// ucmd-driven select = client-initiated (melee V-key etc.); the client
-	// already switched locally -- suppress the m_selectedWeapons mirror for any
-	// SetActiveWeapon this handler performs downstream.
-	WeapSelMirror_SetSuppress(true);
-	const __int16 dselResult = v_WeaponDirectSelect(player, word);
-	WeapSelMirror_SetSuppress(false);
-	return dselResult;
-}
-
 void WeaponSelectMirror_GetAdr(void)
 {
 	LogFunAdr("SetActiveWeapon", v_SetActiveWeapon);
-	LogFunAdr("WeaponDirectSelect", v_WeaponDirectSelect);
 }
 
 void WeaponSelectMirror_GetFun(void)
@@ -330,14 +339,6 @@ void WeaponSelectMirror_GetFun(void)
 	if (!v_SetActiveWeapon)
 		Warning(eDLL_T::SERVER,
 			"[WEAP-SEL] SetActiveWeapon pattern UNRESOLVED -- mirror NOT installed\n");
-
-	// dedi direct weapon-select handler. Hook for [WEAP-DSEL].
-	Module_FindPattern(g_GameDll,
-		"40 55 48 83 EC 40 0F B7 C2 48 8B E9 66 C1 E8 08 84 C0 0F 88 40 02 00 00 4C 0F BE C0 48 89 5C 24 50 41 83 F8 09")
-		.GetPtr(v_WeaponDirectSelect);
-	if (!v_WeaponDirectSelect)
-		Warning(eDLL_T::SERVER,
-			"[WEAP-DSEL] WeaponDirectSelect pattern UNRESOLVED -- hook NOT installed\n");
 }
 
 void WeaponSelectMirror_Detour(const bool bAttach)
@@ -353,18 +354,6 @@ void WeaponSelectMirror_Detour(const bool bAttach)
 			Msg(eDLL_T::SERVER,
 				"[WEAP-SEL] DetourAttach SetActiveWeapon result=0x%lX (target=0x%p)\n",
 				rSAW, (void*)v_SetActiveWeapon);
-	}
-	if (v_WeaponDirectSelect)
-	{
-		const LONG rWDS = bAttach
-			? DetourAttach(reinterpret_cast<void**>(&v_WeaponDirectSelect),
-				reinterpret_cast<void*>(&Hook_WeaponDirectSelect))
-			: DetourDetach(reinterpret_cast<void**>(&v_WeaponDirectSelect),
-				reinterpret_cast<void*>(&Hook_WeaponDirectSelect));
-		if (bAttach)
-			Msg(eDLL_T::SERVER,
-				"[WEAP-DSEL] DetourAttach WeaponDirectSelect result=0x%lX (target=0x%p)\n",
-				rWDS, (void*)v_WeaponDirectSelect);
 	}
 }
 

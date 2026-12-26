@@ -228,7 +228,10 @@ static const char* const s_sdkPaksToLoadAfterCommonMp[] =
 {
 	"common_flowstate.rpak",
 	"sdk_s30.rpak",
+	"sdk_s30_anim.rpak",
 	"sdk_titans.rpak",
+	// The dedi preloads it on every map and may network these models anywhere.
+	"cafefps_aimtrainer__targets.rpak",
 };
 static const size_t s_sdkPaksToLoadAfterCommonMpCount =
 	V_ARRAYSIZE(s_sdkPaksToLoadAfterCommonMp);
@@ -394,8 +397,8 @@ static void Pak_EnqueueNamedList_S21(const char* const* names, size_t count, con
  const DWORD attrs = GetFileAttributesA(diskPath);
  if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY))
  {
-	 // sdk_titans.rpak only exists in installs that carry the titan content.
-	 if (name && !_stricmp(name, "sdk_titans.rpak"))
+	 // sdk_titans.rpak and sdk_s30_anim.rpak only exist in installs that carry that content.
+	 if (name && (!_stricmp(name, "sdk_titans.rpak") || !_stricmp(name, "sdk_s30_anim.rpak")))
 		 DevMsg(eDLL_T::RTECH, "[%s] '%s' not on disk (%s) -- skipping\n", tag, name, diskPath);
 	 else
 		 Warning(eDLL_T::RTECH, "[%s] '%s' not on disk (%s) -- skipping\n", tag, name, diskPath);
@@ -1411,8 +1414,40 @@ static bool ConsistencyObs_GuidLive(uintptr_t hashBase, unsigned __int64 guid)
 }
 
 // Name the referencing asset and each missing guidDesc before the anonymous consistency fatal.
-// Reads the same descriptor and page memory the engine check reads next, with no extra bounds:
-// the engine trusts them, and a stricter bound only rejects valid references.
+// A descriptor whose index or page offset does not fit is skipped. A shifted offset past the
+// page is not logged.
+static const void* s_s21PakBySlot[kS21_PakSlotCount];
+
+void Pak_NoteS21PakObject(const void* const pak)
+{
+	if (!pak)
+		return;
+
+	const uint8_t* const bytes = reinterpret_cast<const uint8_t*>(pak);
+	if (!Mem_IsReadable(bytes + kS21Pak_PakIdOffset, sizeof(int)))
+		return;
+
+	const int id = *reinterpret_cast<const int*>(bytes + kS21Pak_PakIdOffset);
+	s_s21PakBySlot[id & (kS21_PakSlotCount - 1)] = pak;
+}
+
+const void* Pak_S21PakForHandle(const int pakHandle)
+{
+	const void* const pak = s_s21PakBySlot[pakHandle & (kS21_PakSlotCount - 1)];
+	if (!pak)
+		return nullptr;
+
+	const uint8_t* const bytes = reinterpret_cast<const uint8_t*>(pak);
+	if (!Mem_IsReadable(bytes + kS21Pak_PakIdOffset, sizeof(int)))
+		return nullptr;
+
+	const int id = *reinterpret_cast<const int*>(bytes + kS21Pak_PakIdOffset);
+	if ((id & 0x1FF) != (pakHandle & 0x1FF))
+		return nullptr;
+
+	return pak;
+}
+
 static ConVar sdk_pak_consistency_trace("sdk_pak_consistency_trace", "0", FCVAR_DEVELOPMENTONLY,
 	"Also log consistency-check walks, skips and references to guids that are tracked but not live yet.");
 
@@ -1420,6 +1455,7 @@ static __int64 __fastcall Hook_PakConsistencyCheck_S21(__int64 a1, __int64 a2)
 {
 	if (a1 && a2)
 	{
+		Pak_NoteS21PakObject(reinterpret_cast<const void*>(a1));
 		const bool bTrace = sdk_pak_consistency_trace.GetBool();
 		const uintptr_t hashBase = S21Pak_AssetGuidHashBase();
 		const unsigned __int64 assetGuid = *reinterpret_cast<const unsigned __int64*>(a2);
@@ -1427,12 +1463,18 @@ static __int64 __fastcall Hook_PakConsistencyCheck_S21(__int64 a1, __int64 a2)
 		const unsigned int     startIdx  = *reinterpret_cast<const unsigned int*>(a2 + 56);
 		const uintptr_t pageArray = *reinterpret_cast<const uintptr_t*>(a1 + kS21Pak_MemPageBuffersOffset);
 		const uintptr_t gdBase = *reinterpret_cast<const uintptr_t*>(a1 + kS21Pak_PageDescriptorsOffset);
+		const uint32_t nPages = Pak_S21GetPageCount(reinterpret_cast<const void*>(a1));
+		const uint32_t nDescs = Pak_S21GetGuidDescCount(reinterpret_cast<const void*>(a1));
+		const PakPageHeader_s* const pageHeaders = *reinterpret_cast<const PakPageHeader_s* const*>(
+			a1 + kS21Pak_PageHeadersOffset);
+		const bool bDescRange = nDescs >= startIdx
+			&& static_cast<uint32_t>(refCount) <= (nDescs - startIdx);
 
 		// Keyed on the pak slot, not the struct pointer: slots are reused.
 		const int pakSlot = *reinterpret_cast<const int*>(a1 + 0x582C) & 0x1FF;
 		const char* const pakName = GetPakNameForSlot(pakSlot);
 
-		if (refCount && hashBase && pageArray && gdBase)
+		if (refCount && hashBase && pageArray && gdBase && pageHeaders && nPages && bDescRange)
 		{
 			if (bTrace)
 			{
@@ -1451,6 +1493,11 @@ static __int64 __fastcall Hook_PakConsistencyCheck_S21(__int64 a1, __int64 a2)
 				const uintptr_t entry = gdArray + 8ull * i;
 				const unsigned int pageIdx = *reinterpret_cast<const unsigned int*>(entry);
 				const unsigned int pageOff = *reinterpret_cast<const unsigned int*>(entry + 4);
+				if (pageIdx >= nPages)
+					continue;
+				const uint32_t pageSize = pageHeaders[pageIdx].dataSize;
+				if (pageOff > pageSize || pageSize - pageOff < sizeof(unsigned __int64))
+					continue;
 				const uintptr_t pagePtr = *reinterpret_cast<const uintptr_t*>(pageArray + 8ull * pageIdx);
 				if (!pagePtr)
 					continue;

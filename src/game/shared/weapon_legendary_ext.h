@@ -13,6 +13,9 @@
 // stock dedi undershoots the relocated view-name array.
 uint32_t WeaponLegendaryExt_ServerWeaponInfoSize(void);
 
+// Tail of the grown server WeaponInfo that holds mods past the engine's slots; false on the stock size.
+bool WeaponLegendaryExt_ServerModTail(uint32_t* pnMapOffset, uint32_t* pnPoolOffset, uint32_t* pnPoolEntries);
+
 class VWeaponLegendaryExt : public IDetour
 {
 	virtual void GetAdr(void) const;

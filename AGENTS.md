@@ -1,31 +1,38 @@
-# r5sdk -- agent notes
+# R5Flowstate SDK - contributor guide
 
-Human overview: `README.md`. This file is how to write code in this tree.
+Human overview: `README.md`. Build and checks: `docs/BUILD.md`. This file is
+how to organize and write code in this tree.
 
-Match the surrounding file. Do not modernize. Do not invent a second registration
-table, a second dirty-mark helper, or a second PCH.
-
-Machine-local deploy roots stay out of this file.
+Match the surrounding file. Do not modernize. Do not invent a second
+registration table, a second dirty-mark helper, or a second PCH.
 
 ---
 
 ## What this is
 
-A Source-engine detour layer injected into Apex. Not a standalone game.
+A Source-engine detour layer injected into Apex Legends. Not a standalone game.
 
-This tree ships two products from one source:
+This tree builds three products plus the loader:
 
-| product | injects | macros / PCH | output |
-|---------|---------|--------------|--------|
+| product | injects into | macros / PCH | output |
+|---------|--------------|--------------|--------|
 | `client` | S21 `r5apex.exe` | `CLIENT_DLL`, `vpc_cl` PCH | `game/client.dll` |
 | `server` | S3 `r5apex_ds.exe` | `DEDICATED`, `vpc` PCH | `game/server.dll` |
+| `client_s30` | S30 client | standalone, no shared PCH | `game/client_s30.dll` |
+| loader | host executable (client or dedicated) | none | `game/loader.dll` |
 
-`loader.dll` loads the matching product. Dual-body sources use
-`#if defined(CLIENT_DLL)` / `#else`. **Never infer client vs server from the
-file path** -- walk the preprocessor half or the CMake gate.
+`loader.dll` selects `client.dll` or `client_s30.dll` by the host PE
+TimeDateStamp (and `server.dll` for `r5apex_ds.exe`), stages required flags,
+and starts the SDK at the `LauncherMain` gate. For a known S30 image it also
+runs `S30_EarlyInit` from its `DllMain` so boot-time guards are armed before
+host code runs.
+
+Dual-body sources use `#if defined(CLIENT_DLL)` / `#else`. **Never infer
+client vs server from the file path**: walk the preprocessor half or the CMake
+gate.
 
 Client + every `*_cl` lib **must** reuse `vpc_cl`. Shared `vpc` freezes S3
-layouts; dual ABI headers then AV the client at ConVar register.
+layouts; dual-ABI headers then AV the client at ConVar register.
 
 Dual ABI headers (sizes differ by product):
 
@@ -34,21 +41,20 @@ Dual ABI headers (sizes differ by product):
 - `game/shared/basehandle.h`
 - `iconvar.h`
 
-`src/core/` is **client-only** except `logdef` / `logger` /
-`termutil` / `stdafx`. Safe-mode exists nowhere; the scan/validate/hook
-detour registry is client-only (linked into core but never driven
-on the dedi -- `init_server.cpp` walks `GetCon` / `GetFun` / `GetVar` in a
-plain loop. `game/shared/dt_extend.cpp` is server-only; the client links
-`dt_extend_client_stub.cpp`.
+`src/core/` is **client-only** except `logdef` / `logger` / `termutil` /
+`stdafx`. The scan/validate/hook detour registry is client-only (linked into
+core but never driven on the dedi; `init_server.cpp` walks `GetCon` / `GetFun`
+/ `GetVar` in a plain loop). `game/shared/dt_extend.cpp` is server-only; the
+client links `dt_extend_client_stub.cpp`.
 
 `gpGlobals` is **server-only**. Client code must not dirty-mark edicts;
 replication is the dedi's job.
 
-If a field is **networked**, the fix is on the dedi. The S21 client is a
-retail build -- writing client code so something renders, moves, collides,
-culls, sounds, or displays is the signal that the server is not publishing
-the field. A promoted class inherits the S3 parent's value for every prop
-nobody set; that inherited value is usually the bug.
+If a field is **networked**, the fix is on the dedi. The S21 client is a retail
+build; writing client code so something renders, moves, collides, culls,
+sounds, or displays is the signal that the server is not publishing the field.
+A promoted class inherits the S3 parent's value for every prop nobody set; that
+inherited value is usually the bug.
 
 The dedi binary carries **both** halves (`CWeaponX` and `C_WeaponX`). A byte
 signature that hits twice is expected. Identify the **server** half (script
@@ -56,16 +62,92 @@ class banner `"CWeaponX server class"` vs `"CWeaponX client class"`) and
 re-derive offsets on that half. Never carry an offset across the twin
 boundary.
 
-In-tree `note(amos)` / `TODO[ AMOS ]` / `!TODO[ AMOS ]` are the original
-author's unfinished markers. Leave them. Do not call the async filesystem
-surface (purecall).
+The S3 dedicated server is dual-client: `Bridge_ClientIsS30()` reads
+`+bridge_client_set auto|s21|s30` (default `auto`, from the install's client
+executable). Server code that touches client-version-dependent data (activity
+ids, datatable shapes, user messages, prediction fields) must branch on it.
+
+In-tree `note(...)` / `TODO[ ... ]` markers are the original author's
+unfinished markers. Leave them. Do not call the async filesystem surface
+(purecall).
+
+### S30 client product rules
+
+- `src/core_s30/` is a standalone client: it does not link the S21 `*_cl`
+  libraries. Their dual-ABI layouts (ConVar, sqvm, ...) belong to S21 until
+  proven for S30. Do not share S21 engine headers into `core_s30` without an
+  engine-free interface.
+- The S30 client has its own image identity (`s30_image.h`), logger
+  (`s30_log.h`), pattern matcher (`s30_pattern.h`) and ConVar/command registry.
+  `S30Pattern_FindUnique` accepts a signature only when it matches exactly
+  once; a second match returns null. Unresolved hooks are disabled, not guessed.
+- `s30_image.h` lists the supported S30 image by PE TimeDateStamp. The product
+  is tied to that exact image and fails closed on other images.
+- S30 portal, sceneview and cubemap capture are released S30 features and are
+  built unconditionally in `client_s30` in every configuration (including
+  CERTAIN builds). `OPTION_WIP` / `SDK_WIP` gates only the remaining S21 WIP
+  features.
+- Exception model: `client_s30` keeps `/EHsc` and uses explicit
+  `__try/__except` for SEH. The S21 client uses `/EHa` via
+  `apply_client_seh_options`, and every S21 client-only `*_cl` lib must get
+  that macro too.
+- The shared plugin host (`src/pluginsystem/`) is compiled into `client_s30`
+  with `plugins_s30_compat.h` and the `plugin_compat/` shim headers placed
+  ahead of the include path. Keep shared host code on that compatibility
+  surface; do not pull engine headers into it.
+- `S30Log` is the S30 logger. The file sink opens under
+  `platform/logs/client_s30/` and is skipped with `-nologfiles` or
+  `-s30_nologfile`.
+- Dev-only tooling (for example the local agent link) must stay gated behind
+  explicit dev flags and bound to loopback. See `docs/SECURITY.md`.
+
+### Plugin system and shared helpers
+
+- A feature that fits the plugin API ships as a **plugin inside a mod**, not
+  as a `client.dll` / `server.dll` change. Author guide:
+  `tools/plugin/GUIDE.md`. Contract: `src/public/cafe_plugin/cafe_plugin.h`.
+- The API covers convars and commands, Squirrel natives (all three VMs), level
+  / frame / connect / disconnect / chat hooks, server usercmd rewrite, server
+  player and entity reads, messages between a plugin's own client and server
+  copies, and per-plugin storage. Anything else (detours, offsets, rendering,
+  netcode) is an SDK change.
+- Mods usually carry plugin **source**: `plugins/<namespace>__<name>/plugin.json`
+  plus `src/`. Community-lane mod zips may also carry `plugin.wasm` and are
+  accepted only through `community.json` by hash; never commit a `.wasm` or
+  `.dll` into a mod folder for the verified lane. Build with
+  `tools/plugin/build_plugin.py` into a dev folder, then run with
+  `-plugin_dev <dir>` (native also needs `-devsdk`). `plugin_list` prints the
+  load report.
+- When a plugin needs one more engine fact, extend the API:
+  1. Add one `X(...)` row to `CAFE_HOST_FUNCS` in `cafe_plugin.h`. The wasm
+     signature uses `i` `I` `f` `F`; `*~` is a pointer + length pair the
+     runtime bounds-checks. Never reorder or remove rows.
+  2. Add `Cafe_<name>` in `pluginsystem/pluginhost.cpp` with the realm check,
+     `Need(<cap>)`, and `PluginHost_Context()` if it is callback-bound.
+  3. Add `W_<name>` and its `s_cafeSyms` row in
+     `pluginsystem/plugin_wasm.cpp` with the same signature string.
+  4. Document the row in `tools/plugin/GUIDE.md` section 5 and run
+     `python -I tools/plugin/selftest.py`.
+- Plugin input is attacker-controlled, like the wire. Host functions take
+  lengths with ceilings, hand out handles rather than raw pointers, and never
+  expose files, processes, sockets or arbitrary memory. All 11 capability bits
+  (log, convars, script, events, usercmd, entities, net, storage, files, timers,
+  http) are allocated; signed statements still exclude http.
+- Engine-free shared helpers used by both clients and the dedi live in neutral
+  headers (for example the S3 message skip-width helpers in
+  `src/engine/shared/msg_skip.h` and the command-queue shed frame in
+  `src/engine/shared/cmdq_shed.h`). Keep them engine-free and include-light.
+- Generated tables (for example `src/game/shared/activity_s30_table.h`,
+  generated by `tools/activity_tables.py`, and
+  `src/core_s30/platform/pdef_s30_missing_types.h`) are checked in. Do not hand-edit
+  them; update the source data and regenerate.
 
 ---
 
 ## Style
 
-Hard tabs. Allman braces. `(void)` empty params. Trailing
-`#endif // !DEDICATED`. No formatter.
+Hard tabs. Allman braces. `(void)` empty params. Trailing `#endif // !X`.
+No formatter.
 
 | kind | form |
 |------|------|
@@ -86,8 +168,8 @@ Guard-clause early returns. C++ casts in new code (`reinterpret_cast`,
 C++17 `inline` header globals. Magic offsets get a one-line meaning.
 Engine-structure walks carry a safety counter.
 
-Banners: Valve files keep the Valve box; r5sdk-original files use the
-Respawn-style `====` box. Detour classes sit between
+Banners: Valve files keep the Valve box; project-original files use the
+`====` box. Detour classes sit between
 `///////////////////////////////////////////////////////////////////////////////`
 lines, inline in the subsystem header.
 
@@ -119,12 +201,11 @@ Unresolved pattern = loud `Warning`, feature off -- never a silent no-op.
 
 One engine function has one entry jmp. Within a Detours transaction the FIRST
 attach owns it and every later hook on the same address never runs, with no
-error. Two differently named patterns often land on the same function. Before a
-new `DetourSetup`, grep for any `v_` that resolves to the same address and check
-the dedi boot log for `[DETOUR] shared target`. If the function is already
-hooked, extend the owning hook. The dedi boot pass links shared targets after
-its commit (`Detour_LinkSharedTargets`; boot shows `linked: A -> B -> original`),
-but client attaches and any attach after boot are not linked.
+error. Two differently named patterns often land on the same function. Before
+a new `DetourSetup`, grep for any `v_` that resolves to the same address and
+check the boot log for `[DETOUR] shared target`. If the function is already
+hooked, extend the owning hook. Never stack a second detour on an already
+hooked function.
 
 ---
 
@@ -147,8 +228,8 @@ Module_FindPattern(g_GameDll, "E8 ?? ?? ?? ?? 8B ?? 0C")
 
 Hex + `??` wildcards. Distinctive signatures; confirm uniqueness in the
 target binary before shipping. RVAs only when a pattern is impractical, and
-commented as such. Direct `.exe` patch is the exception
-(`VirtualProtect` + rewrite).
+commented as such. Direct `.exe` patch is the exception (`VirtualProtect` +
+rewrite).
 
 x64: everything is `__fastcall`; `this` is RCX. The dedi VEH catches AVs
 before frame SEH -- do not deref wild pointers under `__try` expecting SEH
@@ -160,14 +241,14 @@ the earlier write through a wrong-half or wrong-offset pointer.
 
 ## Log / ConVar / Error
 
-Logs take `eDLL_T` first and a bracketed `[Tag]`:
+S21 code uses `eDLL_T` first and a bracketed `[Tag]`:
 
 ```cpp
 DevMsg(eDLL_T::ENGINE, "[DT_Inject] Injected %d\n", n);
 ```
 
 `Error(eDLL_T, code, ...)` is **not** stock Source. Nonzero code
-`TerminateProcess`s. `Error(..., NO_ERROR, ...)` logs and **returns**.
+`TerminateProcess`es. `Error(..., NO_ERROR, ...)` logs and **returns**.
 After `Error(NO_ERROR)`: hard-return. Never `SetState(HS_RUN)` on that
 branch. Do not make `Error()` stock-fatal -- RCON pre-auth depends on
 `NO_ERROR` being non-fatal (`base_rcon.cpp`).
@@ -189,6 +270,12 @@ per engine, `name value;name value` with no space after `;`. Separate
 **DEDI** and **CLIENT** lines. Boot-time levers also as `+name value`.
 Include the lever under test, anything a cfg overrides, and any competing
 lever that would confound the measurement.
+
+S30 code uses `S30Log` plus the S30 ConVar/command registry. On the S30
+client, watch names under the protected prefixes (`sdk_`, `bridge_`, `spire_`,
+`demo_`, `cl_local_`, `rcon_`, `cl_rcon_`, `cl_onlineAuth`, `curl_`): script
+reads are blanked and writes are refused for those names. New security or
+host-control levers must live under one of those prefixes.
 
 ---
 
@@ -256,17 +343,22 @@ log shows `All N functions were compiled because no usable IPDB/IOBJ`.
 cmake -B build_intermediate -G "Visual Studio 18 2026" -A x64
   -DBOOST_REGEX_STANDALONE=OFF -DOPTION_CERTAIN=OFF -DOPTION_RETAIL=ON
   -DOPTION_LTCG_MODE=ALL -DOPTION_WARNINGS_AS_ERRORS=OFF
+```
 
+Build the four product targets:
+
+```
 msbuild src/core/client.vcxproj -t:Build -p:Configuration=Release -p:Platform=x64
 msbuild src/core/server.vcxproj -t:Build -p:Configuration=Release -p:Platform=x64
+msbuild src/core_s30/client_s30.vcxproj -t:Build -p:Configuration=Release -p:Platform=x64
 msbuild src/loader/loader.vcxproj -t:Build -p:Configuration=Release -p:Platform=x64
 ```
 
-Loader is that vcxproj, not `-t:loader` through the slnx (MSB4057).
+Build `loader` through its own vcxproj, not through a solution target name.
 Never pipe MSBuild through `tail` / `head` -- the pipe hides the exit code.
 
-`/EHa` is client-only;
-`__try/__except` works under both `/EHa` and `/EHsc`.
+`/EHa` is S21 client-only (`apply_client_seh_options`); `client_s30` and the
+dedi keep `/EHsc`. `__try/__except` works under both.
 
 Dead `_client.inl` files under `game/shared/` are merge artifacts -- not
 in CMake. Ignore them when grepping callers.
@@ -274,18 +366,21 @@ in CMake. Ignore them when grepping callers.
 Before writing a helper, search for the existing one. If it returns too
 little, widen it -- do not copy it.
 
+Pre-build checks (`tools/check_convar_names.py`, `tools/check_hot_path.py`)
+and the `mod_tool_pin.h` release step are documented in `docs/BUILD.md`.
+
 ---
 
 ## WIP
 
-Every new feature lands behind `SDK_WIP` until it is finished. No
-feature branches: the gate is the preprocessor.
-CMake `OPTION_WIP` defines it (default OFF when `OPTION_CERTAIN=ON`,
-ON otherwise, so dev builds keep the feature and CERT builds drop it).
+Every new S21 feature lands behind `SDK_WIP` until it is finished. No feature
+branches: the gate is the preprocessor. CMake `OPTION_WIP` defines it (default
+OFF when `OPTION_CERTAIN=ON`, ON otherwise). S30 portal, sceneview and cubemap
+capture are released S30 features and are not WIP-gated.
 
-- New TUs: exclude from CMake unless `OPTION_WIP` (see the portal
-  blocks in `game/CMakeLists.txt`). Call sites: `#if defined(SDK_WIP)`
-  / `#endif // SDK_WIP`.
+- New TUs: exclude from CMake unless `OPTION_WIP` (see the portal blocks in
+  `game/CMakeLists.txt`). Call sites: `#if defined(SDK_WIP)` /
+  `#endif // SDK_WIP`.
 - A feature mods may require is advertised in `public/sdk_features.h`
   only under `SDK_WIP`, so `RequiresFeatures` refuses the mod on
   release builds.
@@ -298,93 +393,28 @@ ON otherwise, so dev builds keep the feature and CERT builds drop it).
 
 ---
 
-## Logs / deploy
+## Logs and crashes
 
-File logs are OFF by default (release minimum-disk): stdout is the log, and only
-crash-time files hit disk (`apex_crash.txt` + `*.dmp` under
-`platform/logs/<role>/<GUID>/`, `veh_crash.log` in `platform\`). File sinks are
-created only with `-devsdk` / `-dev` / `-developer` / `-logfiles` (`-nologfiles`
-forces them off even then); each such run writes its own
-`platform/logs/<client|server>/<GUID>/` channel-split `.log` set -- list the
-newest GUID folder, then grep **that folder only**. Do not recurse the deploy root.
+File logs are OFF by default on the S21 client and dedi (release
+minimum-disk): stdout is the log, and only crash-time files hit disk
+(`apex_crash.txt` + `*.dmp` under `platform/logs/<role>/<GUID>/`,
+`veh_crash.log` in `platform\`). File sinks are created only with `-devsdk` /
+`-dev` / `-developer` / `-logfiles` (`-nologfiles` forces them off even
+then); each such run writes its own `platform/logs/<client|server>/<GUID>/`
+channel-split `.log` set. The S30 client writes `S30Log` files under
+`platform/logs/client_s30/` unless `-nologfiles` / `-s30_nologfile` is given.
 
 `apex_crash.txt` RVAs are already module-relative. DLL and PDB must match
 the crashing build (size / mtime). Codebook and string-table changes need
 a full client restart, not a reconnect.
 
----
-
-## Debugging
-
-Tools: Windows SDK Debugging Tools (`cdb`), IDA Pro + ida-pro-mcp
-(https://github.com/mrexodia/ida-pro-mcp) with one database per binary,
-Python for everything else.
-
-### Triage
-
-1. Which process: client (`r5apex`) or dedi (`r5apex_ds`)? Separate
-   engines, separate logs.
-2. Newest `platform/logs/<role>/<GUID>/` folder. Crash files are always
-   written; the `.log` set only with `-devsdk` / `-logfiles`.
-3. Match the symptom:
-
-| symptom | evidence | tool |
-|---------|----------|------|
-| crash | `minidump.dmp` in the GUID folder | `cdb -z` |
-| kick / "problem processing game logic" | `.nut #line [SERVER]` line before `Shutdown host game` | dedi log |
-| freeze / hang | nothing; process alive | `cdb -pv` stack walk |
-| silent close, no dump | `abort()`, engine fatal, `bad_alloc` | last log lines + wire sizes (Containment) |
-| invisible / wrong visual | none | networked-prop check, then assets |
-
-### Crash
-
-The `apex_crash.txt` callstack is shallow. Open the dump with the PDBs of
-the build that crashed:
+When debugging a crash or hang, start from the log folder, then open the
+minidump with the symbols of the exact build that crashed:
 
     cdb -z minidump.dmp -y <install>;<build>/game -c ".ecxr; k 40; ~*k 8; q"
 
-Symbolize loose RVAs without a dump by loading the DLL as an image:
-
-    cdb -z client.dll -y . -c "ln client+0x2AFB75; q"
-
 Engine frames (`r5apex+0x...`) are engine code. Zero SDK frames does not
 clear the SDK -- the bridge often supplied the bad input.
-
-### Heap corruption
-
-AV inside the allocator = victim. Clean-rebuild first (stale layouts).
-Then look for a WRITE through the wrong twin's offset, a stock size after
-a grow, or an index past a fixed DT array. One faulting module + RVA is
-one crash; do not merge crashes on address proximity.
-
-### Freeze
-
-A hang throws nothing: no dump, the log just stops. Walk it live and
-non-invasively (`qd` detaches and leaves it running):
-
-    cdb -pv -p <pid> -y <install>;<build>/game -c ".symopt+0x40; ~*kn 30; qd"
-
-Run it twice a few seconds apart. Stack moves = spin; identical =
-deadlock or blocking wait (look for a lock taken twice on one thread).
-A slow message pump reads as a freeze too -- check snapshot cadence.
-
-An invasive debugger attach tends to hang or kill the process. Use `-pv`,
-or take a full dump (Task Manager > Create dump file) and walk it with
-`cdb -z`.
-
-### Live state
-
-Read the running process with Python `ctypes` `ReadProcessMemory`, or
-`cdb -pv -p <pid> -c "dq <addr> L8; qd"`. A value-shape scan (known field
-pattern) finds a struct without knowing its offset. Do this before
-writing a probe.
-
-### Rules
-
-- `__try` does not save a wild read: the engine VEH fires first.
-- No `VirtualQuery` probes on per-entity / per-prop paths.
-- A fix's own counters prove it ran, not that the symptom is gone.
-- Same failure after a real fix = wrong layer. Re-derive the mechanism.
 
 ---
 
@@ -404,12 +434,13 @@ the whole file's recent history is meant to go.
 
 - Hard tabs, Allman, `(void)`, matching banner.
 - `C` / `I` / `V`; `m_` / `g_` / `s_` / `v_` + type letter.
-- `eDLL_T` + `[Tag]`; stubs are loud.
+- `eDLL_T` + `[Tag]` (S21) or `S30Log` (S30); stubs are loud.
 - Observe-only ConVar is `FCVAR_DEVELOPMENTONLY`.
-- Engine code via `Module_FindPattern` chains, not raw RVAs.
+- Engine code via `Module_FindPattern` chains (or `S30Pattern_FindUnique` on
+  S30), not raw RVAs.
 - New detour: inline in the subsystem header, `REGISTER(VName)`.
 - Dual-body: `#if CLIENT_DLL` is the product, not the folder.
-- Client / `*_cl` reuse `vpc_cl`.
+- S21 client / `*_cl` reuse `vpc_cl`; `client_s30` does not link them.
 - After `Error(NO_ERROR)`, hard-return.
 - Player-reachable `ExecuteFunction` traps `SCRIPT_ERROR` and cancels
   `HS_GAME_SHUTDOWN`.
@@ -417,5 +448,7 @@ the whole file's recent history is meant to go.
   dedi caches are handle-keyed.
 - `#endif // !X` on every conditional region.
 - Pattern unique in the target binary.
-- New feature behind `SDK_WIP` until finished.
+- New S21 feature behind `SDK_WIP` until finished; S30 portal/sceneview/
+  cubemap are unconditional.
+- Fits the plugin API? Ship it as a plugin in a mod instead (see Plugins).
 - Do not modernize the file you are in.

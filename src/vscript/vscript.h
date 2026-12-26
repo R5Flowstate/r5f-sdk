@@ -25,6 +25,7 @@ SQBool Script_LoadScriptFile(CSquirrelVM* const s, const SQChar* path, const SQC
 bool Script_ParseScriptList(SQCONTEXT context, const char* scriptListPath, RSON::Node_t* rson, char** scriptArray, int* pScriptCount, char** precompiledScriptArray, int precompiledScriptCount);
 
 void Script_Execute(const SQChar* code, const SQCONTEXT context);
+bool Script_SplicedCompileListIsSafe(const char* text, size_t nLen);
 
 ///////////////////////////////////////////////////////////////////////////////
 class VScript : public IDetour

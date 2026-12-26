@@ -155,9 +155,14 @@ inline bool ScriptRemote_DecodeScalar(R& in, uint8_t type,
 		return true;
 	}
 	case 42: // ITEMFLAVOR: plain int, never an entity handle.
-		out.nInt = in.ReadLong();
+	{
+		// The registered min/max are item TYPE bounds; the wire value is the
+		// flavor's 32-bit GUID, so the range is not a value bound.
+		const int val = in.ReadLong();
+		out.nInt = val;
 		out.reject = ScriptRemoteScalarReject_e::SCALAR_OK;
 		return true;
+	}
 	default:
 		out.reject = ScriptRemoteScalarReject_e::SCALAR_UNKNOWN_TYPE;
 		return false;

@@ -15,7 +15,7 @@
 
 // gpGlobals is defined in the game module; declare locally -- same pattern
 // jetdrive.cpp / mantle_boost.cpp use.
-extern CGlobalVars* gpGlobals;
+#include "game/server/game_globals.h"
 
 //-----------------------------------------------------------------------------
 // CPlayer layout -- server half only.

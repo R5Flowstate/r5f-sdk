@@ -18,6 +18,9 @@ extern bool Pak_RequestLoadNoUi(const char* const pakFile);
 extern int Pak_GetStatusByHandle_S21(int handle);
 extern int Pak_FindHandleByName_S21(const char* const pakName);
 extern bool Pak_UnloadByHandle_S21(int handle);
+#else
+// Head of a resident asset by guid, or null.
+extern void* Pak_FindLoadedHead(const PakGuid_t guid);
 #endif // CLIENT_DLL
 
 struct PakLoadFuncs_s

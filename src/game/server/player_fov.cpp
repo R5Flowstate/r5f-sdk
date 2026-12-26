@@ -7,6 +7,7 @@
 
 #include "player_fov.h"
 #include "engine/server/snapshot_diag.h"
+#include "game/shared/dt_extend.h"
 #include "game/shared/vscript_gamedll_defs.h"
 #include "vscript/languages/squirrel_re/include/sqvm.h"
 #include "vscript/languages/squirrel_re/include/squirrel.h"
@@ -68,6 +69,11 @@ static SQRESULT Script_GetDefaultFOV(HSQUIRRELVM v)
 	void* pPlayer = nullptr;
 	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)) || !pPlayer)
 		return SQ_ERROR;
+	if (!DTExtend_EntityHasSendTable(pPlayer, "DT_Player"))
+	{
+		Warning(eDLL_T::SERVER, "[PLAYER-FOV] GetDefaultFOV refused: not a player\n");
+		return SQ_ERROR;
+	}
 
 	sq_pushinteger(v, PlayerFov_GetDefaultFOV(pPlayer));
 	SCRIPT_CHECK_AND_RETURN(v, SQ_OK);

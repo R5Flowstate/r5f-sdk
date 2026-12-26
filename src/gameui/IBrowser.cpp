@@ -200,6 +200,8 @@ static void Browser_DrawServerTooltip(const NetGameServer_t& server, const std::
 	ImGui::Text("Map      : %s", server.map.c_str());
 	ImGui::Text("Playlist : %s", server.playlist.c_str());
 	ImGui::Text("Players  : %d/%d", server.numPlayers, server.maxPlayers);
+	if (server.tickRate > 0 && server.tickRate <= 1000)
+		ImGui::Text("Tickrate : %d Hz", server.tickRate);
 	ImGui::Text("Version  : %s (checksum %08X)", server.versionId.c_str(), server.checksum);
 
 	if (!server.modsProfile.empty())

@@ -366,6 +366,7 @@ void VClient::Detour(const bool bAttach) const
 #include "tier1/strtools.h"
 #include "common/netmessages.h"
 #include "engine/server/server.h"
+#include "pluginsystem/pluginhost.h"
 #include "engine/client/client.h"
 #include "networksystem/spire.h"
 #include "networksystem/hostmanager.h"
@@ -373,6 +374,11 @@ void VClient::Detour(const bool bAttach) const
 #include "mbedtls/include/mbedtls/sha256.h"
 #include "tier2/cryptutils.h"
 #include "engine/shared/host_proof.h"
+#include "engine/shared/client_build.h"
+#include "engine/shared/cmdq_shed.h"
+#include "game/shared/activity_s3_to_s21.h"
+#include "engine/server/connect_password_gate.h"
+#include "game/server/sndc_s30_remap.h"
 #include "game/server/recipientfilter.h"
 #include "game/server/util_server.h"
 #include "game/shared/scriptnetdata_limits.h"
@@ -395,11 +401,164 @@ void VClient::Detour(const bool bAttach) const
 static uint32_t s_nBridgeStrCmdDrops = 0;
 static uint32_t s_nBridgeRelSeqDrops = 0;
 
+static constexpr int kLoopbackNameCap = 32;
+
+struct LoopbackNameSlot_s
+{
+	int m_nSlot;
+	PlatformUserId_t m_nUserId;
+	int m_nSuffix;
+	bool m_bUsed;
+};
+
+static LoopbackNameSlot_s s_loopbackNames[MAX_PLAYERS];
+static int s_nPendingSuffix = 0;
+static PlatformUserId_t s_nPendingUserId = 0;
+
+static int LoopbackName_SlotOf(CClient* pClient)
+{
+	if (!pClient)
+		return -1;
+	CServer* const pServer = pClient->GetServer();
+	if (!pServer)
+		return -1;
+	for (int i = 0; i < MAX_PLAYERS; ++i)
+	{
+		if (pServer->GetClient(i) == pClient)
+			return i;
+	}
+	return -1;
+}
+
+static void LoopbackName_ClearSlot(int nSlot, PlatformUserId_t nUserId)
+{
+	if (nSlot < 0 || nSlot >= MAX_PLAYERS)
+		return;
+	LoopbackNameSlot_s& e = s_loopbackNames[nSlot];
+	if (!e.m_bUsed)
+		return;
+	if (nUserId != 0 && e.m_nUserId != nUserId)
+		return;
+	e.m_bUsed = false;
+	e.m_nUserId = 0;
+	e.m_nSuffix = 0;
+}
+
+void LoopbackName_Arm(PlatformUserId_t nUserId, int nSuffix)
+{
+	s_nPendingUserId = nUserId;
+	s_nPendingSuffix = nSuffix;
+}
+
+void LoopbackName_Bind(CClient* pClient, PlatformUserId_t nUserId, int nSuffix)
+{
+	s_nPendingSuffix = 0;
+	s_nPendingUserId = 0;
+	if (!pClient || nSuffix <= 0 || nUserId == 0)
+		return;
+	const int nSlot = LoopbackName_SlotOf(pClient);
+	if (nSlot < 0 || nSlot >= MAX_PLAYERS)
+		return;
+	LoopbackNameSlot_s& e = s_loopbackNames[nSlot];
+	e.m_bUsed = true;
+	e.m_nSlot = nSlot;
+	e.m_nUserId = nUserId;
+	e.m_nSuffix = nSuffix;
+}
+
+void LoopbackName_LevelShutdown(void)
+{
+	memset(s_loopbackNames, 0, sizeof(s_loopbackNames));
+	s_nPendingSuffix = 0;
+	s_nPendingUserId = 0;
+}
+
+void LoopbackName_Format(const char* pszIn, int nSuffix, char* pszOut, size_t nOut)
+{
+	if (!pszOut || nOut == 0)
+		return;
+	pszOut[0] = '\0';
+	if (!pszIn)
+		pszIn = "";
+
+	char szSuf[16];
+	const int nSuf = V_snprintf(szSuf, sizeof(szSuf), " (%d)", nSuffix);
+	if (nSuf <= 0 || static_cast<size_t>(nSuf) >= sizeof(szSuf))
+	{
+		V_strncpy(pszOut, pszIn, nOut);
+		return;
+	}
+
+	const size_t nCap = ((nOut - 1) < static_cast<size_t>(kLoopbackNameCap))
+		? (nOut - 1) : static_cast<size_t>(kLoopbackNameCap);
+	const size_t nIn = strlen(pszIn);
+	if (static_cast<size_t>(nSuf) > nCap)
+		return;
+
+	if (nIn >= static_cast<size_t>(nSuf)
+		&& memcmp(pszIn + (nIn - static_cast<size_t>(nSuf)), szSuf, static_cast<size_t>(nSuf)) == 0
+		&& nIn <= nCap)
+	{
+		V_strncpy(pszOut, pszIn, nOut);
+		return;
+	}
+
+	size_t nBase = nIn;
+	if (nIn >= static_cast<size_t>(nSuf)
+		&& memcmp(pszIn + (nIn - static_cast<size_t>(nSuf)), szSuf, static_cast<size_t>(nSuf)) == 0)
+		nBase = nIn - static_cast<size_t>(nSuf);
+
+	const size_t nKeep = nCap - static_cast<size_t>(nSuf);
+	if (nBase > nKeep)
+		nBase = nKeep;
+	while (nBase > 0 && (static_cast<unsigned char>(pszIn[nBase - 1]) & 0xC0) == 0x80)
+		--nBase;
+
+	memcpy(pszOut, pszIn, nBase);
+	memcpy(pszOut + nBase, szSuf, static_cast<size_t>(nSuf));
+	pszOut[nBase + static_cast<size_t>(nSuf)] = '\0';
+}
+
+static bool LoopbackName_Lookup(CClient* pClient, int* pSuffix)
+{
+	if (!ConnectLoopbackOnly_Enabled() || !pClient || !pSuffix)
+		return false;
+
+	const PlatformUserId_t nId = pClient->GetPlatformUserId();
+	const int nSlot = LoopbackName_SlotOf(pClient);
+	if (nSlot >= 0 && nSlot < MAX_PLAYERS)
+	{
+		const LoopbackNameSlot_s& e = s_loopbackNames[nSlot];
+		if (e.m_bUsed && e.m_nUserId == nId && nId != 0)
+		{
+			*pSuffix = e.m_nSuffix;
+			return e.m_nSuffix > 0;
+		}
+	}
+
+	if (s_nPendingSuffix > 0 && (nId == 0 || nId == s_nPendingUserId))
+	{
+		*pSuffix = s_nPendingSuffix;
+		return true;
+	}
+	return false;
+}
+
+bool LoopbackName_Apply(CClient* pClient, const char* pszIn, char* pszOut, size_t nOut)
+{
+	int nSuffix = 0;
+	if (!LoopbackName_Lookup(pClient, &nSuffix))
+		return false;
+	LoopbackName_Format(pszIn, nSuffix, pszOut, nOut);
+	return pszOut && pszOut[0];
+}
+
 //---------------------------------------------------------------------------------
 // Purpose: throw away any residual garbage in the channel
 //---------------------------------------------------------------------------------
 void CClient::Clear(void)
 {
+	LoopbackName_ClearSlot(LoopbackName_SlotOf(this), m_nPlatformUserId);
 	DemoSv_OnClientCleared(this);
 	GetClientExtended()->Reset(); // Reset extended data.
 	CClient__Clear(this);
@@ -583,14 +742,15 @@ enum { AUTH_REPLAY_SLOTS = 128 };
 struct AuthReplayEntry_t
 {
 	uint8_t hash[32];
-	uint8_t addr[16]; // in6_addr bytes; port ignored (NAT retransmit)
+	uint8_t addr[16];
+	uint16_t port;
 	double acceptTime;
 };
 
 static AuthReplayEntry_t s_authReplayTable[AUTH_REPLAY_SLOTS];
 
-// True only when this token was already accepted from a different peer address.
-// Same peer again is a UDP retransmit, not theft.
+// True when this token was already accepted from another address or port.
+// The same address and port again is a connect-packet retransmit.
 static bool Auth_TokenReplayFromOtherPeer(const char* const token, const int tokenLen, const CNetAdr& peerAdr)
 {
 	if (!sv_onlineAuthReplayGuard.GetBool())
@@ -603,6 +763,7 @@ static bool Auth_TokenReplayFromOtherPeer(const char* const token, const int tok
 		return false;
 
 	const in6_addr* const pPeerIP = peerAdr.GetIP();
+	const uint16_t nPeerPort = peerAdr.GetPort();
 	const double flNow = Plat_FloatTime();
 	const double flWindow = static_cast<double>(sv_onlineAuthReplayWindow.GetFloat());
 
@@ -620,7 +781,8 @@ static bool Auth_TokenReplayFromOtherPeer(const char* const token, const int tok
 		if (entry.acceptTime > 0.0
 			&& memcmp(entry.hash, tokenHash, sizeof(tokenHash)) == 0)
 		{
-			if (memcmp(entry.addr, pPeerIP->s6_addr, sizeof(entry.addr)) == 0)
+			if (memcmp(entry.addr, pPeerIP->s6_addr, sizeof(entry.addr)) == 0
+				&& entry.port == nPeerPort)
 			{
 				entry.acceptTime = flNow;
 				return false;
@@ -644,6 +806,7 @@ static bool Auth_TokenReplayFromOtherPeer(const char* const token, const int tok
 	const int slot = (freeSlot >= 0) ? freeSlot : oldestSlot;
 	memcpy(s_authReplayTable[slot].hash, tokenHash, sizeof(tokenHash));
 	memcpy(s_authReplayTable[slot].addr, pPeerIP->s6_addr, sizeof(s_authReplayTable[slot].addr));
+	s_authReplayTable[slot].port = nPeerPort;
 	s_authReplayTable[slot].acceptTime = flNow;
 	return false;
 }
@@ -1027,6 +1190,28 @@ bool CClient::Connect(const char* szName, CNetChan* pNetChan, bool bFakePlayer,
 
 #define REJECT_CONNECTION(fmt, ...) V_snprintf(szMessage, nMessageSize, fmt, ##__VA_ARGS__);
 
+	if (pNetChan && !bFakePlayer)
+	{
+		KeyValues* const pBuild = m_ConVars ? m_ConVars->FindKey(CLIENT_BUILD_CONVAR) : nullptr;
+		const bool bClientS30 = pBuild && V_stricmp(pBuild->GetString(), CLIENT_BUILD_S30) == 0;
+		const bool bServerS30 = Bridge_ClientIsS30();
+		if (bClientS30 != bServerS30)
+		{
+			REJECT_CONNECTION("This server runs Season %s. Switch season in the launcher to join it.", bServerS30 ? "30.1" : "21");
+
+			if (sv_showconnecting.GetBool())
+			{
+				Warning(eDLL_T::SERVER, "Client '%s' ('%llu') is on the wrong season for this server\n",
+					pNetChan->GetAddress(), (PlatformUserId_t)m_DataBlock.userData);
+			}
+
+			return false;
+		}
+
+		KeyValues* const pShed = m_ConVars ? m_ConVars->FindKey(CMDQ_SHED_CONVAR) : nullptr;
+		GetClientExtended()->SetCmdqShedCapable(pShed && V_strcmp(pShed->GetString(), "1") == 0);
+	}
+
 	if (sv_onlineAuthEnable.GetBool())
 	{
 		char authFailReason[512];
@@ -1060,6 +1245,8 @@ bool CClient::Connect(const char* szName, CNetChan* pNetChan, bool bFakePlayer,
 
 #undef REJECT_CONNECTION
 
+	if (pNetChan && !bFakePlayer)
+		SNDCS30_OnClientConnect(this);
 	return true;
 }
 
@@ -1102,6 +1289,30 @@ void CClient::Disconnect(const Reputation_t nRepLvl, const char* szReason, ...)
 {
 	if (m_nSignonState != SIGNONSTATE::SIGNONSTATE_NONE)
 	{
+		int nSlot = -1;
+		if (g_pServer)
+		{
+			for (int i = 0; i < MAX_PLAYERS; ++i)
+			{
+				if (g_pServer->GetClient(i) == this)
+				{
+					nSlot = i;
+					break;
+				}
+			}
+		}
+		if (nSlot < 0)
+		{
+			static bool s_bPluginSlotWarn = false;
+			if (!s_bPluginSlotWarn)
+			{
+				s_bPluginSlotWarn = true;
+				Warning(eDLL_T::ENGINE, "[PLUGIN] disconnect client has no slot\n");
+			}
+		}
+		else
+			PluginHost_OnClientDisconnect(nSlot);
+
 		char szBuf[1024];
 		{/////////////////////////////
 			va_list vArgs;
@@ -1114,7 +1325,7 @@ void CClient::Disconnect(const Reputation_t nRepLvl, const char* szReason, ...)
 
 			va_end(vArgs);
 		}/////////////////////////////
-		CClient__Disconnect(this, nRepLvl, szBuf);
+		CClient__Disconnect(this, nRepLvl, "%s", szBuf);
 	}
 }
 
@@ -1323,6 +1534,46 @@ static bool AdminPassthroughList_Contains(const char* const pszCmdName)
 	return false;
 }
 
+static bool ClientStringCmd_VerbDenied(const char* const pszVerb)
+{
+	if (!pszVerb || !pszVerb[0])
+		return false;
+
+	return !_stricmp(pszVerb, "spawnbots")
+		|| !_stricmp(pszVerb, "sv_addbot")
+		|| !_stricmp(pszVerb, "kick")
+		|| !_stricmp(pszVerb, "kickid")
+		|| !_stricmp(pszVerb, "ban")
+		|| !_stricmp(pszVerb, "banid")
+		|| !_stricmp(pszVerb, "unban")
+		|| !_stricmp(pszVerb, "banlist_reload")
+		|| !_stricmp(pszVerb, "playlist_override_set")
+		|| !_stricmp(pszVerb, "playlist_override_clear")
+		|| !_stricmp(pszVerb, "launchplaylist")
+		|| !_stricmp(pszVerb, "fs_guardLiveMapUnmount")
+		|| !_stricmp(pszVerb, "sdk_block_cmdkeyvalues")
+		|| !_stricmp(pszVerb, "sdk_tokenize_bounds")
+		|| !_stricmp(pszVerb, "sdk_array_count_clamp")
+		|| !_stricmp(pszVerb, "sdk_ent_index_clamp")
+		|| !_stricmp(pszVerb, "sdk_lzss_decompress_bounds")
+		|| !_stricmp(pszVerb, "sdk_datablock_recv_clamp")
+		|| !_stricmp(pszVerb, "sdk_splitpacket_recv_clamp")
+		|| !_stricmp(pszVerb, "sdk_netchan_relrecv_free")
+		|| !_stricmp(pszVerb, "sdk_snap_pool_grow")
+		|| !_stricmp(pszVerb, "language")
+		|| !_stricmp(pszVerb, "bridge_akimbo")
+		|| !_stricmp(pszVerb, "bridge_akimbo_deploy_partner")
+		|| !_stricmp(pszVerb, "bridge_pose_param_ext")
+		|| !_stricmp(pszVerb, "bridge_pose_moveyaw")
+		|| !_stricmp(pszVerb, "sv_bridge_admin_elevation")
+		|| !_stricmp(pszVerb, "sv_bridge_admin_passthrough")
+		|| !_stricmp(pszVerb, "sv_showhitboxes")
+		|| !_stricmp(pszVerb, "script")
+		|| !_stricmp(pszVerb, "remap_build")
+		|| !_stricmp(pszVerb, "fs_stats_url")
+		|| PluginHost_OwnsCommandName(pszVerb);
+}
+
 //---------------------------------------------------------------------------------
 // Purpose: process string commands (kicking anyone attempting to DOS)
 // Input: *pClient - (ADJ)
@@ -1447,9 +1698,10 @@ bool CClient::VProcessStringCmd(CClient* pClient, NET_StringCmd* pMsg)
 		return true;
 	}
 
-	// Loopback client-console admin elevation. Game netchan and an authenticated
-	// RCON session must both be loopback; remote rcon.exe is a separate EXEC path.
+	// Host-proof loopback client plus an authenticated loopback RCON session.
+	// Remote rcon.exe is a separate EXEC path.
 	if (sv_bridge_admin_elevation.GetBool() && pCmd &&
+		pSlot->IsLocalHost() &&
 		NET_IsAddressLoopback(pClient_Adj->GetNetChan()->GetRemoteAddress()) &&
 		RCONServer()->IsInitialized() &&
 		RCONServer()->HasAuthenticatedLoopbackSession())
@@ -1458,7 +1710,8 @@ bool CClient::VProcessStringCmd(CClient* pClient, NET_StringCmd* pMsg)
 		if (args.Tokenize(pCmd, cmd_source_t::kCommandSrcNetClient) && args.ArgC() > 0)
 		{
 			ConCommandBase* const pElevBase = g_pCVar->FindCommandBase(args.Arg(0));
-			if (pElevBase && !AdminPassthroughList_Contains(args.Arg(0)))
+			if (pElevBase && !AdminPassthroughList_Contains(args.Arg(0))
+				&& !ClientStringCmd_VerbDenied(args.Arg(0)))
 			{
 				// give_server/noclip need UTIL_GetCommandClient; unrestricted never sets it.
 				if (!(pElevBase->IsCommand() && pElevBase->IsFlagSet(FCVAR_CHEAT)))
@@ -1485,6 +1738,19 @@ bool CClient::VProcessStringCmd(CClient* pClient, NET_StringCmd* pMsg)
 		}
 		if (verbArgs.ArgC() > 0)
 		{
+			// The host of a local session already owns the server console: its `script`
+			// runs as if typed there. Host proof plus loopback, never a remote slot.
+			if (!_stricmp(verbArgs.Arg(0), "script") && pSlot->IsLocalHost() &&
+				NET_IsAddressLoopback(pClient_Adj->GetNetChan()->GetRemoteAddress()))
+			{
+				static int s_hostScriptLog = 0;
+				if (++s_hostScriptLog <= 8)
+					Msg(eDLL_T::SERVER, "[HOST-SCRIPT] slot=%i '%s'\n", pClient_Adj->GetUserID(), pMsg->cmd);
+
+				Cmd_ExecuteUnrestricted(verbArgs.Arg(0), pMsg->cmd);
+				return true;
+			}
+
 			ConCommandBase* const pBase = g_pCVar->FindCommandBase(verbArgs.Arg(0));
 			// FCVAR_CHEAT is native sv_cheats (give_server is CHEAT|GAMEDLL|HIDDEN).
 			if (pBase && pBase->IsCommand() && pBase->IsFlagSet(FCVAR_DEVELOPMENTONLY))
@@ -1529,17 +1795,7 @@ bool CClient::VProcessStringCmd(CClient* pClient, NET_StringCmd* pMsg)
 					pszVerb, pClient_Adj->GetUserID());
 				return true;
 			}
-			if (pszVerb && (!_stricmp(pszVerb, "spawnbots")
-				|| !_stricmp(pszVerb, "playlist_override_set")
-				|| !_stricmp(pszVerb, "playlist_override_clear")
-				|| !_stricmp(pszVerb, "launchplaylist")
-				|| !_stricmp(pszVerb, "fs_guardLiveMapUnmount")
-				|| !_stricmp(pszVerb, "sdk_splitpacket_recv_clamp")
-				|| !_stricmp(pszVerb, "language")
-				|| !_stricmp(pszVerb, "bridge_akimbo")
-				|| !_stricmp(pszVerb, "bridge_akimbo_deploy_partner")
-				|| !_stricmp(pszVerb, "bridge_pose_param_ext")
-				|| !_stricmp(pszVerb, "bridge_pose_moveyaw")))
+			if (ClientStringCmd_VerbDenied(pszVerb))
 			{
 				Warning(eDLL_T::SERVER,
 					"[BRIDGE-SCMD] drop '%s' from slot=%i (cheat)\n",
@@ -1559,6 +1815,8 @@ bool CClient::VProcessStringCmd(CClient* pClient, NET_StringCmd* pMsg)
 // *pMsg - 
 // Output 
 //---------------------------------------------------------------------------------
+static constexpr int USERINFO_MAX_KEYS = 255;
+
 // Bridge-only USERINFO keys the native dump omits; reconnect can latch without them.
 static bool UserInfoKeyAlwaysAllowed(const char* const name)
 {
@@ -1579,11 +1837,14 @@ static bool UserInfoKeyAlwaysAllowed(const char* const name)
 	return false;
 }
 
+static void CClient_SetName(CClient* pClient, const char* pszName);
+
 bool CClient::VProcessSetConVar(CClient* pClient, NET_SetConVar* pMsg)
 {
 	CClient* const pAdj = AdjustShiftedThisPointer(pClient);
 	CClientExtended* const pSlot = pAdj->GetClientExtended();
 	const bool bFirstPacket = !pSlot->m_bInitialConVarsSet;
+	const bool bInitialSetOpen = pAdj->GetSignonState() < SIGNONSTATE::SIGNONSTATE_PRESPAWN;
 	bool bChanged = false;
 
 	// This loop never exceeds 255 iterations, NET_SetConVar::ReadFromBuffer(...)
@@ -1592,7 +1853,15 @@ bool CClient::VProcessSetConVar(CClient* pClient, NET_SetConVar* pMsg)
 	{
 		const NET_SetConVar::cvar_t& entry = pMsg->m_ConVars[i];
 		const char* const name = entry.name;
-		const char* const value = entry.value;
+		const char* value = entry.value;
+		char szDupName[40];
+		if (name && !V_stricmp(name, "name")
+			&& LoopbackName_Apply(pAdj, value, szDupName, sizeof(szDupName)))
+		{
+			if (CClient__SetName)
+				CClient_SetName(pAdj, szDupName);
+			value = (CClient__SetName && pAdj->GetClientName()[0]) ? pAdj->GetClientName() : szDupName;
+		}
 
 		// Discard any ConVar change request if it contains funky characters.
 		bool bFunky = false;
@@ -1615,13 +1884,22 @@ bool CClient::VProcessSetConVar(CClient* pClient, NET_SetConVar* pMsg)
 		// flagged UserInfo. This is a simple fix to exploits that send bogus
 		// data later, and catches bugs, such as new UserInfo ConVars appearing
 		// later, which shouldn't happen.
+		// The initial set may span several messages: the S30 client's does not
+		// fit in one, so new keys are taken until the client leaves the connect
+		// states, up to what one message can hold.
 		// Exception: bridge-only keys (see UserInfoKeyAlwaysAllowed) -- they
 		// never ride the S21 native dump that often wins the reconnect race.
 		KeyValues* const pExisting = pAdj->m_ConVars->FindKey(name);
-		if (pSlot->m_bInitialConVarsSet && !pExisting
+		if (pSlot->m_bInitialConVarsSet && !pExisting && !bInitialSetOpen
 			&& !UserInfoKeyAlwaysAllowed(name))
 		{
 			continue;
+		}
+		if (!pExisting)
+		{
+			if (pSlot->m_nUserInfoKeysAdded >= USERINFO_MAX_KEYS)
+				continue;
+			++pSlot->m_nUserInfoKeysAdded;
 		}
 
 		if (pExisting)
@@ -1810,6 +2088,98 @@ float CClientExtended::ConsumeMovementTimeForUserCmdProcessing(const float flTim
 	}
 }
 
+//-----------------------------------------------------------------------------
+// Purpose: cap a client name before the engine stores it. Invalid UTF-8 bytes
+// become '?', and the name stops on a code point boundary at 248 bytes after
+// the engine widens '%', '`' and '~' to a 3-byte glyph -- longer names crash
+// the kill-feed localization on clients.
+//-----------------------------------------------------------------------------
+static constexpr size_t kClientNameMaxBytes = 248;
+
+static size_t ClientName_CodePointLen(const unsigned char* const p)
+{
+	const unsigned char c = p[0];
+	size_t nLen;
+	if (c < 0x80)
+		return 1;
+	else if (c >= 0xC2 && c <= 0xDF)
+		nLen = 2;
+	else if (c >= 0xE0 && c <= 0xEF)
+		nLen = 3;
+	else if (c >= 0xF0 && c <= 0xF4)
+		nLen = 4;
+	else
+		return 0;
+
+	for (size_t i = 1; i < nLen; i++)
+	{
+		if ((p[i] & 0xC0) != 0x80)
+			return 0;
+	}
+	return nLen;
+}
+
+static void CClient_SetName(CClient* pClient, const char* pszName)
+{
+	if (!pClient || !pszName)
+	{
+		CClient__SetName(pClient, pszName);
+		return;
+	}
+
+	char szDupName[40];
+	if (LoopbackName_Apply(pClient, pszName, szDupName, sizeof(szDupName)))
+		pszName = szDupName;
+
+	char szClean[256];
+	size_t nOut = 0;
+	size_t nStoredBytes = 0;
+	bool bChanged = false;
+
+	const unsigned char* p = reinterpret_cast<const unsigned char*>(pszName);
+	for (size_t nIn = 0; *p && nIn < 1024; )
+	{
+		size_t nLen = ClientName_CodePointLen(p);
+		const bool bValid = nLen != 0;
+		if (!bValid)
+			nLen = 1;
+
+		const size_t nStored = (*p == '%' || *p == '`' || *p == '~') ? 3 : nLen;
+		if (nStoredBytes + nStored > kClientNameMaxBytes || nOut + nLen >= sizeof(szClean))
+		{
+			bChanged = true;
+			break;
+		}
+
+		if (bValid)
+			memcpy(&szClean[nOut], p, nLen);
+		else
+		{
+			szClean[nOut] = '?';
+			bChanged = true;
+		}
+
+		nOut += nLen;
+		nStoredBytes += nStored;
+		p += nLen;
+		nIn += nLen;
+	}
+	szClean[nOut] = '\0';
+
+	if (bChanged)
+	{
+		static int s_nLogged = 0;
+		if (s_nLogged < 32)
+		{
+			++s_nLogged;
+			Warning(eDLL_T::SERVER, "[CLIENT-NAME] client #%d name sanitized to '%s'\n",
+				pClient->GetUserID(), szClean);
+		}
+	}
+
+	CClient__SetName(pClient, szClean);
+}
+
 void VClient::Detour(const bool bAttach) const
 {
 	DetourSetup(&CClient__Clear, &CClient::VClear, bAttach);
@@ -1824,5 +2194,8 @@ void VClient::Detour(const bool bAttach) const
 	DetourSetup(&CClient__ProcessSetConVar, &CClient::VProcessSetConVar, bAttach);
 	DetourSetup(&CClient__ProcessVoiceData, &CClient::VProcessVoiceData, bAttach);
 	DetourSetup(&CClient__ProcessDurangoVoiceData, &CClient::VProcessDurangoVoiceData, bAttach);
+
+	if (CClient__SetName)
+		DetourSetup(&CClient__SetName, &CClient_SetName, bAttach);
 }
 #endif // CLIENT_DLL

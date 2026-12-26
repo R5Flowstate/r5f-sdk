@@ -217,11 +217,13 @@ void ChatBuilder_Broadcast(const ChatBuilderSeg_t* const pSegs, const int nCount
 	if (!g_pServer)
 		return;
 
-	SVC_ChatBuilder msg;
-	if (ChatBuilder_Build(msg, pSegs, nCount, bAdminMsg) <= 0)
-		return;
-
-	g_pServer->BroadcastMessage(&msg, true, true);
+	// The engine's broadcast skips the per-client send that carries this message to the client.
+	for (int i = 0; i < MAX_PLAYERS; i++)
+	{
+		CClient* const pClient = g_pServer->GetClient(i);
+		if (pClient && pClient->IsActive() && !pClient->IsFakeClient())
+			ChatBuilder_SendToClient(pClient, pSegs, nCount, bAdminMsg);
+	}
 }
 
 //-----------------------------------------------------------------------------

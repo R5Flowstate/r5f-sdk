@@ -24,12 +24,13 @@
 #include "vscript/languages/squirrel_re/include/squirrel.h"
 #include "vscript_server_natives.h"
 #include "engine/host_state.h"
+#include "script_error_guard.h"
 #include <cmath>
 #include <cfloat>
 #include <cstring>
 #include <intrin.h>
 
-extern CGlobalVars* gpGlobals;
+#include "game/server/game_globals.h"
 
 enum PlayerSkywardLaunchState_t
 {
@@ -44,6 +45,7 @@ static constexpr ptrdiff_t SW_OFF_FFLAGS    = 564;    // m_fFlags
 static constexpr ptrdiff_t SW_OFF_MOVETYPE  = 0x308;  // m_MoveType
 static constexpr ptrdiff_t SW_OFF_DUCKSTATE = 26096;  // m_duckState
 static constexpr ptrdiff_t SW_OFF_SLIDING   = 26565;  // m_sliding
+static constexpr ptrdiff_t SW_OFF_ABSVELOCITY = 0x3DC;  // m_vecAbsVelocity
 static constexpr int SW_FL_DUCKING = 0x2;
 static constexpr int SW_MOVETYPE_WALK = 2;
 static constexpr int SW_MOVETYPE_FLY  = 4;
@@ -97,7 +99,7 @@ static ConVar bridge_skyward_obstacle_avoidance(
 	"bridge_skyward_obstacle_avoidance", "0", FCVAR_RELEASE,
 	"Leader obstacle-avoidance steer. Unimplemented in this pass; leave 0.");
 
-static bool s_bInCallback = false;
+static thread_local bool s_bInCallback = false;
 static uint32_t s_nMoveTick = 0;
 
 using SetParentFn_t = void(__fastcall*)(void* pEnt, void* pParent, int attachment);
@@ -307,9 +309,12 @@ static void Skyward_FireCallback(const char* pszName, void* pPlayer, const bool*
 		nArgs = 2;
 	}
 
-	const ScriptStatus_t status = g_pServerScript->ExecuteFunction(
-		hFunc, args, nArgs, nullptr, nullptr);
-	if (status == SCRIPT_ERROR)
+	ScriptErrorGuard_s guard;
+	ScriptErrorGuard_Begin(guard);
+	const bool bStatusError = g_pServerScript->ExecuteFunction(
+		hFunc, args, nArgs, nullptr, nullptr) == SCRIPT_ERROR;
+	const bool bPendingCleared = ScriptErrorGuard_End(guard);
+	if (bStatusError || bPendingCleared)
 	{
 		Warning(eDLL_T::SERVER, "[SKYWARD] %s SCRIPT_ERROR\n", pszName);
 		Skyward_CancelHostShutdown(pszName, iStateBefore, iNextBefore);
@@ -387,15 +392,16 @@ static void Skyward_EndFollowersOf(void* pLeader, const bool bInterrupt)
 
 	SDKEntityHandle followers[SW_FOLLOWER_CAP];
 	int nFollowers = 0;
-	for (auto it = s_skywardMap.begin();
-		it != s_skywardMap.end() && nFollowers < SW_FOLLOWER_CAP; ++it)
+	s_skywardMap.ForEach([&](const SDKEntityHandle& h, const SkywardState& s) -> bool
 	{
-		const SkywardState& s = it->second;
+		if (nFollowers >= SW_FOLLOWER_CAP)
+			return false;
 		if (!s.m_following || s.m_state == PLAYER_SKYWARD_LAUNCH_STATE_NONE)
-			continue;
+			return true;
 		if (SDKEntityState_Resolve(s.m_hLeader, ESide::Server) == pLeader)
-			followers[nFollowers++] = it->first;
-	}
+			followers[nFollowers++] = h;
+		return true;
+	});
 
 	for (int i = 0; i < nFollowers; ++i)
 	{
@@ -440,16 +446,16 @@ static void Skyward_TickFollowers(void* pLeader)
 
 	SDKEntityHandle followers[SW_FOLLOWER_CAP];
 	int nFollowers = 0;
-	for (auto it = s_skywardMap.begin();
-		it != s_skywardMap.end() && nFollowers < SW_FOLLOWER_CAP; ++it)
+	s_skywardMap.ForEach([&](const SDKEntityHandle& h, const SkywardState& s) -> bool
 	{
-		const SkywardState& s = it->second;
+		if (nFollowers >= SW_FOLLOWER_CAP)
+			return false;
 		if (!s.m_following || s.m_state == PLAYER_SKYWARD_LAUNCH_STATE_NONE)
-			continue;
-		void* const pResolved = SDKEntityState_Resolve(s.m_hLeader, ESide::Server);
-		if (pResolved == pLeader)
-			followers[nFollowers++] = it->first;
-	}
+			return true;
+		if (SDKEntityState_Resolve(s.m_hLeader, ESide::Server) == pLeader)
+			followers[nFollowers++] = h;
+		return true;
+	});
 
 	CBaseEntity* const pLeadEnt = reinterpret_cast<CBaseEntity*>(pLeader);
 	const Vector3D& leadOrigin = pLeadEnt->Diag_AbsOrigin();
@@ -467,12 +473,14 @@ static void Skyward_TickFollowers(void* pLeader)
 			continue;
 
 		CBaseEntity* const pAllyEnt = reinterpret_cast<CBaseEntity*>(pAlly);
-		const Vector3D& allyOrigin = pAllyEnt->Diag_AbsOrigin();
+		SkywardBridge_LockFollowerMove();
+		const Vector3D allyOrigin = pAllyEnt->Diag_AbsOrigin();
 		const float dx = allyOrigin.x - leadOrigin.x;
 		const float dy = allyOrigin.y - leadOrigin.y;
 		const float dz = allyOrigin.z - leadOrigin.z;
 		if (Skyward_Len(dx, dy, dz) >= SW_DISATTACH_MIN)
 		{
+			SkywardBridge_UnlockFollowerMove();
 			Skyward_End(pAlly, true, false);
 			continue;
 		}
@@ -480,6 +488,7 @@ static void Skyward_TickFollowers(void* pLeader)
 		if (!pLeadState || pLeadState->m_state == PLAYER_SKYWARD_LAUNCH_STATE_NONE)
 		{
 			const bool bInt = pLeadState && pLeadState->m_interrupted != 0;
+			SkywardBridge_UnlockFollowerMove();
 			Skyward_End(pAlly, bInt, false);
 			continue;
 		}
@@ -519,7 +528,31 @@ static void Skyward_TickFollowers(void* pLeader)
 			dest[2] = allyOrigin.z + ddz * scale;
 		}
 		ServerNatives_SetAbsOrigin(pAllyEnt, dest);
+		SkywardBridge_UnlockFollowerMove();
 	}
+}
+
+static SRWLOCK s_skywardFollowerLock = SRWLOCK_INIT;
+static thread_local int s_nFollowerLockDepth = 0;
+
+bool SkywardBridge_IsFollowing(const void* pPlayer)
+{
+	if (!pPlayer)
+		return false;
+	const SkywardState* const pState = s_skywardMap.Find(pPlayer);
+	return pState && pState->m_following && pState->m_state != PLAYER_SKYWARD_LAUNCH_STATE_NONE;
+}
+
+void SkywardBridge_LockFollowerMove(void)
+{
+	if (s_nFollowerLockDepth++ == 0)
+		AcquireSRWLockExclusive(&s_skywardFollowerLock);
+}
+
+void SkywardBridge_UnlockFollowerMove(void)
+{
+	if (s_nFollowerLockDepth > 0 && --s_nFollowerLockDepth == 0)
+		ReleaseSRWLockExclusive(&s_skywardFollowerLock);
 }
 
 bool SkywardBridge_WireEnabled(void)
@@ -698,6 +731,13 @@ void SkywardBridge_PostTossMove(int64_t movement)
 				&& flNow >= pState->m_fastEndTime + SW_TRANSITION_TIME)
 			{
 				Skyward_End(pPlayer, false, false);
+
+				// The post-move step copies move-data velocity onto the entity, which would
+				// restore the transition climb over the dive seed End just wrote.
+				uint8_t* const pMoveData = *reinterpret_cast<uint8_t**>(movement + SW_CTX_OFF_MOVEDATA);
+				if (pMoveData)
+					memcpy(pMoveData + SW_MV_OFF_VELOCITY,
+						static_cast<const uint8_t*>(pPlayer) + SW_OFF_ABSVELOCITY, sizeof(float) * 3);
 			}
 
 			if (bChanged && s_skywardMap.Find(pPlayer)
@@ -719,6 +759,13 @@ static void* Skyward_This(HSQUIRRELVM v)
 	void* pPlayer = nullptr;
 	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)) || !pPlayer)
 		return nullptr;
+	if (!ServerScript_EntityIsPlayer(pPlayer))
+	{
+		static int s_nWarns = 0;
+		if (s_nWarns++ < 8)
+			Warning(eDLL_T::SERVER, "[SKYWARD] rejected non-player receiver\n");
+		return nullptr;
+	}
 	return pPlayer;
 }
 

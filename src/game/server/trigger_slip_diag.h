@@ -12,6 +12,10 @@
 void SlipDiag_BeforeFullWalkMove(void* ctx);
 void SlipDiag_AfterFullWalkMove(void* ctx);
 
+// Native CTriggerSlip::StartTouch. Used by the per-command sweep so a fast pass
+// fills the player's slip list before it leaves the volume.
+void TriggerSlip_StartTouchNow(void* pTrigger, void* pPlayer);
+
 ///////////////////////////////////////////////////////////////////////////////
 class VTriggerSlipDiag : public IDetour
 {

@@ -28,6 +28,45 @@ static const char s_WrongPwMessage[] = "Admin password incorrect.\n";
 static const char s_AuthMessage[]    = "Authentication successful.\n";
 static const char s_BannedMessage[]  = "Go away.\n";
 
+// Every frame consumes a sequence number, so a frame the socket refuses must
+// still go out before any later one; past this backlog whole log lines are
+// dropped before they are serialized.
+static constexpr size_t RCON_SEND_PENDING_MAX = 4 * 1024 * 1024;
+static constexpr size_t RCON_HELD_LOG_MAX = 4096;
+
+//-----------------------------------------------------------------------------
+// Purpose: send a frame, queueing whatever the socket does not take so later
+// frames cannot overtake it. Caller holds the accepted-sockets lock.
+//-----------------------------------------------------------------------------
+static bool RCON_SendOrQueue(ConnectedNetConsoleData_s& data, const byte* pBuf, const u32 nLen)
+{
+	u32 nSent = 0;
+
+	if (data.sendPendingOfs == data.sendPending.size())
+	{
+		const int ret = ::send(data.socket, reinterpret_cast<const char*>(pBuf), static_cast<int>(nLen), MSG_NOSIGNAL);
+
+		if (ret == SOCKET_ERROR)
+		{
+			if (WSAGetLastError() != WSAEWOULDBLOCK)
+				return false;
+		}
+		else
+			nSent = static_cast<u32>(ret);
+
+		if (nSent == nLen)
+			return true;
+	}
+
+	data.sendPending.insert(data.sendPending.end(), pBuf + nSent, pBuf + nLen);
+	return true;
+}
+
+static size_t RCON_PendingBytes(const ConnectedNetConsoleData_s& data)
+{
+	return data.sendPending.size() - data.sendPendingOfs;
+}
+
 //-----------------------------------------------------------------------------
 // Purpose: SHA-512 digest of password into hashOut
 // Output: true on success
@@ -221,6 +260,12 @@ void CRConServer::Shutdown(void)
 //-----------------------------------------------------------------------------
 void CRConServer::Reboot(void)
 {
+	if (m_bInFrameWalk)
+	{
+		m_bPendingReboot = true;
+		return;
+	}
+
 	if (RCONServer()->IsInitialized())
 	{
 		Msg(eDLL_T::SERVER, "Rebooting RCON server...\n");
@@ -409,6 +454,7 @@ void CRConServer::RunFrame(void)
 				continue;
 			}
 
+			FlushPending(data);
 			Recv(data, (u32)rcon_maxframesize.GetInt());
 		}
 
@@ -432,18 +478,37 @@ void CRConServer::RunFrame(void)
 				m_vecDeferredDisconnects[j + 1] = v;
 			}
 		}
+		const bool bClosedDeferred = m_vecDeferredDisconnects.Count() > 0;
 		for (int i = m_vecDeferredDisconnects.Count() - 1; i >= 0; i--)
 			m_Socket.CloseAcceptedSocket(m_vecDeferredDisconnects[i]);
 
 		m_vecDeferredDisconnects.RemoveAll();
 
-		// Shutdown purges the accepted-socket vector; run it only after the
-		// loop above is done with its references and indices.
+		if (bClosedDeferred)
+		{
+			int nAuth = 0;
+			const int nLeft = m_Socket.GetAcceptedSocketCount();
+			for (int i = 0; i < nLeft; ++i)
+			{
+				if (m_Socket.GetAcceptedSocketData(i).authorized)
+					++nAuth;
+			}
+			m_nAuthConnections = nAuth;
+		}
+
+		// Shutdown and reboot purge the accepted-socket vector; run them only
+		// after the loop above is done with its references and indices.
 		if (m_bPendingShutdown)
 		{
 			m_bPendingShutdown = false;
 			Warning(eDLL_T::SERVER, "Banned list overflowed, please use a whitelist address; remote server access shutting down...\n");
 			Shutdown();
+		}
+
+		if (m_bPendingReboot)
+		{
+			m_bPendingReboot = false;
+			Reboot();
 		}
 	}
 }
@@ -485,12 +550,183 @@ bool CRConServer::SendEncoded(const char* pResponseMsg, const size_t nResponseMs
 			continue;
 		}
 
-		if (!Send(data.socket, vecMsg.data(), (u32)vecMsg.size()))
+		if (!RCON_SendOrQueue(data, vecMsg.data(), (u32)vecMsg.size()))
 			bSuccess = false;
 	}
 
 	m_Socket.UnlockAcceptedSockets();
 	return bSuccess;
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: true when this server was spawned by the launcher or a client and
+// keeps its console lines until that host's console subscribes
+//-----------------------------------------------------------------------------
+bool CRConServer::HoldsConsoleLog(void) const
+{
+	static int s_nHold = -1;
+	if (s_nHold < 0)
+	{
+		char szFrom[8] = {};
+		GetEnvironmentVariableA("FROM_R5F_LAUNCHER", szFrom, sizeof(szFrom));
+		s_nHold = (V_strcmp(szFrom, "1") == 0) ? 1 : 0;
+	}
+	return s_nHold == 1;
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: whether console output below console level is still wanted
+//-----------------------------------------------------------------------------
+bool CRConServer::WantsConsoleLog(void) const
+{
+	return HoldsConsoleLog() || ShouldSend(netcon::response_e::SERVERDATA_RESPONSE_CONSOLE_LOG);
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: send a console line to every log subscriber, or hold it for the
+// first one. No logging in here: callers hold the log mutex.
+//-----------------------------------------------------------------------------
+void CRConServer::SendConsoleLog(const char* pszText, const size_t nTextLen, const char* pszUpTime, const size_t nUpTimeLen,
+	const int nContext, const int nLogType)
+{
+	const bool bHold = HoldsConsoleLog();
+	if (!bHold && !sv_rcon_sendlogs.GetBool())
+		return;
+
+	m_Socket.LockAcceptedSockets();
+
+	int nTaken = 0;
+	if (m_bInitialized && sv_rcon_sendlogs.GetBool())
+	{
+		const int nCount = m_Socket.GetAcceptedSocketCount();
+		for (int i = nCount - 1; i >= 0; i--)
+		{
+			ConnectedNetConsoleData_s& data = m_Socket.GetAcceptedSocketData(i);
+
+			if (!data.authorized || data.inputOnly)
+				continue;
+
+			++nTaken;
+
+			if (RCON_PendingBytes(data) >= RCON_SEND_PENDING_MAX)
+			{
+				++data.droppedLogLines;
+				continue;
+			}
+
+			vector<byte> vecMsg;
+			if (Serialize(data, vecMsg, pszText, nTextLen, pszUpTime, nUpTimeLen,
+				netcon::response_e::SERVERDATA_RESPONSE_CONSOLE_LOG, nContext, nLogType))
+			{
+				RCON_SendOrQueue(data, vecMsg.data(), u32(vecMsg.size()));
+			}
+		}
+	}
+
+	if (!nTaken && bHold)
+	{
+		if (m_HeldLogs.size() >= RCON_HELD_LOG_MAX)
+		{
+			m_HeldLogs.pop_front();
+			++m_nHeldDropped;
+		}
+
+		HeldLog_s& held = m_HeldLogs.emplace_back();
+		held.text.assign(pszText, nTextLen);
+		held.upTime.assign(pszUpTime, nUpTimeLen);
+		held.context = nContext;
+		held.logType = nLogType;
+	}
+
+	m_Socket.UnlockAcceptedSockets();
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: push out what a socket would not take earlier, then report lines
+// dropped while it was full
+//-----------------------------------------------------------------------------
+void CRConServer::FlushPending(ConnectedNetConsoleData_s& data) const
+{
+	m_Socket.LockAcceptedSockets();
+
+	while (data.sendPendingOfs < data.sendPending.size())
+	{
+		const int ret = ::send(data.socket, reinterpret_cast<const char*>(data.sendPending.data() + data.sendPendingOfs),
+			static_cast<int>(data.sendPending.size() - data.sendPendingOfs), MSG_NOSIGNAL);
+		if (ret <= 0)
+			break;
+
+		data.sendPendingOfs += static_cast<size_t>(ret);
+	}
+
+	if (data.sendPendingOfs == data.sendPending.size() && data.sendPendingOfs)
+	{
+		data.sendPendingOfs = 0;
+		if (data.sendPending.capacity() > 256 * 1024)
+			vector<byte>().swap(data.sendPending);
+		else
+			data.sendPending.clear();
+	}
+
+	if (data.droppedLogLines && data.authorized && RCON_PendingBytes(data) < RCON_SEND_PENDING_MAX / 2)
+	{
+		char szNote[96];
+		const int nLen = V_snprintf(szNote, sizeof(szNote), "[RCON] %u console lines dropped while this console was not reading\n", data.droppedLogLines);
+
+		vector<byte> vecMsg;
+		if (nLen > 0 && Serialize(data, vecMsg, szNote, size_t(nLen), "", 0,
+			netcon::response_e::SERVERDATA_RESPONSE_CONSOLE_LOG, int(eDLL_T::SERVER), int(LogType_t::LOG_WARNING)))
+		{
+			RCON_SendOrQueue(data, vecMsg.data(), u32(vecMsg.size()));
+			data.droppedLogLines = 0;
+		}
+	}
+
+	m_Socket.UnlockAcceptedSockets();
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: hand the held console lines to a socket that just subscribed
+//-----------------------------------------------------------------------------
+void CRConServer::ReplayHeldLogs(ConnectedNetConsoleData_s& data)
+{
+	// Subscribe under the lock so no live line can overtake the held ones.
+	m_Socket.LockAcceptedSockets();
+	data.inputOnly = false;
+
+	if (m_nHeldDropped)
+	{
+		char szNote[96];
+		const int nLen = V_snprintf(szNote, sizeof(szNote), "[RCON] %u earlier console lines were not kept\n", m_nHeldDropped);
+
+		vector<byte> vecMsg;
+		if (nLen > 0 && Serialize(data, vecMsg, szNote, size_t(nLen), "", 0,
+			netcon::response_e::SERVERDATA_RESPONSE_CONSOLE_LOG, int(eDLL_T::SERVER), int(LogType_t::LOG_WARNING)))
+		{
+			RCON_SendOrQueue(data, vecMsg.data(), u32(vecMsg.size()));
+		}
+	}
+
+	for (const HeldLog_s& held : m_HeldLogs)
+	{
+		if (RCON_PendingBytes(data) >= RCON_SEND_PENDING_MAX)
+		{
+			++data.droppedLogLines;
+			continue;
+		}
+
+		vector<byte> vecMsg;
+		if (Serialize(data, vecMsg, held.text.c_str(), held.text.length(), held.upTime.c_str(), held.upTime.length(),
+			netcon::response_e::SERVERDATA_RESPONSE_CONSOLE_LOG, held.context, held.logType))
+		{
+			RCON_SendOrQueue(data, vecMsg.data(), u32(vecMsg.size()));
+		}
+	}
+
+	m_HeldLogs.clear();
+	m_nHeldDropped = 0;
+
+	m_Socket.UnlockAcceptedSockets();
 }
 
 //-----------------------------------------------------------------------------
@@ -517,7 +753,7 @@ bool CRConServer::SendEncoded(ConnectedNetConsoleData_s& data,
 	vector<byte> vecMsg;
 	const bool bSentOk = Serialize(data, vecMsg, pResponseMsg, nResponseMsgLen, pResponseVal, nResponseValLen,
 		responseType, nMessageId, nMessageType)
-		&& Send(data.socket, vecMsg.data(), u32(vecMsg.size()));
+		&& RCON_SendOrQueue(data, vecMsg.data(), u32(vecMsg.size()));
 
 	m_Socket.UnlockAcceptedSockets();
 
@@ -710,13 +946,17 @@ bool CRConServer::ProcessMessage(ConnectedNetConsoleData_s& data, const u32 nMax
 				// request value "0" means the netconsole is input only.
 				const bool bWantLog = atoi(request.requestval().c_str()) != NULL;
 
-				data.inputOnly = !bWantLog;
 				if (bWantLog && !sv_rcon_sendlogs.GetBool())
 				{
 					// Toggle it on since there's at least 1 netconsole that
 					// wants to receive logs.
 					sv_rcon_sendlogs.SetValue(bWantLog);
 				}
+
+				if (bWantLog)
+					ReplayHeldLogs(data);
+				else
+					data.inputOnly = true;
 			}
 			break;
 		}
@@ -828,6 +1068,11 @@ bool CRConServer::CheckForBan(ConnectedNetConsoleData_s& data)
 	}
 
 	return false;
+}
+
+void CRConServer::DropAcceptedSockets(void)
+{
+	CloseAllSockets();
 }
 
 //-----------------------------------------------------------------------------

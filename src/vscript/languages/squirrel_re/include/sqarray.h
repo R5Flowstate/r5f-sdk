@@ -26,5 +26,9 @@ public:
 
 	SQObjectPtrVec _values;
 };
+#if defined(CLIENT_DLL)
+// S21 array len()/top() read the element pointer at +0x38 and the count at +0x40.
+static_assert(offsetof(SQArray, _values) == 0x30);
+#endif // CLIENT_DLL
 
 #endif //_SQARRAY_H_

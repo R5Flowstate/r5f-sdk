@@ -103,6 +103,10 @@ ImGuiStyle_t ImGuiConfig::InitStyle() const
     {
         selected = ImGuiStyle_t::OG;
     }
+    else if (strcmp(CommandLine()->ParmValue("-imgui_theme", ""), "blue") == 0)
+    {
+        selected = ImGuiStyle_t::BLUE;
+    }
     else
     {
         selected = ImGuiStyle_t::DEFAULT;

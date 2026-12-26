@@ -8,28 +8,30 @@
 
 struct SQSharedState;
 
+// S21 layout: the weak reference comes before the count, and the object is 0x18
+// bytes (the engine's GetWeakRef reads +0x08 and zeroes a new weakref's +0x10).
 struct SQRefCounted
 {
-	SQRefCounted() { _uiRef = 0; _weakref = NULL; _context = NULL; _extraData = NULL; }
+	SQRefCounted() { _weakref = NULL; _uiRef = 0; _context = 0; }
 
 	virtual ~SQRefCounted();
 	virtual void Release() = 0;
 
 	//SQWeakRef* GetWeakRef(SQObjectType type);
 
-	SQUnsignedInteger _uiRef;
 	SQObject* _weakref; // this is not an sqobject!
-
-	// VM context index into s_perVmScriptMemUsage (SQWeakRef::Release).
-	SQInteger _context;
-	void* _extraData; // unknown
+	SQUnsignedInteger _uiRef;
+	// VM context, copied into a new weak reference.
+	unsigned char _context;
 };
+static_assert(sizeof(SQRefCounted) == 0x18);
 
 struct SQWeakRef : SQRefCounted
 {
 	void Release();
 	SQObject _obj;
 };
+static_assert(offsetof(SQWeakRef, _obj) == 0x18);
 
 #define _realval(o) (sq_type((o)) != OT_WEAKREF?(SQObject)o:_weakref(o)->_obj)
 
@@ -197,6 +199,8 @@ struct SQCollectable : public SQRefCounted {
 	//static void AddToChain(SQCollectable** chain, SQCollectable* c);
 	//static void RemoveFromChain(SQCollectable** chain, SQCollectable* c);
 };
+
+static_assert(offsetof(SQCollectable, _next) == 0x18);
 
 #define CHAINABLE_OBJ SQCollectable
 

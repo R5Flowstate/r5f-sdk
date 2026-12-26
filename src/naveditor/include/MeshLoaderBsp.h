@@ -38,10 +38,28 @@ public:
 	static void setPropModelDir(const std::string& dir);
 	static const std::string& getPropModelDir();
 
-	/// Emit a prop's full detail collision instead of just the coarse hull that
-	/// encases it. Off by default: the envelope is what obstructs an agent, and
-	/// it is ~50x cheaper.
-	static void setPropDetail(bool detail);
+	/// Which of a model's collision headers a prop contributes.
+	enum PropHeaders
+	{
+		PROP_HEADERS_ALL,
+		PROP_HEADERS_FIRST,
+		PROP_HEADERS_LAST
+	};
+	static void setPropHeaders(PropHeaders headers);
+
+	/// Props are rasterised per tile, not merged into the soup.
+	static bool hasPropInstances();
+	/// World-space triangles of every prop touching the XY rect, 9 floats each. Thread safe.
+	static void collectPropTriangles(float minX, float minY, float maxX, float maxY, std::vector<float>& out);
+	/// Spawn entity origins from the map's `_spawn.ent`, 3 floats each.
+	static const std::vector<float>& getSpawnSeeds();
+	/// Zipline start and end origins from the map's `_script.ent`, 6 floats each.
+	static const std::vector<float>& getZiplines();
+	/// Does the segment hit any prop's collision? Thread safe.
+	static bool raycastProps(const float* src, const float* dst);
+
+	/// Skip collision an NPC cannot stand on, by the map's contents masks. On by default.
+	static void setContentsFilter(bool filter);
 
 	const rdVec3D* getVerts() const { return m_verts.data(); }
 	const rdVec3D* getNormals() const { return m_normals.data(); }

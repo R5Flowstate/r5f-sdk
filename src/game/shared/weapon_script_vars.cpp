@@ -130,6 +130,7 @@ static SQRESULT Script_SetScriptInt1(HSQUIRRELVM v)
 	}
 
 	GetWeaponVars(v, pWeapon).scriptInt1 = intVal;
+	MarkEntityEdictDirty(pWeapon);
 	SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 }
 
@@ -158,6 +159,7 @@ static SQRESULT Script_SetScriptTime1(HSQUIRRELVM v)
 	sq_getfloat(v, 2, &value);
 
 	GetWeaponVars(v, pWeapon).scriptTime1 = static_cast<float>(value);
+	MarkEntityEdictDirty(pWeapon);
 	SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 }
 
@@ -170,6 +172,30 @@ static SQRESULT Script_GetScriptTime1(HSQUIRRELVM v)
 
 	sq_pushfloat(v, GetWeaponVars(v, pWeapon).scriptTime1);
 	SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+}
+
+static bool WeaponScriptVars_IsWeapon(void* pWeapon)
+{
+	return pWeapon && DTExtend_EntityHasSendTable(pWeapon, "DT_WeaponX");
+}
+
+static bool WeaponScriptVars_IsPlayer(void* pPlayer)
+{
+	return pPlayer && DTExtend_EntityHasSendTable(pPlayer, "DT_Player");
+}
+
+static void WeaponScriptVars_WarnNotWeapon(void)
+{
+	static int s_nWarns = 0;
+	if (s_nWarns++ < 8)
+		Warning(eDLL_T::SERVER, "[WeaponScriptVars] entity is not a weapon\n");
+}
+
+static void WeaponScriptVars_WarnNotPlayer(void)
+{
+	static int s_nWarns = 0;
+	if (s_nWarns++ < 8)
+		Warning(eDLL_T::SERVER, "[WeaponScriptVars] entity is not a player\n");
 }
 
 // IsWeaponX: answered from the entity SendTable hierarchy so one binding serves every caller.
@@ -236,8 +262,13 @@ static SQRESULT Script_IsWeaponOffhandMelee(HSQUIRRELVM v)
 {
 	void* pWeapon = nullptr;
 
-	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pWeapon)))
+	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pWeapon)) || !pWeapon)
 		return SQ_ERROR;
+	if (!WeaponScriptVars_IsWeapon(pWeapon))
+	{
+		WeaponScriptVars_WarnNotWeapon();
+		return SQ_ERROR;
+	}
 
 	const bool result = reinterpret_cast<CWeaponX*>(pWeapon)->IsWeaponOffhandMelee();
 
@@ -253,6 +284,18 @@ float WeaponScriptVars_GetScriptFloat0(void* pWeapon)
 		return pSrv->scriptFloat0;
 	WeaponExtScriptVars* p = s_weaponScriptVarsClient.Find(pWeapon);
 	return p ? p->scriptFloat0 : 0.0f;
+}
+
+int WeaponScriptVars_GetServerScriptInt1(void* pWeapon)
+{
+	const WeaponExtScriptVars* const p = pWeapon ? s_weaponScriptVarsServer.Find(pWeapon) : nullptr;
+	return p ? p->scriptInt1 : 0;
+}
+
+float WeaponScriptVars_GetServerScriptTime1(void* pWeapon)
+{
+	const WeaponExtScriptVars* const p = pWeapon ? s_weaponScriptVarsServer.Find(pWeapon) : nullptr;
+	return p ? p->scriptTime1 : 0.0f;
 }
 
 void WeaponScriptVars_SetScriptFloat0(void* pWeapon, float value)
@@ -271,6 +314,11 @@ static SQRESULT Script_WeaponHolster(HSQUIRRELVM v)
 	void* pWeapon = nullptr;
 	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pWeapon)) || !pWeapon)
 		SCRIPT_CHECK_AND_RETURN(v, SQ_ERROR);
+	if (!WeaponScriptVars_IsWeapon(pWeapon))
+	{
+		WeaponScriptVars_WarnNotWeapon();
+		SCRIPT_CHECK_AND_RETURN(v, SQ_ERROR);
+	}
 
 	if (!v_WeaponX_HolsterInternal)
 	{
@@ -290,6 +338,11 @@ static SQRESULT Script_WeaponFastHolster(HSQUIRRELVM v)
 	void* pWeapon = nullptr;
 	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pWeapon)) || !pWeapon)
 		SCRIPT_CHECK_AND_RETURN(v, SQ_ERROR);
+	if (!WeaponScriptVars_IsWeapon(pWeapon))
+	{
+		WeaponScriptVars_WarnNotWeapon();
+		SCRIPT_CHECK_AND_RETURN(v, SQ_ERROR);
+	}
 
 	SQFloat fastHolsterScale = -1.0f;
 	sq_getfloat(v, 2, &fastHolsterScale); // optional; dedi native has no such param, ignored
@@ -1336,16 +1389,51 @@ public:
 	using CBaseEntity::m_entIndex;
 };
 
+// Parsed userinfo per client; the userinfo lookup is the expensive part of a sync.
+struct LaserSightUserInfo_s
+{
+	const void* m_pOwner; // a new player in the slot re-reads at once
+	int  m_nPacked;
+	int  m_nCustomized;
+	bool m_bHasColor;
+	bool m_bHasCustomized;
+	bool m_bRead;
+};
+
+static constexpr int LASER_MAX_CLIENTS = 2048;
+static LaserSightUserInfo_s s_laserUserInfo[LASER_MAX_CLIENTS] = {};
+
+static void LaserSightColor_ReadUserInfo(LaserSightUserInfo_s& info, int clientIndex)
+{
+	const char* colorStr = g_pEngineServer->GetClientConVarValue(clientIndex, "laserSightColor");
+	info.m_bHasColor = colorStr && colorStr[0];
+	info.m_nPacked = info.m_bHasColor ? static_cast<int>(strtol(colorStr, nullptr, 10)) : 0;
+
+	const char* customizedStr = g_pEngineServer->GetClientConVarValue(clientIndex, "laserSightColorCustomized");
+	info.m_bHasCustomized = customizedStr && customizedStr[0];
+	info.m_nCustomized = info.m_bHasCustomized ? atoi(customizedStr) : 0;
+	info.m_bRead = true;
+}
+
 // laserSightColor is an int packed RGB decimal string, not "R G B" text.
 // Think re-asserts both fields every tick; the one-shot native alone goes stale.
-static bool LaserSightColor_SyncFromUserInfo(void* pPlayer, int clientIndex)
+static bool LaserSightColor_SyncFromUserInfo(void* pPlayer, int clientIndex, const bool bReadUserInfo)
 {
 	bool changed = false;
 
-	const char* colorStr = g_pEngineServer->GetClientConVarValue(clientIndex, "laserSightColor");
-	if (colorStr && colorStr[0])
+	LaserSightUserInfo_s fresh{};
+	LaserSightUserInfo_s* pInfo = &fresh;
+	if (clientIndex >= 0 && clientIndex < LASER_MAX_CLIENTS)
+		pInfo = &s_laserUserInfo[clientIndex];
+	if (bReadUserInfo || !pInfo->m_bRead || pInfo->m_pOwner != pPlayer)
 	{
-		const int packed = static_cast<int>(strtol(colorStr, nullptr, 10));
+		LaserSightColor_ReadUserInfo(*pInfo, clientIndex);
+		pInfo->m_pOwner = pPlayer;
+	}
+
+	if (pInfo->m_bHasColor)
+	{
+		const int packed = pInfo->m_nPacked;
 		const float rgb[3] = {
 			static_cast<float>(packed & 0xFF),
 			static_cast<float>((packed >> 8) & 0xFF),
@@ -1364,10 +1452,9 @@ static bool LaserSightColor_SyncFromUserInfo(void* pPlayer, int clientIndex)
 		}
 	}
 
-	const char* customizedStr = g_pEngineServer->GetClientConVarValue(clientIndex, "laserSightColorCustomized");
-	if (customizedStr && customizedStr[0])
+	if (pInfo->m_bHasCustomized)
 	{
-		const int customized = atoi(customizedStr);
+		const int customized = pInfo->m_nCustomized;
 		if (PlayerExtend_GetI32(pPlayer, offsetof(PlayerExtendWire, m_laserSightColorCustomized)) != customized)
 		{
 			PlayerExtend_SetI32(pPlayer, offsetof(PlayerExtendWire, m_laserSightColorCustomized), customized);
@@ -1387,7 +1474,7 @@ static SQRESULT Script_UpdateLaserSightColor(HSQUIRRELVM v)
 	const int clientIndex = static_cast<Script_LaserSight_ServerFieldAccess*>(
 		reinterpret_cast<CBaseEntity*>(pPlayer))->m_entIndex;
 
-	if (LaserSightColor_SyncFromUserInfo(pPlayer, clientIndex))
+	if (LaserSightColor_SyncFromUserInfo(pPlayer, clientIndex, true))
 		MarkEntityEdictDirty(pPlayer);
 
 	SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
@@ -1417,7 +1504,7 @@ void WeaponScriptVars_RegisterLaserSightOverride(ScriptClassDescriptor_t* player
 }
 
 // Per-tick userinfo sync into DT_Player; the one-shot native is not enough.
-static uint8_t s_laserSyncPhase[2048] = {};
+static uint8_t s_laserSyncPhase[LASER_MAX_CLIENTS] = {};
 
 void LaserSightColorBridge_Think(void* pPlayer)
 {
@@ -1427,10 +1514,14 @@ void LaserSightColorBridge_Think(void* pPlayer)
 	const int clientIndex = static_cast<Script_LaserSight_ServerFieldAccess*>(
 		reinterpret_cast<CBaseEntity*>(pPlayer))->m_entIndex;
 
-	if (clientIndex >= 0 && clientIndex < 2048)
+	// Fields are re-asserted every 4th call; userinfo is re-read every 32nd.
+	bool bReadUserInfo = true;
+	if (clientIndex >= 0 && clientIndex < LASER_MAX_CLIENTS)
 	{
-		if ((s_laserSyncPhase[clientIndex]++ & 3) != 0)
+		const uint8_t nPhase = s_laserSyncPhase[clientIndex]++;
+		if ((nPhase & 3) != 0)
 			return;
+		bReadUserInfo = (nPhase & 31) == 0;
 	}
 
 	const bool bDiag = bridge_laser_diag.GetBool();
@@ -1446,7 +1537,7 @@ void LaserSightColorBridge_Think(void* pPlayer)
 		}
 	}
 
-	if (LaserSightColor_SyncFromUserInfo(pPlayer, clientIndex))
+	if (LaserSightColor_SyncFromUserInfo(pPlayer, clientIndex, bReadUserInfo))
 	{
 		MarkEntityEdictDirty(pPlayer);
 
@@ -1490,7 +1581,7 @@ static constexpr uintptr_t s_selectedOffhandsBase = 5910;
 // Resolve without touching the VM stack. 0..5 read the engine EHandle array; 6/7 use the SDK shadow.
 static void* OffhandOverride_ResolveOffhandEntityServer(void* pPlayer, int slot, HSQUIRRELVM v)
 {
-	if (!pPlayer || slot < 0 || slot > kOffhandSlotExtLast)
+	if (!WeaponScriptVars_IsPlayer(pPlayer) || slot < 0 || slot > kOffhandSlotExtLast)
 		return nullptr;
 
 	if (OffhandSlotsExt_IsExtendedSlot(slot))
@@ -1550,6 +1641,12 @@ static SQRESULT Script_GetOffhandWeapon_Override(HSQUIRRELVM v)
 		sq_pushnull(v);
 		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 	}
+	if (!WeaponScriptVars_IsPlayer(pPlayer))
+	{
+		WeaponScriptVars_WarnNotPlayer();
+		sq_pushnull(v);
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	}
 
 	void* pWeapon = OffhandSlotsExt_GetEntity(pPlayer, static_cast<int>(slot), v);
 	OffhandOverride_PushEntityOrNull(v, pWeapon);
@@ -1559,7 +1656,7 @@ static SQRESULT Script_GetOffhandWeapon_Override(HSQUIRRELVM v)
 // Give/Take writes player+0x16B4[slot]; input reads WeaponInventory+0x2C. Mirror after native Give/Take.
 static void* OffhandInv_GetWeaponInventoryPtr(void* pPlayer)
 {
-	if (!pPlayer)
+	if (!WeaponScriptVars_IsPlayer(pPlayer))
 		return nullptr;
 
 	// Virtual call through the player's own vtable at +2648 (331st 8-byte
@@ -1574,7 +1671,7 @@ static void* OffhandInv_GetWeaponInventoryPtr(void* pPlayer)
 
 static void OffhandInv_MirrorArraySlot(void* pPlayer, int slot)
 {
-	if (!pPlayer || slot < 0 || slot >= 6)
+	if (!WeaponScriptVars_IsPlayer(pPlayer) || slot < 0 || slot >= 6)
 		return;
 
 	void* const pInventory = OffhandInv_GetWeaponInventoryPtr(pPlayer);
@@ -1635,6 +1732,11 @@ static SQRESULT Script_GiveOffhandWeapon_Override(HSQUIRRELVM v)
 
 			void* pDiagPlayer = nullptr;
 			v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pDiagPlayer));
+			if (pDiagPlayer && !WeaponScriptVars_IsPlayer(pDiagPlayer))
+			{
+				WeaponScriptVars_WarnNotPlayer();
+				pDiagPlayer = nullptr;
+			}
 			uint32_t slotBefore = pDiagPlayer
 				? *reinterpret_cast<uint32_t*>(
 					reinterpret_cast<uintptr_t>(pDiagPlayer) + 4 * slot + 0x16B4)
@@ -1660,6 +1762,11 @@ static SQRESULT Script_GiveOffhandWeapon_Override(HSQUIRRELVM v)
 	void* pPlayer = nullptr;
 	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)) || !pPlayer)
 		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	if (!WeaponScriptVars_IsPlayer(pPlayer))
+	{
+		WeaponScriptVars_WarnNotPlayer();
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	}
 
 	const SQChar* pszName = nullptr;
 	if (SQ_FAILED(sq_getstring(v, 2, &pszName)) || !pszName)
@@ -1718,6 +1825,11 @@ static SQRESULT Script_TakeOffhandWeapon_Override(HSQUIRRELVM v)
 		{
 			void* pDiagPlayer = nullptr;
 			v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pDiagPlayer));
+			if (pDiagPlayer && !WeaponScriptVars_IsPlayer(pDiagPlayer))
+			{
+				WeaponScriptVars_WarnNotPlayer();
+				pDiagPlayer = nullptr;
+			}
 
 			const SQRESULT r = v_Script_TakeOffhandWeapon_Server(v);
 
@@ -1733,6 +1845,11 @@ static SQRESULT Script_TakeOffhandWeapon_Override(HSQUIRRELVM v)
 	void* pPlayer = nullptr;
 	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)) || !pPlayer)
 		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	if (!WeaponScriptVars_IsPlayer(pPlayer))
+	{
+		WeaponScriptVars_WarnNotPlayer();
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	}
 
 	OffhandSlotsExt_Take(pPlayer, static_cast<int>(slot), v);
 	SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
@@ -1744,6 +1861,11 @@ static SQRESULT Script_CancelOffhandWeapon(HSQUIRRELVM v)
 	void* pPlayer = nullptr;
 	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)) || !pPlayer)
 		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	if (!WeaponScriptVars_IsPlayer(pPlayer))
+	{
+		WeaponScriptVars_WarnNotPlayer();
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	}
 
 	SQInteger offhandIndex = 0;
 	sq_getinteger(v, 2, &offhandIndex);
@@ -1799,6 +1921,12 @@ static SQRESULT Script_GetSelectedOffhand(HSQUIRRELVM v)
 		sq_pushnull(v);
 		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 	}
+	if (!WeaponScriptVars_IsPlayer(pPlayer))
+	{
+		WeaponScriptVars_WarnNotPlayer();
+		sq_pushnull(v);
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	}
 
 	SQInteger activeSlot = 0;
 	sq_getinteger(v, 2, &activeSlot);
@@ -1844,6 +1972,11 @@ static SQRESULT Script_GetOffhandWeapons_Override(HSQUIRRELVM v)
 	void* pPlayer = nullptr;
 	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)) || !pPlayer)
 		pPlayer = nullptr;
+	else if (!WeaponScriptVars_IsPlayer(pPlayer))
+	{
+		WeaponScriptVars_WarnNotPlayer();
+		pPlayer = nullptr;
+	}
 
 	// Always return an array (empty on failure) -- never null.
 	sq_newarray(v, 0);
@@ -1877,6 +2010,12 @@ static SQRESULT Script_GetOffhandActiveSlot(HSQUIRRELVM v)
 	void* pWeapon = nullptr;
 	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pWeapon)) || !pWeapon)
 	{
+		sq_pushinteger(v, 0);
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	}
+	if (!WeaponScriptVars_IsWeapon(pWeapon))
+	{
+		WeaponScriptVars_WarnNotWeapon();
 		sq_pushinteger(v, 0);
 		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 	}
@@ -1918,6 +2057,12 @@ static SQRESULT Script_GetInternalModBitField(HSQUIRRELVM v)
 	void* pWeapon = nullptr;
 	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pWeapon)) || !pWeapon)
 	{
+		sq_pushinteger(v, 0);
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	}
+	if (!WeaponScriptVars_IsWeapon(pWeapon))
+	{
+		WeaponScriptVars_WarnNotWeapon();
 		sq_pushinteger(v, 0);
 		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 	}
@@ -2093,9 +2238,11 @@ struct InfiniteAmmoSlot
 	volatile uint64_t handleKey; // 0 = free; packed SDKEntityHandle otherwise
 	volatile int       state;
 };
-static InfiniteAmmoSlot s_infiniteAmmoSlots[512];
-static LONG s_infiniteAmmoCursor = 0;
-// Claimed-slot count published before the key so a reader cannot see 0 while a key is already live.
+// One slot per entity index (low 16 bits of the handle); the full handle in
+// the slot tells a reused index apart.
+static constexpr uint32_t INFINITEAMMO_SLOTS = 0x10000;
+static InfiniteAmmoSlot s_infiniteAmmoSlots[INFINITEAMMO_SLOTS];
+// Set once any slot is claimed, so levels without infinite ammo skip the read.
 static volatile LONG s_infiniteAmmoUsed = 0;
 
 // Sidecar key is the packed handle. INVALID_EHANDLE_INDEX maps to 0 (free-slot sentinel).
@@ -2104,57 +2251,36 @@ static inline uint64_t InfiniteAmmo_PackHandle(const SDKEntityHandle& h)
 	return h.IsValid() ? static_cast<uint64_t>(h.Raw()) : 0;
 }
 
-// Linear scan, 512 entries. Cold path on set; the value proxy read (called
-// from a transmit-job worker thread) scans too -- acceptable, weapons with a
-// non-NONE state are few.
+// Lock-free; the value proxy reads this from transmit-job worker threads.
 static InfiniteAmmoSlot* InfiniteAmmo_FindSlot(uint64_t key)
 {
 	if (!key || !s_infiniteAmmoUsed)
 		return nullptr;
-	for (InfiniteAmmoSlot& slot : s_infiniteAmmoSlots)
-	{
-		if (slot.handleKey == key)
-			return &slot;
-	}
-	return nullptr;
+	InfiniteAmmoSlot& slot = s_infiniteAmmoSlots[key & (INFINITEAMMO_SLOTS - 1)];
+	return slot.handleKey == key ? &slot : nullptr;
 }
 
-// Set/update path -- game thread only. Claims a free slot, or round-robin
-// evicts, if this key has no existing slot.
+// Set/update path -- game thread only. A new key takes over its index's slot.
 static void InfiniteAmmo_SetState(uint64_t key, int state)
 {
 	if (!key)
 		return;
 
-	if (InfiniteAmmoSlot* existing = InfiniteAmmo_FindSlot(key))
+	InfiniteAmmoSlot& slot = s_infiniteAmmoSlots[key & (INFINITEAMMO_SLOTS - 1)];
+	if (slot.handleKey == key)
 	{
-		existing->state = state;
+		slot.state = state;
 		return;
 	}
 
-	InfiniteAmmoSlot* freeSlot = nullptr;
-	for (InfiniteAmmoSlot& slot : s_infiniteAmmoSlots)
-	{
-		if (slot.handleKey == 0)
-		{
-			freeSlot = &slot;
-			break;
-		}
-	}
-	if (freeSlot)
-		InterlockedIncrement(&s_infiniteAmmoUsed);
-	else
-	{
-		const LONG idx = (InterlockedIncrement(&s_infiniteAmmoCursor) - 1) & 511;
-		freeSlot = &s_infiniteAmmoSlots[idx];
-	}
+	InterlockedExchange(&s_infiniteAmmoUsed, 1);
 
-	// Retire the evicted key BEFORE touching state, then write state BEFORE
+	// Retire the old key BEFORE touching state, then write state BEFORE
 	// publishing the new key: a concurrent reader can only ever observe a
 	// free slot or a fully-consistent (key, state) pair.
-	freeSlot->handleKey = 0;
-	freeSlot->state = state;
-	freeSlot->handleKey = key;
+	slot.handleKey = 0;
+	slot.state = state;
+	slot.handleKey = key;
 }
 
 static int InfiniteAmmo_GetState(uint64_t key)

@@ -16,6 +16,7 @@
 #include "energize.h"
 #include "game/shared/sdk_entity_state.h"
 #include "game/shared/dt_extend.h"
+#include "script_error_guard.h"
 #include "game/shared/activity.h"
 #include "game/shared/weapstate_s3_to_s21.h"
 
@@ -25,13 +26,15 @@
 #include "game/server/bridge_cmd_chain.h"
 #include "game/shared/usercmd.h"
 #include "game/shared/edict_dirty.h"
+#include "game/server/weapon_shot_count.h"
 
 #include <unordered_map>
 #include <string>
-#include <fstream>
+#include <sstream>
 #include "public/tier1/sdk_parse.h"
+#include "pluginsystem/modsystem.h"
 
-extern CGlobalVars* gpGlobals;
+#include "game/server/game_globals.h"
 
 // Runtime gate for the FSM driver. Accessor natives stay registered either
 // way (harmless reads default to NONE/0) -- this only gates Think.
@@ -64,7 +67,9 @@ static constexpr int WEAPON_CLASSNAME_OFFSET = 0x15B0;
 
 static inline const char* GetWeaponClassNameRaw(void* pWeapon)
 {
-	return pWeapon ? (const char*)((uintptr_t)pWeapon + WEAPON_CLASSNAME_OFFSET) : "";
+	if (!pWeapon || !DTExtend_EntityHasSendTable(pWeapon, "DT_WeaponX"))
+		return "";
+	return reinterpret_cast<const char*>(reinterpret_cast<uintptr_t>(pWeapon) + WEAPON_CLASSNAME_OFFSET);
 }
 
 // Per-class config parsed once from the weapon txt.
@@ -116,8 +121,7 @@ struct EnergizeInstanceState
 	bool chargePoseLossReported = false;
 	bool holsterReported = false;
 
-	// Bonus natives: IsWeaponActivelyFiring / NeedsRechambering (sling-weapon gates).
-	bool isActivelyFiringStub = false;
+	// Bonus native: NeedsRechambering (sling-weapon gate).
 	bool needsRechamberingStub = false;
 };
 
@@ -420,7 +424,7 @@ static constexpr size_t MAX_ENERGIZE_CONFIGS = 64;
 static uint64_t EnergizeConfigHash(const char* s)
 {
 	uint64_t h = 14695981039346656037ull;
-	for (; *s; ++s)
+	for (int n = 0; n < 64 && *s; ++n, ++s)
 		h = (h ^ static_cast<unsigned char>(*s)) * 1099511628211ull;
 	return h;
 }
@@ -441,22 +445,11 @@ static EnergizeWeaponConfig LoadEnergizeConfigFromFile(const std::string& weapon
 		return config;
 	}
 
-	const char* searchPaths[] = {
-		"platform/scripts/weapons/"
-	};
-
-	std::ifstream file;
-	for (const char* basePath : searchPaths)
-	{
-		std::string path = std::string(basePath) + weaponClassName + ".txt";
-		file.open(path);
-		if (file.is_open())
-			break;
-	}
-
-	if (!file.is_open())
+	std::string fileText;
+	if (!ModSystem_ReadWeaponFile(weaponClassName.c_str(), fileText))
 		return config;
 
+	std::istringstream file(fileText);
 	std::string line;
 	while (std::getline(file, line))
 	{
@@ -497,7 +490,6 @@ static EnergizeWeaponConfig LoadEnergizeConfigFromFile(const std::string& weapon
 			config.cbEnergizedEnd = value;
 	}
 
-	file.close();
 
 	if (config.hasEnergized)
 	{
@@ -525,7 +517,18 @@ static const EnergizeWeaponConfig& GetEnergizeConfig(const char* weaponClassName
 		return s_empty;
 	}
 
-	const uint64_t hash = EnergizeConfigHash(weaponClassName);
+	char szName[65];
+	int n = 0;
+	for (; n < 64 && weaponClassName[n]; ++n)
+		szName[n] = weaponClassName[n];
+	szName[n] = '\0';
+	if (!szName[0])
+	{
+		static EnergizeWeaponConfig s_empty;
+		return s_empty;
+	}
+
+	const uint64_t hash = EnergizeConfigHash(szName);
 	auto it = s_configCache.find(hash);
 	if (it != s_configCache.end())
 		return it->second;
@@ -536,7 +539,7 @@ static const EnergizeWeaponConfig& GetEnergizeConfig(const char* weaponClassName
 		return s_empty;
 	}
 
-	EnergizeWeaponConfig config = LoadEnergizeConfigFromFile(weaponClassName);
+	EnergizeWeaponConfig config = LoadEnergizeConfigFromFile(szName);
 	auto result = s_configCache.emplace(hash, config);
 	return result.first->second;
 }
@@ -590,7 +593,12 @@ static bool InvokeGlobalClosure(const std::string& closureName, ScriptVariant_t*
 		return false;
 	}
 
-	g_pServerScript->ExecuteFunction(hFunc, args, nArgs, pReturn, nullptr);
+	ScriptErrorGuard_s guard;
+	ScriptErrorGuard_Begin(guard);
+	const bool bStatusError = g_pServerScript->ExecuteFunction(hFunc, args, nArgs, pReturn, nullptr) == SCRIPT_ERROR;
+	const bool bPendingCleared = ScriptErrorGuard_End(guard);
+	if (bStatusError || bPendingCleared)
+		Warning(eDLL_T::SERVER, "[Energize] closure '%s' SCRIPT_ERROR\n", closureName.c_str());
 	return true;
 }
 
@@ -738,23 +746,13 @@ static SQRESULT Script_IsEnergizeWeapon(HSQUIRRELVM v)
 	SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 }
 
-// Bundled bonus: honest stubs, see EnergizeInstanceState comment.
 static SQRESULT Script_IsWeaponActivelyFiring(HSQUIRRELVM v)
 {
 	void* pWeapon = nullptr;
 	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pWeapon)))
 		return SQ_ERROR;
 
-	static bool s_warnedOnce = false;
-	if (!s_warnedOnce)
-	{
-		s_warnedOnce = true;
-		Warning(eDLL_T::SERVER,
-			"[Energize] IsWeaponActivelyFiring STUB invoked (always false) -- "
-			"real firing-state signal not wired, see energize.cpp\n");
-	}
-
-	sq_pushbool(v, GetInstanceState(v, pWeapon).isActivelyFiringStub);
+	sq_pushbool(v, WeaponShotCount_IsActivelyFiring(pWeapon));
 	SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 }
 

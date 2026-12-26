@@ -378,6 +378,34 @@ unsigned int CLZSS::SafeUncompress( unsigned char *pInput, unsigned char *pOutpu
 	return totalBytes;
 }
 
+// Last block a bit reader copied out of the wire, and its length. A sender only
+// marks a block compressed when it shrank, so the copy is always shorter than
+// the uncompressed size it is decoded into.
+static thread_local const unsigned char *s_pExtractedBlock = nullptr;
+static thread_local unsigned int         s_nExtractedLength = 0;
+
+void LZSS_NoteExtractedBlock( const void *pBlock, unsigned int unLength )
+{
+	if ( !pBlock || !unLength )
+		return;
+
+	s_pExtractedBlock = static_cast<const unsigned char *>( pBlock );
+	s_nExtractedLength = unLength;
+}
+
+// Returns the published length once: the block is decoded immediately after it
+// is read, so a later buffer landing on the same address must not inherit it.
+unsigned int LZSS_ExactExtractedBlock( const unsigned char *pInput )
+{
+	if ( !pInput || pInput != s_pExtractedBlock )
+		return 0;
+
+	const unsigned int unLength = s_nExtractedLength;
+	s_pExtractedBlock = nullptr;
+	s_nExtractedLength = 0;
+	return unLength;
+}
+
 unsigned int LZSS_BoundInputBytes( const unsigned char *pInput, unsigned int unBufSize )
 {
 	if ( !pInput || !unBufSize )
@@ -393,6 +421,10 @@ unsigned int LZSS_BoundInputBytes( const unsigned char *pInput, unsigned int unB
 	if ( pInput < pBase || pInput >= pRegionEnd )
 		return 0;
 
+	// A well-formed stream consumes one input byte per literal and two per
+	// back-reference, plus one flag byte per eight tokens: ceil(out + out/8)
+	// input bytes is the most it can legitimately read, so this bound can never
+	// truncate a valid block.
 	const size_t nRegion = static_cast<size_t>( pRegionEnd - pInput );
 	const unsigned int nProto = sizeof( lzss_header_t ) + unBufSize + ( unBufSize / 8 ) + 16;
 	if ( nRegion == 0 )

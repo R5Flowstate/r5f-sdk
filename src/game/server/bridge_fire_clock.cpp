@@ -5,7 +5,12 @@
 //
 //=============================================================================//
 #include "core/stdafx.h"
+#include "engine/server/server_bench.h"
+#include "game/server/parallel_movement.h"
 #include "bridge_fire_clock.h"
+#include "weapon_regen.h"
+#include "weapon_shot_count.h"
+#include "pred_watch.h"
 
 
 
@@ -122,7 +127,19 @@ static void FireClock_LogSample(const uint32_t nCmd, const float flCt,
 		++s_nWindowClamped;
 }
 
+static __int64 __fastcall ItemPostFrame_Body(__int64 a1);
+
 static __int64 __fastcall Hook_ItemPostFrame(__int64 a1)
+{
+	const CBenchScope bench(BENCH_WEAPON);
+	// Lag compensation rewinds other players across this frame's traces.
+	ParallelMove_FireEnter();
+	const __int64 nRet = ItemPostFrame_Body(a1);
+	ParallelMove_FireLeave();
+	return nRet;
+}
+
+static __int64 __fastcall ItemPostFrame_Body(__int64 a1)
 {
 	float* pLatestPred = nullptr;
 	float saved = 0.0f;
@@ -131,6 +148,17 @@ static __int64 __fastcall Hook_ItemPostFrame(__int64 a1)
 
 	const bool bFeatureOn = bridge_fire_clock_from_cmd.GetBool();
 
+	// The probes need the command whether or not the fire clock is on.
+	WeaponShotCountProbe_t probe{};
+	if (s_pCurrentPlayerSlot && *s_pCurrentPlayerSlot)
+	{
+		const __int64 cmd = *reinterpret_cast<__int64*>(static_cast<__int64>(*s_pCurrentPlayerSlot) + PLAYER_OFF_CURRENTCOMMAND);
+		if (cmd)
+		{
+			probe.nCmd = *reinterpret_cast<uint32_t*>(cmd + CMD_OFF_COMMANDNUMBER);
+			probe.flCmdTime = *reinterpret_cast<float*>(cmd + CMD_OFF_COMMAND_TIME);
+		}
+	}
 	if (bFeatureOn && s_ppGlobals && *s_ppGlobals)
 	{
 		pLatestPred = reinterpret_cast<float*>(
@@ -193,6 +221,7 @@ static __int64 __fastcall Hook_ItemPostFrame(__int64 a1)
 				fireClock = flTb + flDelta;
 				bOverride = true;
 				saved = flTb;
+				probe.bClamped = bClamped;
 
 				FireClock_LogSample(nCmd, flCt, flTb, flRawDelta, bClamped);
 			}
@@ -202,7 +231,12 @@ static __int64 __fastcall Hook_ItemPostFrame(__int64 a1)
 	if (bOverride && pLatestPred)
 		*pLatestPred = fireClock;
 
+	WeaponShotCountFrame_t shotFrame;
+	WeaponShotCount_BeginPlayerFrame(reinterpret_cast<void*>(a1), shotFrame);
 	const __int64 r = v_ItemPostFrame(a1);
+	WeaponShotCount_EndPlayerFrame(reinterpret_cast<void*>(a1), shotFrame, probe);
+	PredWatch_OnPlayerCommand(reinterpret_cast<void*>(a1), shotFrame.pWeapon, WEAPON_SHOT_COUNT_MAX_HANDS, probe.nCmd, probe.flCmdTime);
+	WeaponRegen_TickExtendedOffhands(reinterpret_cast<void*>(a1));
 
 	// Always restore -- weapon window must not leak a modified global.
 	if (bOverride && pLatestPred)

@@ -126,6 +126,31 @@ static bool s_bInitialized = false;
 // If the VM is recreated (map change), the pointer changes and we know
 // all stored SQObjects are stale -- skip them instead of crashing.
 static HSQUIRRELVM s_pClientVM_WhenRegistered = nullptr;
+
+// sq_addref is a no-op on this build, so a stored closure has no reference of
+// its own. A root-table slot gives it one that lives as long as the VM.
+static constexpr int SNDC_MAX_CALLBACKS_PER_VM = 4096;
+static uint32_t s_nPinKey = 0;
+
+static bool NetVar_PinCallback(HSQUIRRELVM v, const SQObject& obj)
+{
+	char szKey[40];
+	snprintf(szKey, sizeof(szKey), "__sndc_cb_%u", s_nPinKey++);
+	sq_pushroottable(v);
+	sq_pushstring(v, szKey, -1);
+	sq_pushobject(v, obj);
+	const bool bOk = SQ_SUCCEEDED(sq_newslot(v, -3));
+	sq_pop(v, 1);
+	return bOk;
+}
+
+static int NetVar_CallbackCount(CUtlMap<uint32_t, CUtlVector<NetVarCallback_t>*>* pCallbacks)
+{
+	int nTotal = 0;
+	for (unsigned short i = pCallbacks->FirstInorder(); i != pCallbacks->InvalidIndex(); i = pCallbacks->NextInorder(i))
+		nTotal += pCallbacks->Element(i)->Count();
+	return nTotal;
+}
 static HSQUIRRELVM s_pUIVM_WhenRegistered = nullptr;
 
 //------------------------------------------------------------------------------
@@ -215,7 +240,11 @@ static SQRESULT RegisterCallback_Internal(HSQUIRRELVM v, ScriptNetVarType_e type
 	cb.type = type;
 	cb.callback = callbackObj;
 
-	sq_addref(v, &cb.callback);
+	if (NetVar_CallbackCount(pCallbacks) >= SNDC_MAX_CALLBACKS_PER_VM || !NetVar_PinCallback(v, cb.callback))
+	{
+		v_SQVM_ScriptError("Net var callback limit reached");
+		SCRIPT_CHECK_AND_RETURN(v, SQ_ERROR);
+	}
 	pCallbacks->Element(idx)->AddToTail(cb);
 
 	// Remember which VM these callbacks belong to

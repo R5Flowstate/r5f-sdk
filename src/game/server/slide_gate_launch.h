@@ -1,9 +1,9 @@
 //=============================================================================//
 //
-// Purpose: Nitro Gate launch for the dedicated server. A gate contact sets the
-// player's horizontal velocity along their travel direction and begins a real
-// slide through the movement code, so the slide state, the slide jump and the
-// stand/jump-out rules are the native ones.
+// Purpose: Nitro Gate launch for the dedicated server. The gate is a predicted
+// trigger (TT_SLIDE_GATE); the touching player's movement pass sets horizontal
+// velocity along their travel at the trigger's launch power and begins a real
+// slide, on the same command the client predicts it.
 //
 //=============================================================================//
 #ifndef SLIDE_GATE_LAUNCH_H
@@ -13,10 +13,23 @@
 
 struct ScriptClassDescriptor_t;
 
+constexpr int TRIGGER_TYPE_SLIDE_GATE = 0x40;
+
 void SlideGateLaunch_RegisterScriptFunctions(ScriptClassDescriptor_t* playerStruct);
 
-// CGameMovement::FullWalkMove entry: consumes a pending launch for the mover.
-void SlideGateLaunch_BeginFullWalkMove(void* ctx);
+// The S21 scripts' launch natives and the movement pass that applies their request.
+void SlideGateLaunchS21_RegisterScriptFunctions(ScriptClassDescriptor_t* playerStruct);
+void SlideGateLaunchS21_BeginFullWalkMove(void* ctx);
+
+void SlideGateLaunch_TryBeginSlide(void* ctx, const float* pGroundNormal);
+bool SlideGateLaunch_TraceEnabled(void);
+
+// Launch pass for one touched slide gate trigger; ctx is the movement context
+// (+8 player, +16 move data). False when debounced or there is no travel direction.
+bool SlideGateLaunch_Launch(void* pCtx, void* pPlayer, const void* pTrigger);
+
+// Default-on, capped [SLIDEGATE] skip line for a touched gate that did not launch.
+void SlideGateLaunch_LogSkip(const void* pPlayer, const char* pszReason);
 
 ///////////////////////////////////////////////////////////////////////////////
 class VSlideGateLaunch : public IDetour

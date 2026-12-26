@@ -14,6 +14,9 @@
 #include "mathlib/vector.h"
 
 #include "pingcmd.h"
+#include "game/shared/r1/smartammo.h"
+
+#define MAX_ACTIVE_WEAPONS 2
 
 //-------------------------------------------------------------------------------------
 // Console variables
@@ -73,7 +76,7 @@ public:
 	bool fixangles;
 	bool setlastcycleslot;
 	char pad_0x0034[5];
-	char unkData[144];
+	SmartAmmo_UnlagData smartAmmoUnlag[MAX_ACTIVE_WEAPONS];
 
 	// Zipline vars (see [r5apex_ds+8A6573] for read).
 	bool placedZiplineStation;
@@ -108,6 +111,7 @@ public:
 #pragma pack(pop)
 
 static_assert(sizeof(CUserCmd) == 0x1DC);
+static_assert(offsetof(CUserCmd, smartAmmoUnlag) == 0x48);
 
 // The client-side input version of the UserCmd class
 class CUserCmdExtended : public CUserCmd

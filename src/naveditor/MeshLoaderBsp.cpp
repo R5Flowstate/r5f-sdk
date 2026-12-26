@@ -18,6 +18,8 @@
 
 #include "NavEditor/Include/MeshLoaderBsp.h"
 
+#include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
@@ -81,7 +83,7 @@ static const unsigned int kHullVertSize = 6;
 static const unsigned int kHullPlaneSize = 3;
 
 // Bundle leaf (child type 3): count N, N descriptor DWORDs, then N payloads.
-// Descriptor: bits 0-7 contents-mask index (ignored), 8-15 leaf type, 16-31 size in DWORDs.
+// Descriptor: bits 0-7 contents-mask index, 8-15 leaf type, 16-31 size in DWORDs.
 // Payload cursor advances for every entry -- never conditional on filter/type/decode.
 static const unsigned int kBundleDescLeafTypeShift = 8;
 static const unsigned int kBundleDescLeafTypeMask = 0xFF;
@@ -210,16 +212,456 @@ static const unsigned int kPropIndexMask = 0xFFFFFF;
 static const size_t kStudioBvhOffsetField = 0xD6;
 static const size_t kStudioHeaderMinSize = 0xE0;
 
+// Dedicated-server models are v54: an 'IDST' head and a plain int32 offset.
+static const int kStudioIdMagic = 0x54534449;
+static const int kStudioVersionDedi = 54;
+static const size_t kStudioDediBvhOffsetField = 0x214;
+
 static const size_t kCollModelSize = 16;
 static const size_t kCollHeaderSizeV8 = 32;
 static const size_t kCollHeaderSizeV121 = 40;
 
+// A surface an NPC cannot collide with, or a NOCLIMB map shell, is not navigable.
+static const unsigned int kContentsNpcSolid = 0x202400B;
+static const unsigned int kContentsNoClimb = 0x100000;
+static const unsigned int kLumpContentsMasks = 0x0010;
+
 static std::string s_propModelDir;
-static bool s_propDetail = false;
+static rcMeshLoaderBsp::PropHeaders s_propHeaders = rcMeshLoaderBsp::PROP_HEADERS_FIRST;
+
+// Props stay instanced: a large map's placed collision does not fit in one soup.
+struct PropInstance
+{
+	float m[9];
+	float origin[3];
+	float scale;
+	float boundsMin[3];
+	float boundsMax[3];
+	int model;
+};
+struct PropBvhNode
+{
+	float boundsMin[3];
+	float boundsMax[3];
+	int first;   // Leaf: first triangle. Interior: second child; the first child follows this node.
+	int count;   // Triangles in a leaf, 0 for an interior node.
+};
+struct PropModelTris
+{
+	std::vector<float> tris;
+	std::vector<PropBvhNode> bvh;
+	float boundsMin[3];
+	float boundsMax[3];
+};
+static const int kPropBvhLeafTris = 8;
+static const float kPropGridCell = 4096.0f;
+static std::vector<float> s_spawnSeeds;
+static std::vector<float> s_ziplines;
+static std::vector<PropModelTris> s_propModels;
+static std::vector<PropInstance> s_propInstances;
+static std::unordered_map<int64_t, std::vector<int> > s_propGrid;
+
+static int64_t propGridKey(const int gx, const int gy)
+{
+	return (static_cast<int64_t>(gy) << 32) | static_cast<uint32_t>(gx);
+}
+static bool s_contentsFilter = true;
 
 void rcMeshLoaderBsp::setPropModelDir(const std::string& dir) { s_propModelDir = dir; }
 const std::string& rcMeshLoaderBsp::getPropModelDir() { return s_propModelDir; }
-void rcMeshLoaderBsp::setPropDetail(bool detail) { s_propDetail = detail; }
+void rcMeshLoaderBsp::setPropHeaders(PropHeaders headers) { s_propHeaders = headers; }
+
+// Reorders the model's triangles so each node owns one contiguous run.
+static int buildPropBvh(PropModelTris& model, std::vector<int>& order, const int first, const int count)
+{
+	const int nodeIndex = static_cast<int>(model.bvh.size());
+	model.bvh.emplace_back();
+
+	PropBvhNode node;
+	for (int a = 0; a < 3; ++a)
+	{
+		node.boundsMin[a] = FLT_MAX;
+		node.boundsMax[a] = -FLT_MAX;
+	}
+	for (int i = first; i < first + count; ++i)
+	{
+		const float* tri = &model.tris[order[i] * 9];
+		for (int v = 0; v < 3; ++v)
+		{
+			for (int a = 0; a < 3; ++a)
+			{
+				node.boundsMin[a] = rdMin(node.boundsMin[a], tri[v * 3 + a]);
+				node.boundsMax[a] = rdMax(node.boundsMax[a], tri[v * 3 + a]);
+			}
+		}
+	}
+
+	if (count <= kPropBvhLeafTris)
+	{
+		node.first = first;
+		node.count = count;
+		model.bvh[nodeIndex] = node;
+		return nodeIndex;
+	}
+
+	int axis = 0;
+	for (int a = 1; a < 3; ++a)
+	{
+		if (node.boundsMax[a] - node.boundsMin[a] > node.boundsMax[axis] - node.boundsMin[axis])
+			axis = a;
+	}
+	const int mid = first + count / 2;
+	std::nth_element(order.begin() + first, order.begin() + mid, order.begin() + first + count,
+		[&](const int a, const int b)
+		{
+			const float* ta = &model.tris[a * 9];
+			const float* tb = &model.tris[b * 9];
+			return ta[axis] + ta[axis + 3] + ta[axis + 6] < tb[axis] + tb[axis + 3] + tb[axis + 6];
+		});
+
+	buildPropBvh(model, order, first, mid - first);
+	node.first = buildPropBvh(model, order, mid, first + count - mid);
+	node.count = 0;
+	model.bvh[nodeIndex] = node;
+	return nodeIndex;
+}
+
+static void finishPropModel(PropModelTris& model)
+{
+	const int triCount = static_cast<int>(model.tris.size() / 9);
+	if (triCount == 0)
+		return;
+	std::vector<int> order(triCount);
+	for (int i = 0; i < triCount; ++i)
+		order[i] = i;
+	buildPropBvh(model, order, 0, triCount);
+
+	std::vector<float> sorted(model.tris.size());
+	for (int i = 0; i < triCount; ++i)
+		memcpy(&sorted[i * 9], &model.tris[order[i] * 9], sizeof(float) * 9);
+	model.tris.swap(sorted);
+}
+
+static bool segmentHitsBox(const float* src, const float* delta, const float* bmin, const float* bmax)
+{
+	float tmin = 0.0f;
+	float tmax = 1.0f;
+	for (int a = 0; a < 3; ++a)
+	{
+		if (fabsf(delta[a]) < 1e-6f)
+		{
+			if (src[a] < bmin[a] || src[a] > bmax[a])
+				return false;
+			continue;
+		}
+		const float ood = 1.0f / delta[a];
+		float t1 = (bmin[a] - src[a]) * ood;
+		float t2 = (bmax[a] - src[a]) * ood;
+		if (t1 > t2)
+		{
+			const float swap = t1;
+			t1 = t2;
+			t2 = swap;
+		}
+		tmin = rdMax(tmin, t1);
+		tmax = rdMin(tmax, t2);
+		if (tmin > tmax)
+			return false;
+	}
+	return true;
+}
+
+static bool segmentHitsTri(const float* src, const float* delta, const float* tri)
+{
+	const float e1[3] = { tri[3] - tri[0], tri[4] - tri[1], tri[5] - tri[2] };
+	const float e2[3] = { tri[6] - tri[0], tri[7] - tri[1], tri[8] - tri[2] };
+	const float p[3] = {
+		delta[1] * e2[2] - delta[2] * e2[1],
+		delta[2] * e2[0] - delta[0] * e2[2],
+		delta[0] * e2[1] - delta[1] * e2[0]
+	};
+	const float det = e1[0] * p[0] + e1[1] * p[1] + e1[2] * p[2];
+	if (fabsf(det) < 1e-8f)
+		return false;
+	const float inv = 1.0f / det;
+	const float t[3] = { src[0] - tri[0], src[1] - tri[1], src[2] - tri[2] };
+	const float u = (t[0] * p[0] + t[1] * p[1] + t[2] * p[2]) * inv;
+	if (u < 0.0f || u > 1.0f)
+		return false;
+	const float q[3] = {
+		t[1] * e1[2] - t[2] * e1[1],
+		t[2] * e1[0] - t[0] * e1[2],
+		t[0] * e1[1] - t[1] * e1[0]
+	};
+	const float v = (delta[0] * q[0] + delta[1] * q[1] + delta[2] * q[2]) * inv;
+	if (v < 0.0f || u + v > 1.0f)
+		return false;
+	const float hit = (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]) * inv;
+	return hit >= 0.0f && hit <= 1.0f;
+}
+
+bool rcMeshLoaderBsp::raycastProps(const float* src, const float* dst)
+{
+	if (s_propInstances.empty())
+		return false;
+
+	const float delta[3] = { dst[0] - src[0], dst[1] - src[1], dst[2] - src[2] };
+	const int gx0 = static_cast<int>(floorf(rdMin(src[0], dst[0]) / kPropGridCell));
+	const int gx1 = static_cast<int>(floorf(rdMax(src[0], dst[0]) / kPropGridCell));
+	const int gy0 = static_cast<int>(floorf(rdMin(src[1], dst[1]) / kPropGridCell));
+	const int gy1 = static_cast<int>(floorf(rdMax(src[1], dst[1]) / kPropGridCell));
+
+	for (int gy = gy0; gy <= gy1; ++gy)
+	{
+		for (int gx = gx0; gx <= gx1; ++gx)
+		{
+			const auto cell = s_propGrid.find(propGridKey(gx, gy));
+			if (cell == s_propGrid.end())
+				continue;
+
+			for (const int index : cell->second)
+			{
+				const PropInstance& prop = s_propInstances[index];
+				if (!segmentHitsBox(src, delta, prop.boundsMin, prop.boundsMax))
+					continue;
+
+				// m is a pure rotation, so its transpose inverts it.
+				const float rel[3] = { src[0] - prop.origin[0], src[1] - prop.origin[1], src[2] - prop.origin[2] };
+				const float invScale = 1.0f / prop.scale;
+				float localSrc[3];
+				float localDelta[3];
+				for (int a = 0; a < 3; ++a)
+				{
+					localSrc[a] = (prop.m[a] * rel[0] + prop.m[a + 3] * rel[1] + prop.m[a + 6] * rel[2]) * invScale;
+					localDelta[a] = (prop.m[a] * delta[0] + prop.m[a + 3] * delta[1] + prop.m[a + 6] * delta[2]) * invScale;
+				}
+
+				const PropModelTris& model = s_propModels[prop.model];
+				int stack[64];
+				int top = 0;
+				stack[top++] = 0;
+				while (top > 0)
+				{
+					const int nodeIndex = stack[--top];
+					const PropBvhNode& node = model.bvh[nodeIndex];
+					if (!segmentHitsBox(localSrc, localDelta, node.boundsMin, node.boundsMax))
+						continue;
+					if (node.count > 0)
+					{
+						for (int t = node.first; t < node.first + node.count; ++t)
+						{
+							if (segmentHitsTri(localSrc, localDelta, &model.tris[t * 9]))
+								return true;
+						}
+						continue;
+					}
+					stack[top++] = node.first;
+					stack[top++] = nodeIndex + 1;
+				}
+			}
+		}
+	}
+	return false;
+}
+
+bool rcMeshLoaderBsp::hasPropInstances() { return !s_propInstances.empty(); }
+const std::vector<float>& rcMeshLoaderBsp::getSpawnSeeds() { return s_spawnSeeds; }
+const std::vector<float>& rcMeshLoaderBsp::getZiplines() { return s_ziplines; }
+
+// A zipline start names its other end through link_to_guid_0 -> link_guid.
+static void loadZiplines(const std::string& bspPath)
+{
+	s_ziplines.clear();
+	const size_t ext = bspPath.rfind(".bsp");
+	if (ext == std::string::npos)
+		return;
+	const std::string path = bspPath.substr(0, ext) + "_script.ent";
+	FILE* fp = fopen(path.c_str(), "rb");
+	if (!fp)
+		return;
+
+	struct Node
+	{
+		float origin[3];
+		std::string guid;
+		std::string linkTo;
+	};
+	std::vector<Node> nodes;
+	std::unordered_map<std::string, size_t> byGuid;
+
+	Node current;
+	bool isZipline = false;
+	bool hasOrigin = false;
+	char line[4096];
+	while (fgets(line, sizeof(line), fp))
+	{
+		char key[128];
+		char value[2048];
+		if (line[0] == '{')
+		{
+			current = Node();
+			isZipline = false;
+			hasOrigin = false;
+		}
+		else if (line[0] == '}')
+		{
+			if (isZipline && hasOrigin)
+			{
+				if (!current.guid.empty())
+					byGuid[current.guid] = nodes.size();
+				nodes.push_back(current);
+			}
+		}
+		else if (sscanf(line, " \"%127[^\"]\" \"%2047[^\"]\"", key, value) == 2)
+		{
+			if (strcmp(key, "classname") == 0)
+				isZipline = strcmp(value, "zipline") == 0 || strcmp(value, "zipline_end") == 0;
+			else if (strcmp(key, "origin") == 0)
+				hasOrigin = sscanf(value, "%f %f %f", &current.origin[0], &current.origin[1], &current.origin[2]) == 3 &&
+					isfinite(current.origin[0]) && isfinite(current.origin[1]) && isfinite(current.origin[2]);
+			else if (strcmp(key, "link_guid") == 0)
+				current.guid = value;
+			else if (strcmp(key, "link_to_guid_0") == 0)
+				current.linkTo = value;
+		}
+	}
+	fclose(fp);
+
+	for (const Node& node : nodes)
+	{
+		if (node.linkTo.empty())
+			continue;
+		const auto it = byGuid.find(node.linkTo);
+		if (it == byGuid.end())
+			continue;
+		s_ziplines.insert(s_ziplines.end(), node.origin, node.origin + 3);
+		const float* end = nodes[it->second].origin;
+		s_ziplines.insert(s_ziplines.end(), end, end + 3);
+	}
+	printf("rcMeshLoaderBsp: %zu zipline(s) from %zu entities in '%s'\n", s_ziplines.size() / 6, nodes.size(), path.c_str());
+}
+
+// The map's spawn entities mark where players stand, so they name the play space.
+static void loadSpawnSeeds(const std::string& bspPath)
+{
+	s_spawnSeeds.clear();
+	const size_t ext = bspPath.rfind(".bsp");
+	if (ext == std::string::npos)
+		return;
+	const std::string path = bspPath.substr(0, ext) + "_spawn.ent";
+	FILE* fp = fopen(path.c_str(), "rb");
+	if (!fp)
+	{
+		printf("rcMeshLoaderBsp: WARNING no spawn entities at '%s'\n", path.c_str());
+		return;
+	}
+
+	char line[512];
+	while (fgets(line, sizeof(line), fp))
+	{
+		float origin[3];
+		if (sscanf(line, " \"origin\" \"%f %f %f\"", &origin[0], &origin[1], &origin[2]) == 3 &&
+			isfinite(origin[0]) && isfinite(origin[1]) && isfinite(origin[2]))
+		{
+			s_spawnSeeds.insert(s_spawnSeeds.end(), origin, origin + 3);
+		}
+	}
+	fclose(fp);
+	printf("rcMeshLoaderBsp: %zu spawn seed(s) from '%s'\n", s_spawnSeeds.size() / 3, path.c_str());
+}
+
+// Survival-only variants ship no spawns. Their doors sit on the floor of the play space.
+static void loadDoorSeeds(const std::string& bspPath)
+{
+	const size_t ext = bspPath.rfind(".bsp");
+	if (ext == std::string::npos)
+		return;
+	const std::string path = bspPath.substr(0, ext) + "_script.ent";
+	FILE* fp = fopen(path.c_str(), "rb");
+	if (!fp)
+		return;
+
+	float origin[3];
+	bool isDoor = false;
+	bool hasOrigin = false;
+	char line[4096];
+	while (fgets(line, sizeof(line), fp))
+	{
+		char key[128];
+		char value[2048];
+		if (line[0] == '{')
+		{
+			isDoor = false;
+			hasOrigin = false;
+		}
+		else if (line[0] == '}')
+		{
+			if (isDoor && hasOrigin)
+				s_spawnSeeds.insert(s_spawnSeeds.end(), origin, origin + 3);
+		}
+		else if (sscanf(line, " \"%127[^\"]\" \"%2047[^\"]\"", key, value) == 2)
+		{
+			if (strcmp(key, "classname") == 0)
+				isDoor = strcmp(value, "prop_door") == 0;
+			else if (strcmp(key, "origin") == 0)
+				hasOrigin = sscanf(value, "%f %f %f", &origin[0], &origin[1], &origin[2]) == 3 &&
+					isfinite(origin[0]) && isfinite(origin[1]) && isfinite(origin[2]);
+		}
+	}
+	fclose(fp);
+	printf("rcMeshLoaderBsp: %zu door seed(s) from '%s'\n", s_spawnSeeds.size() / 3, path.c_str());
+}
+
+void rcMeshLoaderBsp::collectPropTriangles(const float minX, const float minY, const float maxX, const float maxY,
+	std::vector<float>& out)
+{
+	out.clear();
+	std::vector<int> candidates;
+	const int gx0 = static_cast<int>(floorf(minX / kPropGridCell));
+	const int gx1 = static_cast<int>(floorf(maxX / kPropGridCell));
+	const int gy0 = static_cast<int>(floorf(minY / kPropGridCell));
+	const int gy1 = static_cast<int>(floorf(maxY / kPropGridCell));
+	for (int gy = gy0; gy <= gy1; ++gy)
+	{
+		for (int gx = gx0; gx <= gx1; ++gx)
+		{
+			const auto it = s_propGrid.find(propGridKey(gx, gy));
+			if (it != s_propGrid.end())
+				candidates.insert(candidates.end(), it->second.begin(), it->second.end());
+		}
+	}
+	std::sort(candidates.begin(), candidates.end());
+	candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+
+	for (const int index : candidates)
+	{
+		const PropInstance& prop = s_propInstances[index];
+		if (prop.boundsMin[0] > maxX || prop.boundsMax[0] < minX ||
+			prop.boundsMin[1] > maxY || prop.boundsMax[1] < minY)
+			continue;
+
+		const std::vector<float>& local = s_propModels[prop.model].tris;
+		const size_t triCount = local.size() / 9;
+		for (size_t t = 0; t < triCount; ++t)
+		{
+			float w[9];
+			for (int k = 0; k < 3; ++k)
+			{
+				const float x = local[t * 9 + k * 3 + 0] * prop.scale;
+				const float y = local[t * 9 + k * 3 + 1] * prop.scale;
+				const float z = local[t * 9 + k * 3 + 2] * prop.scale;
+				w[k * 3 + 0] = prop.m[0] * x + prop.m[1] * y + prop.m[2] * z + prop.origin[0];
+				w[k * 3 + 1] = prop.m[3] * x + prop.m[4] * y + prop.m[5] * z + prop.origin[1];
+				w[k * 3 + 2] = prop.m[6] * x + prop.m[7] * y + prop.m[8] * z + prop.origin[2];
+			}
+			if ((w[0] > maxX && w[3] > maxX && w[6] > maxX) || (w[0] < minX && w[3] < minX && w[6] < minX) ||
+				(w[1] > maxY && w[4] > maxY && w[7] > maxY) || (w[1] < minY && w[4] < minY && w[7] < minY))
+				continue;
+			out.insert(out.end(), w, w + 9);
+		}
+	}
+}
+void rcMeshLoaderBsp::setContentsFilter(bool filter) { s_contentsFilter = filter; }
 
 struct PropPlacement
 {
@@ -234,6 +676,27 @@ struct PropPlacement
 static int studioFixOffset(unsigned short v)
 {
 	return static_cast<int>((v & 0xFFFE) << (4 * (v & 1)));
+}
+
+static int studioBvhOffset(const std::vector<unsigned char>& file)
+{
+	if (file.size() < kStudioHeaderMinSize)
+		return 0;
+
+	int head[2];
+	memcpy(head, file.data(), sizeof(head));
+	if (head[0] == kStudioIdMagic)
+	{
+		int offset = 0;
+		if (head[1] != kStudioVersionDedi || file.size() < kStudioDediBvhOffsetField + sizeof(offset))
+			return 0;
+		memcpy(&offset, file.data() + kStudioDediBvhOffsetField, sizeof(offset));
+		return offset;
+	}
+
+	unsigned short raw = 0;
+	memcpy(&raw, file.data() + kStudioBvhOffsetField, sizeof(raw));
+	return studioFixOffset(raw);
 }
 
 static bool parseStaticProps(const std::vector<unsigned char>& lump,
@@ -311,8 +774,10 @@ static bool parseStaticProps(const std::vector<unsigned char>& lump,
 static bool probeCollHeaderSize(const unsigned char* blob, size_t size,
 	int headerCount, size_t& outSize)
 {
-	const size_t sizes[2] = { kCollHeaderSizeV8, kCollHeaderSizeV121 };
-	for (int s = 0; s < 2; ++s)
+	// A converted model can carry more sections after the node array, so a tail
+	// that is no whole number of nodes only rules a size out on the first pass.
+	const size_t sizes[4] = { kCollHeaderSizeV8, kCollHeaderSizeV121, kCollHeaderSizeV8, kCollHeaderSizeV121 };
+	for (int s = 0; s < 4; ++s)
 	{
 		const size_t hs = sizes[s];
 		if (kCollModelSize + static_cast<size_t>(headerCount) * hs > size)
@@ -331,7 +796,7 @@ static bool probeCollHeaderSize(const unsigned char* blob, size_t size,
 			if (!(vertIndex > 0 && vertIndex <= leafIndex && leafIndex <= nodeIndex &&
 				static_cast<size_t>(nodeIndex) < size))
 				ok = false;
-			else if ((size - static_cast<size_t>(nodeIndex)) % kBvhNodeSize != 0)
+			else if (s < 2 && (size - static_cast<size_t>(nodeIndex)) % kBvhNodeSize != 0)
 				ok = false;
 			else if (!(scale > 0.0f && scale < 1.0f))
 				ok = false;
@@ -574,11 +1039,7 @@ static void decodeCollHeader(const unsigned char* blob, size_t size,
 static void decodeModelCollision(const std::vector<unsigned char>& file,
 	std::vector<float>& out)
 {
-	if (file.size() < kStudioHeaderMinSize)
-		return;
-	unsigned short raw = 0;
-	memcpy(&raw, file.data() + kStudioBvhOffsetField, sizeof(raw));
-	const int bvhOffset = studioFixOffset(raw);
+	const int bvhOffset = studioBvhOffset(file);
 	if (bvhOffset <= 0 || static_cast<size_t>(bvhOffset) + kCollModelSize > file.size())
 		return;
 
@@ -595,13 +1056,14 @@ static void decodeModelCollision(const std::vector<unsigned char>& file,
 	if (!probeCollHeaderSize(blob, blobSize, headerCount, headerSize))
 		return;
 
-	// A model with more than one collision header stores a detailed mesh first
-	// and a coarse hull that encases it last. For obstruction the envelope is
-	// what an agent hits, and it is far cheaper: across 292 two-header models
-	// the first headers total 597,179 triangles against 11,616 for the last.
-	const int first = (!s_propDetail && headerCount > 1) ? headerCount - 1 : 0;
+	int first = 0;
+	int last = headerCount;
+	if (s_propHeaders == rcMeshLoaderBsp::PROP_HEADERS_LAST)
+		first = headerCount - 1;
+	else if (s_propHeaders == rcMeshLoaderBsp::PROP_HEADERS_FIRST)
+		last = 1;
 
-	for (int h = first; h < headerCount; ++h)
+	for (int h = first; h < last; ++h)
 	{
 		const size_t off = kCollModelSize + static_cast<size_t>(h) * headerSize;
 		int32_t idx[4];
@@ -771,6 +1233,24 @@ bool rcMeshLoaderBsp::load(const std::string& filename)
 	const int leafDwordCount = static_cast<int>(leafBytes.size() / sizeof(uint32_t));
 	const uint32_t* leaf = reinterpret_cast<const uint32_t*>(leafBytes.data());
 
+	std::vector<unsigned char> contentsBytes;
+	if (s_contentsFilter)
+		readLumpBytes(filename, kLumpContentsMasks, contentsBytes, "CONTENTS_MASKS");
+	const int contentsCount = static_cast<int>(contentsBytes.size() / sizeof(uint32_t));
+	const uint32_t* contentsMasks = reinterpret_cast<const uint32_t*>(contentsBytes.data());
+	int leavesContentsSkipped = 0;
+
+	auto contentsNavigable = [&](const unsigned int index) -> bool
+	{
+		if (static_cast<int>(index) >= contentsCount)
+			return true;
+		const uint32_t mask = contentsMasks[index];
+		if ((mask & kContentsNpcSolid) != 0 && (mask & kContentsNoClimb) == 0)
+			return true;
+		++leavesContentsSkipped;
+		return false;
+	};
+
 	const float* modelFloats = reinterpret_cast<const float*>(modelBytes.data());
 	const float modelMins[3] = { modelFloats[0], modelFloats[1], modelFloats[2] };
 	const float modelMaxs[3] = { modelFloats[3], modelFloats[4], modelFloats[5] };
@@ -852,10 +1332,12 @@ bool rcMeshLoaderBsp::load(const std::string& filename)
 	// each model decoded once and instanced by every reference to it.
 	std::vector<std::string> propNames;
 	std::vector<PropPlacement> propPlacements;
-	std::vector<std::vector<float> > propModelTris;
 	std::vector<char> propModelTried;
+	s_propModels.clear();
+	s_propInstances.clear();
+	s_propGrid.clear();
 	int propsPlaced = 0;
-	int propTris = 0;
+	int64_t propTris = 0;
 	int propsNoModel = 0;
 	int propsNoCollision = 0;
 	int propRefsSkipped = 0;
@@ -868,7 +1350,7 @@ bool rcMeshLoaderBsp::load(const std::string& filename)
 		if (readLumpBytes(filename, kLumpGameLump, gameLump, "GAME_LUMP") &&
 			parseStaticProps(gameLump, propNames, propPlacements))
 		{
-			propModelTris.resize(propNames.size());
+			s_propModels.resize(propNames.size());
 			propModelTried.assign(propNames.size(), 0);
 			printf("rcMeshLoaderBsp: static props -- %zu model(s), %zu placement(s)\n",
 				propNames.size(), propPlacements.size());
@@ -904,7 +1386,7 @@ bool rcMeshLoaderBsp::load(const std::string& filename)
 			return;
 		}
 
-		std::vector<float>& localTris = propModelTris[prop.type];
+		PropModelTris& model = s_propModels[prop.type];
 		if (!propModelTried[prop.type])
 		{
 			propModelTried[prop.type] = 1;
@@ -917,51 +1399,65 @@ bool rcMeshLoaderBsp::load(const std::string& filename)
 			}
 			else
 			{
-				decodeModelCollision(file, localTris);
-				if (localTris.empty())
+				decodeModelCollision(file, model.tris);
+				if (model.tris.empty())
 					++propsNoCollision;
+				for (int a = 0; a < 3; ++a)
+				{
+					model.boundsMin[a] = FLT_MAX;
+					model.boundsMax[a] = -FLT_MAX;
+				}
+				for (size_t v = 0; v < model.tris.size(); v += 3)
+				{
+					for (int a = 0; a < 3; ++a)
+					{
+						model.boundsMin[a] = rdMin(model.boundsMin[a], model.tris[v + a]);
+						model.boundsMax[a] = rdMax(model.boundsMax[a], model.tris[v + a]);
+					}
+				}
 			}
 		}
-		if (localTris.empty())
+		if (model.tris.empty())
 			return;
 
-		float m[9];
-		makePropTransform(prop, m);
-		const float s = prop.scale;
+		PropInstance instance;
+		makePropTransform(prop, instance.m);
+		instance.scale = prop.scale;
+		instance.model = prop.type;
+		for (int a = 0; a < 3; ++a)
+		{
+			instance.origin[a] = prop.origin[a];
+			instance.boundsMin[a] = FLT_MAX;
+			instance.boundsMax[a] = -FLT_MAX;
+		}
+		for (int corner = 0; corner < 8; ++corner)
+		{
+			const float x = ((corner & 1) ? model.boundsMax[0] : model.boundsMin[0]) * prop.scale;
+			const float y = ((corner & 2) ? model.boundsMax[1] : model.boundsMin[1]) * prop.scale;
+			const float z = ((corner & 4) ? model.boundsMax[2] : model.boundsMin[2]) * prop.scale;
+			for (int a = 0; a < 3; ++a)
+			{
+				const float w = instance.m[a * 3 + 0] * x + instance.m[a * 3 + 1] * y +
+					instance.m[a * 3 + 2] * z + prop.origin[a];
+				instance.boundsMin[a] = rdMin(instance.boundsMin[a], w);
+				instance.boundsMax[a] = rdMax(instance.boundsMax[a], w);
+			}
+		}
+
+		const int index = static_cast<int>(s_propInstances.size());
+		s_propInstances.push_back(instance);
+		const int gx0 = static_cast<int>(floorf(instance.boundsMin[0] / kPropGridCell));
+		const int gx1 = static_cast<int>(floorf(instance.boundsMax[0] / kPropGridCell));
+		const int gy0 = static_cast<int>(floorf(instance.boundsMin[1] / kPropGridCell));
+		const int gy1 = static_cast<int>(floorf(instance.boundsMax[1] / kPropGridCell));
+		for (int gy = gy0; gy <= gy1; ++gy)
+		{
+			for (int gx = gx0; gx <= gx1; ++gx)
+				s_propGrid[propGridKey(gx, gy)].push_back(index);
+		}
 
 		++propsPlaced;
-		const size_t triCount = localTris.size() / 9;
-		for (size_t t = 0; t < triCount; ++t)
-		{
-			const float* src = localTris.data() + t * 9;
-			unsigned int idx[3];
-			bool ok = true;
-			for (int k = 0; k < 3 && ok; ++k)
-			{
-				const float x = src[k * 3 + 0] * s;
-				const float y = src[k * 3 + 1] * s;
-				const float z = src[k * 3 + 2] * s;
-				const float w[3] = {
-					m[0] * x + m[1] * y + m[2] * z + prop.origin[0],
-					m[3] * x + m[4] * y + m[5] * z + prop.origin[1],
-					m[6] * x + m[7] * y + m[8] * z + prop.origin[2]
-				};
-				if (!inBounds(w))
-					ok = false;
-				else
-					idx[k] = internVert(w);
-			}
-			if (!ok)
-			{
-				++trisDropped;
-				continue;
-			}
-			srcTris.push_back(static_cast<int>(idx[0]));
-			srcTris.push_back(static_cast<int>(idx[1]));
-			srcTris.push_back(static_cast<int>(idx[2]));
-			++trisKept;
-			++propTris;
-		}
+		propTris += static_cast<int64_t>(model.tris.size() / 9);
 	};
 
 	// `local` remaps a convex hull's leaf-local vertex indices; null for world leaves.
@@ -1166,19 +1662,22 @@ bool rcMeshLoaderBsp::load(const std::string& filename)
 
 			if (childType >= kChildTypePolyLeafMin && childType <= kChildTypePolyLeafMax)
 			{
-				emitPolyLeaf(static_cast<int>(childIndex), childType, nullptr);
+				if (contentsNavigable(node.packedMetaData[0] & 0xFF))
+					emitPolyLeaf(static_cast<int>(childIndex), childType, nullptr);
 				continue;
 			}
 
 			if (childType == kChildTypeConvexHull)
 			{
-				emitConvexHull(static_cast<int>(childIndex));
+				if (contentsNavigable(node.packedMetaData[0] & 0xFF))
+					emitConvexHull(static_cast<int>(childIndex));
 				continue;
 			}
 
 			if (childType == kChildTypeStaticProp)
 			{
-				emitStaticProp(static_cast<int>(childIndex));
+				if (contentsNavigable(node.packedMetaData[0] & 0xFF))
+					emitStaticProp(static_cast<int>(childIndex));
 				continue;
 			}
 
@@ -1240,7 +1739,8 @@ bool rcMeshLoaderBsp::load(const std::string& filename)
 							else
 								++bundleSizeMismatch;
 
-							emitPolyLeaf(po, leafType, nullptr);
+							if (contentsNavigable(desc & 0xFF))
+								emitPolyLeaf(po, leafType, nullptr);
 						}
 						else if (leafType == kChildTypeBundle)
 						{
@@ -1248,11 +1748,13 @@ bool rcMeshLoaderBsp::load(const std::string& filename)
 						}
 						else if (leafType == kChildTypeConvexHull)
 						{
-							emitConvexHull(po);
+							if (contentsNavigable(desc & 0xFF))
+								emitConvexHull(po);
 						}
 						else if (leafType == kChildTypeStaticProp)
 						{
-							emitStaticProp(po);
+							if (contentsNavigable(desc & 0xFF))
+								emitStaticProp(po);
 						}
 					}
 				}
@@ -1338,13 +1840,23 @@ bool rcMeshLoaderBsp::load(const std::string& filename)
 				bundleSizeMismatch);
 		}
 	}
+	for (PropModelTris& model : s_propModels)
+		finishPropModel(model);
+	loadSpawnSeeds(filename);
+	if (s_spawnSeeds.empty())
+		loadDoorSeeds(filename);
+	loadZiplines(filename);
+
+	printf("  contents filter %s: %d leaf/leaves skipped, %d masks\n",
+		s_contentsFilter ? "on" : "off", leavesContentsSkipped, contentsCount);
 	printf(
 		"  quads expanded %d  convex hulls %d (%d tris)  synthesised verts %d\n",
 		quadsExpanded, hullsDecoded, hullTris, totalVertCount - vertexCount);
 	if (wantProps)
 	{
-		printf("  static props %d placed (%d tris, %s collision)\n",
-			propsPlaced, propTris, s_propDetail ? "full detail" : "coarse hull");
+		static const char* const s_headerNames[] = { "all", "first", "last" };
+		printf("  static props %d instanced (%lld tris placed, %s collision headers)\n",
+			propsPlaced, static_cast<long long>(propTris), s_headerNames[s_propHeaders]);
 		if (propsNoModel != 0)
 		{
 			printf("rcMeshLoaderBsp: WARNING %d prop model(s) not found under '%s'\n",

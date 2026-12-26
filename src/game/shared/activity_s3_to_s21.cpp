@@ -7,10 +7,12 @@
 //=============================================================================//
 #include "core/stdafx.h"
 #include "tier1/convar.h"
+#include "tier0/commandline.h"
 #include "tier1/utlstring.h"
 #include "activity.h"
 #include "activity_s3_to_s21.h"
 #include "activity_s21_enum.h"
+#include "activity_s30_table.h"
 #include <string.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -47,6 +49,96 @@ static ConVar bridge_act_xlat_unmapped("bridge_act_xlat_unmapped", "1", FCVAR_RE
 //-----------------------------------------------------------------------------
 // Purpose: id<=0 is already "no activity" -- pass through, do not rewrite.
 //-----------------------------------------------------------------------------
+// The client build this dedi serves: its activity numbering (the S30.1 client registers
+// its own list) and the datatable shapes it receives.
+// A launch setting: +bridge_client_set s30. The SendTables are rewritten before the
+// command line's convars are applied, so the command line is read directly too.
+static ConVar bridge_client_set("bridge_client_set", "auto", FCVAR_RELEASE,
+	"Client build this dedi serves: auto (from the install's client executable), s30 or s21 "
+	"(activity ids, datatable shapes). Launch setting.");
+
+// PE TimeDateStamp of the frozen S21 client executables. Anything else, a dedi-only
+// folder included, is S30.
+static constexpr DWORD kS21ClientStamps[] = { 0x666CB530u, 0x666CB316u };
+
+static bool ClientSet_ExeIsS21(const char* const pszPath)
+{
+	const HANDLE hFile = CreateFileA(pszPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+		nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (hFile == INVALID_HANDLE_VALUE)
+		return false;
+
+	uint8_t header[4096];
+	DWORD nRead = 0;
+	const BOOL bRead = ReadFile(hFile, header, sizeof(header), &nRead, nullptr);
+	CloseHandle(hFile);
+	if (!bRead || nRead < sizeof(IMAGE_DOS_HEADER))
+		return false;
+
+	const LONG nPeOffset = reinterpret_cast<const IMAGE_DOS_HEADER*>(header)->e_lfanew;
+	if (nPeOffset < 0 || static_cast<DWORD>(nPeOffset) + sizeof(IMAGE_NT_HEADERS64) > nRead)
+		return false;
+
+	const DWORD nStamp = reinterpret_cast<const IMAGE_NT_HEADERS64*>(header + nPeOffset)->FileHeader.TimeDateStamp;
+	for (const DWORD nS21Stamp : kS21ClientStamps)
+	{
+		if (nStamp == nS21Stamp)
+			return true;
+	}
+	return false;
+}
+
+static bool ClientSet_InstallIsS21(void)
+{
+	static const bool s_bIsS21 = []()
+	{
+		char szPath[MAX_PATH];
+		const DWORD nLen = GetModuleFileNameA(nullptr, szPath, sizeof(szPath));
+		if (nLen == 0 || nLen >= sizeof(szPath))
+			return false;
+
+		char* const pszSlash = strrchr(szPath, '\\');
+		if (!pszSlash)
+			return false;
+
+		const size_t nRoom = sizeof(szPath) - static_cast<size_t>(pszSlash + 1 - szPath);
+		bool bIsS21 = false;
+		for (const char* const pszExe : { "r5apex_dx12.exe", "r5apex.exe" })
+		{
+			if (strcpy_s(pszSlash + 1, nRoom, pszExe) == 0 && ClientSet_ExeIsS21(szPath))
+				bIsS21 = true;
+		}
+
+		Msg(eDLL_T::SERVER, "[CLIENT-SET] install client build: %s\n", bIsS21 ? "s21" : "s30");
+		return bIsS21;
+	}();
+	return s_bIsS21;
+}
+
+bool Bridge_ClientIsS30(void)
+{
+	const char* pszValue = nullptr;
+	if (!CommandLine()->CheckParm("+bridge_client_set", &pszValue) || !pszValue)
+		pszValue = bridge_client_set.GetString();
+
+	if (V_stricmp(pszValue, "auto") == 0)
+		return !ClientSet_InstallIsS21();
+	return V_stricmp(pszValue, "s30") == 0;
+}
+
+int Bridge_ClientActivityByName(const char* pszName)
+{
+	if (!pszName)
+		return -1;
+	const bool bS30 = Bridge_ClientIsS30();
+	const S21ActivityEntry* const pTable = bS30 ? kS30Activities : kS21Activities;
+	const int nCount = bS30 ? kS30ActivityCount : kS21ActivityCount;
+	for (int i = 0; i < nCount; ++i)
+		if (!strcmp(pTable[i].name, pszName))
+			return pTable[i].id;
+	return -1;
+}
+
 static inline int Activity_Unmapped(const int id)
 {
 	if (id <= 0)
@@ -100,18 +192,22 @@ void Bridge_BuildS3ToS21ActivityMap()
 	for (int i = 0; i < kS21MapSize; ++i)
 		s_s21ToS3[i] = -1;
 
+	const bool bS30 = Bridge_ClientIsS30();
+	const S21ActivityEntry* const pClientTable = bS30 ? kS30Activities : kS21Activities;
+	const int nClientCount = bS30 ? kS30ActivityCount : kS21ActivityCount;
+
 	// Duplicate names would make emplace keep the first id and mis-map later use.
 	std::unordered_map<std::string, int> s21ByName;
-	s21ByName.reserve(kS21ActivityCount * 2);
+	s21ByName.reserve(nClientCount * 2);
 	int dupNames = 0;
-	for (int j = 0; j < kS21ActivityCount; ++j)
+	for (int j = 0; j < nClientCount; ++j)
 	{
-		if (!s21ByName.emplace(kS21Activities[j].name, kS21Activities[j].id).second)
+		if (!s21ByName.emplace(pClientTable[j].name, pClientTable[j].id).second)
 		{
 			++dupNames;
 			Warning(eDLL_T::ENGINE,
-				"[ACT-XLAT] embedded S21 table has duplicate name '%s' (id %d kept, %d dropped)\n",
-				kS21Activities[j].name, s21ByName[kS21Activities[j].name], kS21Activities[j].id);
+				"[ACT-XLAT] embedded client table has duplicate name '%s' (id %d kept, %d dropped)\n",
+				pClientTable[j].name, s21ByName[pClientTable[j].name], pClientTable[j].id);
 		}
 	}
 
@@ -164,9 +260,9 @@ void Bridge_BuildS3ToS21ActivityMap()
 	// directions so a reverse hole shows up in the boot log even while nothing
 	// consumes it yet.
 	int revMissing = 0;
-	for (int j = 0; j < kS21ActivityCount; ++j)
+	for (int j = 0; j < nClientCount; ++j)
 	{
-		const int id = kS21Activities[j].id;
+		const int id = pClientTable[j].id;
 		if (id > 0 && id < kS21MapSize && s_s21ToS3[id] < 0)
 			++revMissing;
 	}
@@ -177,9 +273,9 @@ void Bridge_BuildS3ToS21ActivityMap()
 	s_ready = true;
 
 	Msg(eDLL_T::ENGINE,
-		"[ACT-XLAT] S3->S21 activity map built: %d mapped, %d unmapped, %d invalid-slot "
-		"(S3 max=%d, S21 table=%d entries)\n",
-		mapped, unmapped, invalid, s3Max, kS21ActivityCount);
+		"[ACT-XLAT] S3->%s activity map built: %d mapped, %d unmapped, %d invalid-slot "
+		"(S3 max=%d, client table=%d entries)\n",
+		bS30 ? "S30" : "S21", mapped, unmapped, invalid, s3Max, nClientCount);
 	Msg(eDLL_T::ENGINE,
 		"[ACT-XLAT] reverse S21->S3: %d S21 activities have no S3 source, %d collision(s); "
 		"unmapped policy=%s\n",

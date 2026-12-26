@@ -33,6 +33,10 @@ static ConVar fs_1v1_camo(
 	"fs_1v1_camo", "0", FCVAR_RELEASE | FCVAR_ARCHIVE,
 	"Camo Color", true, 0.f, true, 9.f);
 
+static ConVar fs_1v1_camo_seeded(
+	"fs_1v1_camo_seeded", "0", FCVAR_RELEASE | FCVAR_ARCHIVE,
+	"Camo Color first-run roll done", true, 0.f, true, 1.f);
+
 static ConVar fs_1v1_maxenemylatency(
 	"fs_1v1_maxenemylatency", "999", FCVAR_RELEASE | FCVAR_ARCHIVE,
 	"Max Enemy Latency", true, 5.f, true, 999.f);

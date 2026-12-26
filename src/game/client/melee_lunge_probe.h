@@ -42,6 +42,13 @@ inline void (*PlayerMelee_ItemPreFrame)(void* player) = nullptr;
 // Reached from script only, off the melee-swing animation event.
 inline int64_t (*C_Player__PlayerMelee_SetAttackHitEntity)(void* player, void* ent, void* unused) = nullptr;
 
+// C_Player::Lunge_SetTargetEntity. The client overwrites the target height it
+// subtracts with a snapshot lerp the server does not run.
+inline char (*C_Player__Lunge_SetTargetEntity)(void* player, void* target) = nullptr;
+
+// C_GameMovement::MeleeLungeMove. ctx: +8 C_Player*, +16 C_MoveData*.
+inline void (*C_GameMovement__MeleeLungeMove)(void* ctx) = nullptr;
+
 // C_BaseAnimating::ProcessPredictedAnimEvents -- fires every stored predicted
 // anim event whose stamp has come due and consumes it by zeroing that slot.
 // It runs on the frame path, so a prediction rebase (which restores the whole
@@ -64,6 +71,8 @@ class VMeleeLungeProbe : public IDetour
 		LogVarAdr("StatusEffectTypeIndex_SpeedBoost", g_pStatusEffectTypeIndex_SpeedBoost);
 		LogFunAdr("PlayerMelee_ItemPreFrame", PlayerMelee_ItemPreFrame);
 		LogFunAdr("C_Player::PlayerMelee_SetAttackHitEntity", C_Player__PlayerMelee_SetAttackHitEntity);
+		LogFunAdr("C_Player::Lunge_SetTargetEntity", C_Player__Lunge_SetTargetEntity);
+		LogFunAdr("C_GameMovement::MeleeLungeMove", C_GameMovement__MeleeLungeMove);
 		LogFunAdr("C_BaseAnimating::ProcessPredictedAnimEvents", C_BaseAnimating__ProcessPredictedAnimEvents);
 	}
 	virtual void GetFun(void) const;

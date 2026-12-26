@@ -13,7 +13,7 @@
 #include "tier1/cvar.h"
 #include "pak_lobby_world.h"
 #include "pak_census.h"
-#include "mapedit_paks_cl.h"
+#include "slop/mapedit/client/mapedit_paks_cl.h"
 #include "rpak_observe.h"
 
 ConVar bridge_direct_map_load("bridge_direct_map_load", "1", FCVAR_RELEASE,

@@ -18,6 +18,23 @@ inline int WeapState_S3ToS21(const int s3)
 	return s3 + (s3 >= 8) + (s3 >= 21);
 }
 
+// Dedi-only state for toss_has_post_loop weapons (game/server/toss_post_loop.cpp),
+// above every native state.
+constexpr int WEAPSTATE_S3_POST_TOSS_LOOP = 30;
+
+// S30 has the S21 ENERGIZE(8) and its own POST_TOSS_LOOP(20), so dedi COOLDOWN(19)
+// and COOLDOWN_OVERHEAT(20) land on 21 and 22. The dedi's post-toss loop state
+// is S30 20.
+inline int WeapState_S3ToS30(const int s3)
+{
+	if (s3 == WEAPSTATE_S3_POST_TOSS_LOOP)
+		return 20;
+	if (s3 < 0 || s3 > 21)
+		return s3;
+
+	return s3 + (s3 >= 8) + (s3 >= 19);
+}
+
 // WCAF_* custom-activity flags. S21 inserted ALLOW_START_WHILE_SPRINTING and
 // ALLOW_JUMP_LAND and moved PLAYRAISEONCOMPLETE to the top bit:
 //   flag                       dedi    S21

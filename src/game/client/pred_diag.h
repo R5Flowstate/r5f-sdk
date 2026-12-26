@@ -16,6 +16,20 @@ inline bool(*C_BaseEntity__PostNetworkDataReceived)(void* pEntity, __int64 nLate
 // The predicted serializedData buffer lives at +0x08 of the returned state.
 inline void* (*C_BaseEntity__GetPredictedEntityState)(void* pEntity, unsigned int nCmd) = nullptr;
 
+// The engine lookup dereferences the prediction context unchecked; an entity
+// whose prediction was shut down (+0x7F0 flag clear, +0x7F8 states null) has none.
+inline void* PredState_Get(void* pEntity, unsigned int nCmd)
+{
+	if (!pEntity || !C_BaseEntity__GetPredictedEntityState)
+		return nullptr;
+
+	const uint8_t* const pEnt = reinterpret_cast<const uint8_t*>(pEntity);
+	if (!pEnt[0x7F0] || !*reinterpret_cast<void* const*>(pEnt + 0x7F8))
+		return nullptr;
+
+	return C_BaseEntity__GetPredictedEntityState(pEntity, nCmd);
+}
+
 // CPrediction dispatch. a2 = nLatestCmd, a3 = commands_acknowledged, a4 = flag.
 inline __int64(*Prediction_Dispatch)(__int64 a1, unsigned int a2, int a3, char a4) = nullptr;
 

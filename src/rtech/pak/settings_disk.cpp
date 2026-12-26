@@ -36,6 +36,12 @@ static constexpr int    SETTINGS_DISK_MAX_FIELDS      = 256;
 static constexpr int    SETTINGS_DISK_MAX_UID_RETRY   = 64;
 static constexpr int    SETTINGS_DISK_MAX_BUILD_RETRY = 64;
 static constexpr size_t SETTINGS_DISK_MAX_PATH_LEN    = 260;
+static constexpr uint32_t SETTINGS_DISK_LAYOUT_TABLE_CAP = 4096;
+static constexpr uint32_t SETTINGS_DISK_LAYOUT_NAME_CAP  = 256;
+static constexpr uint32_t SETTINGS_DISK_STRING_CAP       = 4096;
+static constexpr uint32_t SETTINGS_DISK_ARRAY_CAP        = 4096;
+static constexpr uint32_t SETTINGS_DISK_CHILD_CAP        = 64;
+static constexpr int      SETTINGS_DISK_LAYOUT_MAX_DEPTH = 2;
 // platform\settings\<path>.json -> settings/<path>.rpak.
 static constexpr const char* s_settingsDiskBasePath  = "platform\\settings\\";
 
@@ -172,11 +178,13 @@ struct PendingEntry
 	uint32_t    uniqueId = 0;
 	uint32_t    preferredUid = 0;
 	bool        hasPreferredUid = false;
+	bool        isOverride = false;
 	std::vector<PendingField> fields;
 
 	int  buildAttempts = 0;
 	bool built = false;
 	bool giveUpWarned = false;
+	bool failWarned = false;
 	bool layoutWarned = false;
 	bool uidPackedWarned = false;
 	SettingsHeader* header = nullptr;
@@ -195,6 +203,9 @@ static std::mutex s_buildMutex;
 #if !defined(CLIENT_DLL)
 // Publish-hook remaining count.
 static std::atomic<int> s_pendingRemaining{ 0 };
+// Original packed headers replaced by a declared override, for donor lookups.
+static std::unordered_map<uint64_t, void*> s_packedDonors;
+static std::vector<uint64_t> s_overrideGuids;
 #endif // !CLIENT_DLL
 
 static bool s_patternsReady = false;
@@ -328,9 +339,55 @@ struct DonorSnap
 	void**                assetRefs;
 #endif // CLIENT_DLL
 	uint32_t              dataSize;
-	const char*           layoutName;
+	uint32_t              uniqueId;
+	char                  layoutName[SETTINGS_DISK_LAYOUT_NAME_CAP];
 	bool                  ok;
 };
+
+// Name, asset type, and hash-table shape must fault inside this helper.
+static bool SettingsDisk_LayoutHeaderSane(const SettingsLayoutHeader* layout,
+	char* nameBuf, size_t nameCap)
+{
+	if (!layout || !layout->name || nameCap < 2)
+		return false;
+
+	const uint32_t assetType = layout->settingsAssetType;
+	if (assetType == 0xFFFFFFFFu)
+		return false;
+
+	const uint32_t tableSize = layout->tableSize;
+	if (tableSize == 0 || tableSize > SETTINGS_DISK_LAYOUT_TABLE_CAP
+		|| (tableSize & (tableSize - 1u)) != 0)
+		return false;
+	if (layout->fieldCount > tableSize)
+		return false;
+	if (layout->fieldCount > 0 && !layout->fieldTable)
+		return false;
+
+	volatile uint32_t touch = tableSize
+		^ layout->magicHashMul
+		^ layout->magicHashAdd
+		^ assetType
+		^ layout->dataSize;
+	(void)touch;
+	if (layout->fieldTable)
+		(void)layout->fieldTable[0].dataType;
+	if (layout->strings)
+		(void)layout->strings[0];
+
+	size_t n = 0;
+	for (; n + 1 < nameCap; ++n)
+	{
+		const char c = layout->name[n];
+		nameBuf[n] = c;
+		if (c == '\0')
+			break;
+	}
+	if (n == 0 || layout->name[n] != '\0')
+		return false;
+	nameBuf[n] = '\0';
+	return true;
+}
 
 static DonorSnap SettingsDisk_ReadDonor(void* donorVoid)
 {
@@ -343,6 +400,8 @@ static DonorSnap SettingsDisk_ReadDonor(void* donorVoid)
 		SettingsHeader* donor = static_cast<SettingsHeader*>(donorVoid);
 		if (!donor->layoutHeader || !donor->data || donor->dataSize == 0 || donor->dataSize > (16u * 1024u * 1024u))
 			return snap;
+		if (!SettingsDisk_LayoutHeaderSane(donor->layoutHeader, snap.layoutName, sizeof(snap.layoutName)))
+			return snap;
 
 		snap.layoutHeader = donor->layoutHeader;
 		snap.data         = donor->data;
@@ -351,16 +410,7 @@ static DonorSnap SettingsDisk_ReadDonor(void* donorVoid)
 		snap.assetRefs    = donor->assetRefs;
 #endif // CLIENT_DLL
 		snap.dataSize     = donor->dataSize;
-		snap.layoutName   = donor->layoutHeader->name;
-		// Touch layout fields so a bad donor faults here.
-		volatile uint32_t touch = donor->layoutHeader->tableSize
-			^ donor->layoutHeader->magicHashMul
-			^ donor->layoutHeader->magicHashAdd;
-		(void)touch;
-		if (donor->layoutHeader->fieldTable)
-			(void)donor->layoutHeader->fieldTable[0].dataType;
-		if (donor->layoutHeader->strings)
-			(void)donor->layoutHeader->strings[0];
+		snap.uniqueId     = donor->uniqueId;
 		snap.ok = true;
 	}
 	__except (EXCEPTION_EXECUTE_HANDLER)
@@ -381,6 +431,463 @@ static bool SettingsDisk_SafeMemcpyData(char* dst, const char* src, uint32_t siz
 	{
 		return false;
 	}
+}
+
+static bool SettingsDisk_DupBounded(const char* src, uint32_t cap, char** out)
+{
+	*out = nullptr;
+	if (!src)
+		return true;
+	if (cap < 1)
+		return false;
+
+	__try
+	{
+		uint32_t n = 0;
+		for (; n < cap; ++n)
+		{
+			if (src[n] == '\0')
+				break;
+		}
+		if (n == cap)
+			return false;
+
+		char* dst = static_cast<char*>(malloc(static_cast<size_t>(n) + 1u));
+		if (!dst)
+			return false;
+		memcpy(dst, src, static_cast<size_t>(n) + 1u);
+		*out = dst;
+		return true;
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER)
+	{
+		return false;
+	}
+}
+
+static bool SettingsDisk_CopyNamePool(const SettingsLayoutFieldData* fields, uint32_t tableSize,
+	const char* srcStrings, char** out)
+{
+	*out = nullptr;
+	if (!fields || tableSize == 0 || tableSize > SETTINGS_DISK_LAYOUT_TABLE_CAP)
+		return false;
+
+	uint32_t need = 0;
+	for (uint32_t i = 0; i < tableSize; ++i)
+	{
+		const uint16_t nameOff = fields[i].nameOffset;
+		if (!nameOff)
+			continue;
+		if (!srcStrings)
+			return false;
+
+		uint32_t n = 0;
+		const char* s = srcStrings + nameOff;
+		for (; n < SETTINGS_DISK_LAYOUT_NAME_CAP; ++n)
+		{
+			if (s[n] == '\0')
+				break;
+		}
+		if (n == SETTINGS_DISK_LAYOUT_NAME_CAP)
+			return false;
+
+		const uint32_t end = static_cast<uint32_t>(nameOff) + n + 1u;
+		if (end > need)
+			need = end;
+	}
+
+	if (need == 0)
+		return true;
+	if (need > 256u * 1024u)
+		return false;
+
+	char* dst = static_cast<char*>(malloc(need));
+	if (!dst)
+		return false;
+	*out = dst;
+	memcpy(dst, srcStrings, need);
+	return true;
+}
+
+static uint32_t SettingsDisk_ChildCount(const SettingsLayoutHeader* src)
+{
+	if (!src || !src->fieldTable || src->tableSize == 0 || src->tableSize > SETTINGS_DISK_LAYOUT_TABLE_CAP)
+		return 0;
+
+	uint32_t maxSub = 0;
+	bool any = false;
+	for (uint32_t i = 0; i < src->tableSize; ++i)
+	{
+		const SettingsLayoutFieldData& f = src->fieldTable[i];
+		if (f.nameOffset == 0)
+			continue;
+		if (f.dataType != SDT_ARRAY_FIXED && f.dataType != SDT_ARRAY_DYNAMIC)
+			continue;
+
+		const uint32_t sub = (f.offset >> 24) & 0x7Fu;
+		if (sub >= SETTINGS_DISK_CHILD_CAP)
+			return 0xFFFFFFFFu;
+		any = true;
+		if (sub > maxSub)
+			maxSub = sub;
+	}
+	if (!any)
+		return 0;
+	return maxSub + 1u;
+}
+
+static void SettingsDisk_FreeLayoutMembers(SettingsLayoutHeader* layout)
+{
+	if (!layout)
+		return;
+
+	if (layout->childHashTables)
+	{
+		const uint32_t nChild = SettingsDisk_ChildCount(layout);
+		if (nChild > 0 && nChild <= SETTINGS_DISK_CHILD_CAP)
+		{
+			for (uint32_t i = 0; i < nChild; ++i)
+				SettingsDisk_FreeLayoutMembers(&layout->childHashTables[i]);
+		}
+		free(layout->childHashTables);
+		layout->childHashTables = nullptr;
+	}
+
+	free(const_cast<char*>(layout->name));
+	layout->name = nullptr;
+	free(layout->fieldTable);
+	layout->fieldTable = nullptr;
+	free(layout->strings);
+	layout->strings = nullptr;
+}
+
+// Array sub-layouts carry no name and no asset type; only the root has both.
+static bool SettingsDisk_FillOwnedLayout(SettingsLayoutHeader* dst, const SettingsLayoutHeader* src, int depth,
+	const char** pWhy)
+{
+	if (!dst || !src || depth > SETTINGS_DISK_LAYOUT_MAX_DEPTH)
+	{
+		*pWhy = "layout nesting too deep";
+		return false;
+	}
+
+	memset(dst, 0, sizeof(*dst));
+	if (depth > 0 && !src->name && !src->fieldTable && src->tableSize == 0 && src->dataSize == 0)
+		return true;
+
+	dst->tableSize = src->tableSize;
+	dst->fieldCount = src->fieldCount;
+	dst->settingsAssetType = src->settingsAssetType;
+	dst->magicHashMul = src->magicHashMul;
+	dst->magicHashAdd = src->magicHashAdd;
+	dst->arraySize = src->arraySize;
+	dst->dataSize = src->dataSize;
+
+	if (depth == 0 && src->settingsAssetType == 0xFFFFFFFFu)
+	{
+		*pWhy = "root asset type unset";
+		return false;
+	}
+	if (src->tableSize > SETTINGS_DISK_LAYOUT_TABLE_CAP
+		|| (src->tableSize != 0 && (src->tableSize & (src->tableSize - 1u)) != 0))
+	{
+		*pWhy = "field table size not a power of two in range";
+		return false;
+	}
+	if (src->fieldCount > src->tableSize)
+	{
+		*pWhy = "field count above table size";
+		return false;
+	}
+
+	if (src->tableSize > 0)
+	{
+		if (!src->fieldTable)
+		{
+			*pWhy = "field table missing";
+			return false;
+		}
+		const size_t tableBytes = static_cast<size_t>(src->tableSize) * sizeof(SettingsLayoutFieldData);
+		SettingsLayoutFieldData* fields = static_cast<SettingsLayoutFieldData*>(malloc(tableBytes));
+		if (!fields)
+		{
+			*pWhy = "out of memory";
+			return false;
+		}
+		dst->fieldTable = fields;
+		memcpy(fields, src->fieldTable, tableBytes);
+
+		if (!SettingsDisk_CopyNamePool(fields, src->tableSize, src->strings, &dst->strings))
+		{
+			*pWhy = "field name pool unreadable";
+			return false;
+		}
+	}
+
+	if (src->name || depth == 0)
+	{
+		char* nm = nullptr;
+		if (!src->name || !SettingsDisk_DupBounded(src->name, SETTINGS_DISK_LAYOUT_NAME_CAP, &nm) || !nm || !nm[0])
+		{
+			free(nm);
+			*pWhy = "layout name unreadable";
+			return false;
+		}
+		dst->name = nm;
+	}
+
+	if (!src->childHashTables)
+		return true;
+
+	const uint32_t nChild = SettingsDisk_ChildCount(src);
+	if (nChild == 0xFFFFFFFFu)
+	{
+		*pWhy = "sub-layout index out of range";
+		return false;
+	}
+	if (nChild == 0)
+		return true;
+	if (depth >= SETTINGS_DISK_LAYOUT_MAX_DEPTH)
+	{
+		*pWhy = "layout nesting too deep";
+		return false;
+	}
+
+	SettingsLayoutHeader* kids = static_cast<SettingsLayoutHeader*>(
+		calloc(nChild, sizeof(SettingsLayoutHeader)));
+	if (!kids)
+	{
+		*pWhy = "out of memory";
+		return false;
+	}
+	dst->childHashTables = kids;
+	for (uint32_t i = 0; i < nChild; ++i)
+	{
+		if (!SettingsDisk_FillOwnedLayout(&kids[i], &src->childHashTables[i], depth + 1, pWhy))
+			return false;
+	}
+	return true;
+}
+
+static SettingsLayoutHeader* SettingsDisk_CloneLayout(const SettingsLayoutHeader* src, const char** pWhy)
+{
+	*pWhy = "no layout";
+	if (!src)
+		return nullptr;
+
+	SettingsLayoutHeader* volatile root = nullptr;
+	__try
+	{
+		SettingsLayoutHeader* created = static_cast<SettingsLayoutHeader*>(
+			calloc(1, sizeof(SettingsLayoutHeader)));
+		if (!created)
+		{
+			*pWhy = "out of memory";
+			return nullptr;
+		}
+		root = created;
+		if (!SettingsDisk_FillOwnedLayout(created, src, 0, pWhy))
+		{
+			SettingsDisk_FreeLayoutMembers(created);
+			free(created);
+			root = nullptr;
+			return nullptr;
+		}
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER)
+	{
+		*pWhy = "layout memory faulted";
+		SettingsLayoutHeader* doomed = root;
+		if (doomed)
+		{
+			SettingsDisk_FreeLayoutMembers(doomed);
+			free(doomed);
+		}
+		return nullptr;
+	}
+	SettingsLayoutHeader* result = root;
+	return result;
+}
+
+static bool SettingsDisk_IsPointerField(uint16_t dataType);
+
+static char* SettingsDisk_CloneHeaderStrings(const char* srcPool, const char* donor, uint32_t dataSize,
+	const SettingsLayoutHeader* layout)
+{
+	if (!srcPool || !donor || !layout || !layout->fieldTable || layout->tableSize == 0
+		|| layout->tableSize > SETTINGS_DISK_LAYOUT_TABLE_CAP)
+		return nullptr;
+
+	const uintptr_t base = reinterpret_cast<uintptr_t>(srcPool);
+	uint32_t need = 1;
+	char* volatile owned = nullptr;
+
+	__try
+	{
+		(void)srcPool[0];
+		for (uint32_t i = 0; i < layout->tableSize; ++i)
+		{
+			const SettingsLayoutFieldData& f = layout->fieldTable[i];
+			if (f.nameOffset == 0 || !SettingsDisk_IsPointerField(f.dataType))
+				continue;
+
+			const uint32_t off = f.offset & 0x00FFFFFFu;
+			if (off > dataSize || sizeof(char*) > dataSize - off)
+				continue;
+
+			const char* p = *reinterpret_cast<const char* const*>(donor + off);
+			if (!p)
+				continue;
+
+			const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+			if (addr < base || addr - base >= (256u * 1024u))
+				continue;
+
+			uint32_t n = 0;
+			for (; n < SETTINGS_DISK_STRING_CAP; ++n)
+			{
+				if (p[n] == '\0')
+					break;
+			}
+			if (n == SETTINGS_DISK_STRING_CAP)
+				continue;
+
+			const uint32_t end = static_cast<uint32_t>(addr - base) + n + 1u;
+			if (end > need && end <= (256u * 1024u))
+				need = end;
+		}
+
+		char* dst = static_cast<char*>(malloc(need));
+		if (!dst)
+			return nullptr;
+		owned = dst;
+		memcpy(dst, srcPool, need);
+		dst[need - 1] = '\0';
+		owned = nullptr;
+		return dst;
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER)
+	{
+		free(owned);
+		return nullptr;
+	}
+}
+
+static bool SettingsDisk_IsPointerField(uint16_t dataType)
+{
+	return dataType == SDT_STRING || dataType == SDT_ASSET || dataType == SDT_ASSET2;
+}
+
+static bool SettingsDisk_WalkPointerFields(char* data, const char* donor, uint32_t dataSize,
+	const SettingsLayoutHeader* layout, int depth, bool release)
+{
+	if (!data || !donor || !layout || depth > 2)
+		return true;
+	if (!layout->fieldTable || layout->tableSize == 0)
+		return true;
+	if (layout->tableSize > SETTINGS_DISK_LAYOUT_TABLE_CAP || dataSize < sizeof(char*))
+		return false;
+
+	for (uint32_t i = 0; i < layout->tableSize; ++i)
+	{
+		const SettingsLayoutFieldData& f = layout->fieldTable[i];
+		if (f.nameOffset == 0)
+			continue;
+
+		const uint32_t off = f.offset & 0x00FFFFFFu;
+		if (SettingsDisk_IsPointerField(f.dataType))
+		{
+			if (off > dataSize || sizeof(char*) > dataSize - off)
+				return false;
+
+			char** slot = reinterpret_cast<char**>(data + off);
+			const char* orig = *reinterpret_cast<const char* const*>(donor + off);
+			if (release)
+			{
+				if (*slot && *slot != orig)
+					free(*slot);
+				continue;
+			}
+			if (!*slot || *slot != orig)
+				continue;
+
+			char* owned = nullptr;
+			if (!SettingsDisk_DupBounded(*slot, SETTINGS_DISK_STRING_CAP, &owned))
+				return false;
+			*slot = owned;
+			continue;
+		}
+
+		if (f.dataType != SDT_ARRAY_DYNAMIC || !layout->childHashTables)
+			continue;
+
+		const uint32_t sub = (f.offset >> 24) & 0x7Fu;
+		const uint32_t nChild = SettingsDisk_ChildCount(layout);
+		if (nChild == 0xFFFFFFFFu || sub >= nChild)
+			continue;
+		if (off > dataSize || 8u > dataSize - off)
+			continue;
+
+		const uint32_t count = *reinterpret_cast<const uint32_t*>(data + off);
+		const uint32_t elemOff = *reinterpret_cast<const uint32_t*>(data + off + 4);
+		if (count > SETTINGS_DISK_ARRAY_CAP)
+			continue;
+
+		const SettingsLayoutHeader* child = &layout->childHashTables[sub];
+		const uint32_t elemSize = child->dataSize;
+		if (count > 0 && (elemSize < 8u || elemSize > dataSize))
+			continue;
+
+		uint32_t cursor = elemOff;
+		bool spanOk = true;
+		for (uint32_t e = 0; e < count; ++e)
+		{
+			if (cursor > dataSize || elemSize > dataSize - cursor)
+			{
+				spanOk = false;
+				break;
+			}
+			cursor += elemSize;
+		}
+		if (!spanOk)
+			continue;
+
+		cursor = elemOff;
+		for (uint32_t e = 0; e < count; ++e)
+		{
+			if (!SettingsDisk_WalkPointerFields(data + cursor, donor + cursor, elemSize,
+				child, depth + 1, release))
+				return false;
+			cursor += elemSize;
+		}
+	}
+	return true;
+}
+
+static bool SettingsDisk_OwnDataPointers(char* data, const char* donor, uint32_t dataSize,
+	const SettingsLayoutHeader* layout)
+{
+	return SettingsDisk_WalkPointerFields(data, donor, dataSize, layout, 0, false);
+}
+
+static void SettingsDisk_ReleaseReplacedPointers(char* data, const char* donor, uint32_t dataSize,
+	const SettingsLayoutHeader* layout)
+{
+	(void)SettingsDisk_WalkPointerFields(data, donor, dataSize, layout, 0, true);
+}
+
+static void SettingsDisk_AbandonBuild(SettingsLayoutHeader* layout, char* nameDup, char* dataBlock,
+	const char* donor, uint32_t dataSize, bool releasePointers)
+{
+	if (releasePointers)
+		SettingsDisk_ReleaseReplacedPointers(dataBlock, donor, dataSize, layout);
+	if (layout)
+	{
+		SettingsDisk_FreeLayoutMembers(layout);
+		free(layout);
+	}
+	free(nameDup);
+	delete[] dataBlock;
 }
 
 //-----------------------------------------------------------------------------
@@ -452,6 +959,57 @@ static bool SettingsDisk_InsertAsset(uint64_t guid, void* header, int* outSlotIn
 		"[SETTINGS-DISK] insert failed: slot table full for guid 0x%llX\n",
 		static_cast<unsigned long long>(guid));
 	return false;
+}
+
+static void* SettingsDisk_FindPackedAsset(uint64_t guid)
+{
+	void* const current = SettingsDisk_FindAsset(guid);
+	if (!current)
+		return nullptr;
+	const auto own = s_pendingByGuid.find(guid);
+	if (own == s_pendingByGuid.end() || !own->second.isOverride || current != own->second.header)
+		return current;
+	const auto it = s_packedDonors.find(guid);
+	return it != s_packedDonors.end() ? it->second : nullptr;
+}
+
+static void* SettingsDisk_SlotHeader(uint64_t guid, int* pSlotIndex)
+{
+	if (!g_pPakAssetTypeRegistry_S3 || !guid)
+		return nullptr;
+	PakAssetSlot_t* const slots =
+		reinterpret_cast<PakAssetSlot_t*>(g_pPakAssetTypeRegistry_S3 + PAK_ASSET_SLOT_TABLE_OFFSET);
+	uint32_t i = static_cast<uint32_t>(guid) & PAK_ASSET_SLOT_MASK;
+	for (uint32_t n = 0; n <= PAK_ASSET_SLOT_MASK; ++n)
+	{
+		const uint64_t slotGuid = slots[i].guid;
+		if (slotGuid == 0)
+			return nullptr;
+		if (slotGuid == guid)
+		{
+			if (pSlotIndex)
+				*pSlotIndex = static_cast<int>(i);
+			return slots[i].header;
+		}
+		i = (i + 1) & PAK_ASSET_SLOT_MASK;
+	}
+	return nullptr;
+}
+
+static bool SettingsDisk_ReplaceAsset(uint64_t guid, void* header, int* pSlotIndex)
+{
+	if (!g_pPakAssetTypeRegistry_S3 || !guid || !header)
+		return false;
+	int nSlot = -1;
+	void* const existing = SettingsDisk_SlotHeader(guid, &nSlot);
+	if (!existing)
+		return SettingsDisk_InsertAsset(guid, header, pSlotIndex);
+	PakAssetSlot_t* const slots =
+		reinterpret_cast<PakAssetSlot_t*>(g_pPakAssetTypeRegistry_S3 + PAK_ASSET_SLOT_TABLE_OFFSET);
+	InterlockedExchangePointer(reinterpret_cast<void* volatile*>(&slots[nSlot].header), header);
+	if (pSlotIndex)
+		*pSlotIndex = nSlot;
+	return true;
 }
 #endif // !CLIENT_DLL
 
@@ -671,15 +1229,38 @@ static bool SettingsDisk_TryBuildEntry(
 	int* pFieldsSkipped)
 {
 	const PakGuid_t donorGuid = Pak_StringToGuid(entry.donorName.c_str());
+#if defined(CLIENT_DLL)
 	void* donorVoid = SettingsDisk_FindAsset(donorGuid);
+#else
+	void* donorVoid = SettingsDisk_FindPackedAsset(donorGuid);
+#endif // CLIENT_DLL
 	if (!donorVoid)
 		return false;
 
 	const DonorSnap snap = SettingsDisk_ReadDonor(donorVoid);
 	if (!snap.ok)
+	{
+		if (entry.isOverride)
+		{
+			if (!entry.failWarned)
+			{
+				Warning(eDLL_T::RTECH,
+					"[SETTINGS-DISK] override '%s' donor '%s' is not usable -- stock stays\n",
+					entry.assetName.c_str(), entry.donorName.c_str());
+				entry.failWarned = true;
+				ModSystem_MarkOverrideRefused("settings", entry.assetName.c_str(), "donor asset not usable");
+			}
+		}
+		else if (entry.buildAttempts <= 1)
+		{
+			Warning(eDLL_T::RTECH,
+				"[SETTINGS-DISK] donor '%s' for '%s' layout is not usable -- skip\n",
+				entry.donorName.c_str(), entry.assetName.c_str());
+		}
 		return false;
+	}
 
-	if (!entry.layoutWarned && !entry.layoutAsset.empty() && snap.layoutName
+	if (!entry.layoutWarned && !entry.layoutAsset.empty() && snap.layoutName[0]
 		&& _stricmp(entry.layoutAsset.c_str(), snap.layoutName) != 0)
 	{
 		Warning(eDLL_T::RTECH,
@@ -706,7 +1287,7 @@ static bool SettingsDisk_TryBuildEntry(
 
 #if defined(CLIENT_DLL)
 	// Packed uniqueId collision: packed owner wins. Do not re-derive the phase-1 id.
-	if (v_Settings_GetSettingsHeaderForUniqueId_S21)
+	if (!entry.isOverride && v_Settings_GetSettingsHeaderForUniqueId_S21)
 	{
 		void* packedOwner = v_Settings_GetSettingsHeaderForUniqueId_S21(entry.uniqueId);
 		if (packedOwner)
@@ -726,30 +1307,76 @@ static bool SettingsDisk_TryBuildEntry(
 	}
 #endif // CLIENT_DLL
 
+	const char* cloneWhy = "";
+	SettingsLayoutHeader* layoutCopy = SettingsDisk_CloneLayout(snap.layoutHeader, &cloneWhy);
+	if (!layoutCopy)
+	{
+		if (entry.isOverride)
+		{
+			if (!entry.failWarned)
+			{
+				Warning(eDLL_T::RTECH,
+					"[SETTINGS-DISK] override '%s' donor layout could not be copied (%s) -- stock stays\n",
+					entry.assetName.c_str(), cloneWhy);
+				entry.failWarned = true;
+				ModSystem_MarkOverrideRefused("settings", entry.assetName.c_str(), "donor layout not usable");
+			}
+		}
+		else
+			Warning(eDLL_T::RTECH,
+				"[SETTINGS-DISK] donor '%s' for '%s' layout could not be copied (%s) -- skip\n",
+				entry.donorName.c_str(), entry.assetName.c_str(), cloneWhy);
+		SettingsDisk_AbandonBuild(nullptr, nameDup, dataBlock, nullptr, 0, false);
+		return false;
+	}
+
+	if (!SettingsDisk_OwnDataPointers(dataBlock, snap.data, snap.dataSize, layoutCopy))
+	{
+		if (entry.isOverride)
+		{
+			if (!entry.failWarned)
+			{
+				Warning(eDLL_T::RTECH,
+					"[SETTINGS-DISK] override '%s' donor string fields could not be copied -- stock stays\n",
+					entry.assetName.c_str());
+				entry.failWarned = true;
+				ModSystem_MarkOverrideRefused("settings", entry.assetName.c_str(), "donor strings not usable");
+			}
+		}
+		else
+			Warning(eDLL_T::RTECH,
+				"[SETTINGS-DISK] donor '%s' for '%s' string fields could not be copied -- skip\n",
+				entry.donorName.c_str(), entry.assetName.c_str());
+		SettingsDisk_AbandonBuild(layoutCopy, nameDup, dataBlock, snap.data, snap.dataSize, true);
+		return false;
+	}
+
+	char* stringsCopy = SettingsDisk_CloneHeaderStrings(snap.strings, snap.data, snap.dataSize, layoutCopy);
+
 	SettingsHeader* hdr = new (std::nothrow) SettingsHeader();
 	if (!hdr)
 	{
-		free(nameDup);
-		delete[] dataBlock;
+		free(stringsCopy);
+		SettingsDisk_AbandonBuild(layoutCopy, nameDup, dataBlock, snap.data, snap.dataSize, true);
 		return false;
 	}
 	memset(hdr, 0, sizeof(*hdr));
-	hdr->layoutHeader = snap.layoutHeader;
+	const uint32_t nUniqueId = entry.isOverride ? snap.uniqueId : entry.uniqueId;
+	if (entry.isOverride)
+		entry.uniqueId = nUniqueId;
+	hdr->layoutHeader = layoutCopy;
 	hdr->data         = dataBlock;
 	hdr->name         = nameDup;
-	hdr->strings      = snap.strings;
-#if defined(CLIENT_DLL)
-	hdr->assetRefs    = snap.assetRefs;
-#endif // CLIENT_DLL
-	hdr->uniqueId     = entry.uniqueId;
+	hdr->strings      = stringsCopy;
+	hdr->uniqueId     = nUniqueId;
 	hdr->dataSize     = snap.dataSize;
-	// mods/modOps stay zero.
+	// mods/modOps stay zero. assetRefs stays null: those pointers belong to the donor pak.
 
 	int fieldsWritten = 0;
 	int fieldsSkipped = 0;
 	for (const PendingField& pf : entry.fields)
 	{
-		SettingsDisk_WriteField(dataBlock, snap.dataSize, snap.layoutHeader, pf,
+		SettingsDisk_WriteField(dataBlock, snap.dataSize, layoutCopy, pf,
 			entry.assetName.c_str(), &fieldsWritten, &fieldsSkipped);
 	}
 
@@ -762,7 +1389,7 @@ static bool SettingsDisk_TryBuildEntry(
 	Msg(eDLL_T::RTECH,
 		"[SETTINGS-DISK] built '%s' donor='%s' layout='%s' uniqueId=%u written=%d skipped=%d (attempt %d)\n",
 		entry.assetName.c_str(), entry.donorName.c_str(),
-		snap.layoutName ? snap.layoutName : "?",
+		snap.layoutName[0] ? snap.layoutName : "?",
 		entry.uniqueId, fieldsWritten, fieldsSkipped, entry.buildAttempts);
 #endif // CLIENT_DLL
 
@@ -895,10 +1522,24 @@ static void SettingsDisk_MakeAssetName(const char* relPathNoExt, char* out, size
 }
 
 //-----------------------------------------------------------------------------
+static std::string SettingsDisk_NormalizePath(const std::string& path)
+{
+	std::string out = path;
+	for (char& c : out)
+	{
+		if (c == '\\')
+			c = '/';
+		else
+			c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+	}
+	return out;
+}
+
 struct ScanState
 {
 	const char* root = s_settingsDiskBasePath;
 	const CModSystem::ModInstance_t* mod = nullptr; // null while scanning platform/settings
+	const std::unordered_set<std::string>* skipFiles = nullptr;
 	std::unordered_map<uint64_t, std::string> modOwner;
 	std::unordered_set<uint64_t> modConflicts;
 	std::unordered_map<uint64_t, PendingEntry> pendingByGuid;
@@ -914,6 +1555,12 @@ static void SettingsDisk_ScanDir(ScanState& st, const char* relDir, int depth);
 
 static void SettingsDisk_TryLoadFile(ScanState& st, const char* relPathWithJson)
 {
+	if (st.skipFiles)
+	{
+		const std::string full = SettingsDisk_NormalizePath(std::string(st.root) + relPathWithJson);
+		if (st.skipFiles->find(full) != st.skipFiles->end())
+			return;
+	}
 	// Each scope gets its own budget so one mod cannot starve the others.
 	if (static_cast<size_t>(st.filesFound) >= SETTINGS_DISK_MAX_FILES
 		|| static_cast<size_t>(st.filesFoundTotal) >= SETTINGS_DISK_MAX_FILES * 16)
@@ -1074,6 +1721,46 @@ static void SettingsDisk_ParseAll(void)
 	// Mod settings come after platform/settings, which wins any name both define.
 	if (ModSystem()->IsEnabled())
 	{
+		std::unordered_set<std::string> skipSources;
+		std::vector<ModOverrideEntry_t> overrideList;
+		ModSystem_CollectOverrides("settings", overrideList, true);
+		for (const ModOverrideEntry_t& ov : overrideList)
+		{
+			const PakGuid_t guid = Pak_StringToGuid(ov.key.c_str());
+			if (!guid)
+				continue;
+			if (st.pendingByGuid.find(guid) != st.pendingByGuid.end())
+			{
+				ModSystem_MarkOverrideRefused("settings", ov.key.c_str(), "platform/settings wins");
+				continue;
+			}
+			std::string sourceRel;
+			if (!ModOverrides_SettingsSourceRel(ov.value.c_str(), sourceRel))
+				continue;
+			std::string full = ov.basePath + sourceRel;
+			V_FixSlashes(&full[0], '\\');
+			skipSources.insert(SettingsDisk_NormalizePath(full));
+
+			PendingEntry entry;
+			entry.guid = guid;
+			entry.isOverride = true;
+			if (!SettingsDisk_ParseJsonFile(full.c_str(), ov.key.c_str(), entry))
+			{
+				++st.failed;
+				Warning(eDLL_T::RTECH,
+					"[SETTINGS-DISK] override '%s' source could not be read -- stock stays\n", ov.key.c_str());
+				ModSystem_MarkOverrideRefused("settings", ov.key.c_str(), "source JSON unreadable");
+				continue;
+			}
+			entry.assetName = ov.key;
+			entry.donorName = ov.key;
+			entry.hasPreferredUid = false;
+			entry.preferredUid = 0;
+			entry.uniqueId = 0;
+			entry.isOverride = true;
+			st.pendingByGuid.emplace(guid, std::move(entry));
+		}
+
 		ModSystem()->LockModList();
 		FOR_EACH_VEC(ModSystem()->GetResolvedModList(), i)
 		{
@@ -1088,6 +1775,7 @@ static void SettingsDisk_ParseAll(void)
 
 			st.root = root;
 			st.mod = mod;
+			st.skipFiles = &skipSources;
 			st.filesFound = 0;
 			st.fileCapWarned = false;
 			SettingsDisk_ScanDir(st, "", 0);
@@ -1096,6 +1784,7 @@ static void SettingsDisk_ParseAll(void)
 
 		st.root = s_settingsDiskBasePath;
 		st.mod = nullptr;
+		st.skipFiles = nullptr;
 
 		for (const uint64_t guid : st.modConflicts)
 			st.pendingByGuid.erase(guid);
@@ -1110,12 +1799,23 @@ static void SettingsDisk_ParseAll(void)
 	for (const auto& kv : s_pendingByGuid)
 	{
 		s_guidIndex.insert(kv.first);
-		s_uidToGuid.emplace(kv.second.uniqueId, kv.first);
+		if (!kv.second.isOverride)
+			s_uidToGuid.emplace(kv.second.uniqueId, kv.first);
 	}
 
 #if !defined(CLIENT_DLL)
+	s_packedDonors.clear();
+	s_overrideGuids.clear();
+	for (const auto& kv : s_pendingByGuid)
+	{
+		if (kv.second.isOverride)
+			s_overrideGuids.push_back(kv.first);
+	}
 	s_pendingRemaining.store(static_cast<int>(s_pendingByGuid.size()), std::memory_order_relaxed);
 #endif // !CLIENT_DLL
+
+	if (!s_pendingByGuid.empty())
+		Msg(eDLL_T::RTECH, "[SETTINGS-DISK] %zu settings asset(s) to build\n", s_pendingByGuid.size());
 
 	if (st.failed > 0)
 	{
@@ -1129,6 +1829,11 @@ static void SettingsDisk_EnsureParsed(void)
 {
 	if (!s_patternsReady)
 		return;
+#if !defined(CLIENT_DLL)
+	// The scan runs once and reads the mod list, and paks publish before that list exists.
+	if (!ModSystem()->IsInitDone())
+		return;
+#endif // !CLIENT_DLL
 	std::call_once(s_parseOnce, SettingsDisk_ParseAll);
 }
 
@@ -1150,9 +1855,17 @@ static void SettingsDisk_TryBuildPending(void)
 		{
 			if (!entry.giveUpWarned)
 			{
-				Warning(eDLL_T::RTECH,
-					"[SETTINGS-DISK] donor '%s' for '%s' never became available after %d attempt(s) -- giving up\n",
-					entry.donorName.c_str(), entry.assetName.c_str(), entry.buildAttempts);
+				if (entry.isOverride)
+				{
+					Warning(eDLL_T::RTECH,
+						"[SETTINGS-DISK] override '%s' donor never became available after %d attempt(s) -- stock stays\n",
+						entry.assetName.c_str(), entry.buildAttempts);
+					ModSystem_MarkOverrideRefused("settings", entry.assetName.c_str(), "donor asset not resident");
+				}
+				else
+					Warning(eDLL_T::RTECH,
+						"[SETTINGS-DISK] donor '%s' for '%s' never became available after %d attempt(s) -- giving up\n",
+						entry.donorName.c_str(), entry.assetName.c_str(), entry.buildAttempts);
 				entry.giveUpWarned = true;
 			}
 			continue;
@@ -1165,7 +1878,7 @@ static void SettingsDisk_TryBuildPending(void)
 		if (!entry.header)
 		{
 			const PakGuid_t donorGuid = Pak_StringToGuid(entry.donorName.c_str());
-			if (!SettingsDisk_FindAsset(donorGuid))
+			if (!SettingsDisk_FindPackedAsset(donorGuid))
 				continue;
 
 			if (!SettingsDisk_TryBuildEntry(entry, &fieldsWritten, &fieldsSkipped))
@@ -1177,7 +1890,18 @@ static void SettingsDisk_TryBuildPending(void)
 		}
 
 		int slotIndex = -1;
-		if (!SettingsDisk_InsertAsset(entry.guid, entry.header, &slotIndex))
+		if (entry.isOverride)
+		{
+			void* const existing = SettingsDisk_SlotHeader(entry.guid, nullptr);
+			if (existing && existing != entry.header)
+				s_packedDonors[entry.guid] = existing;
+			if (!SettingsDisk_ReplaceAsset(entry.guid, entry.header, &slotIndex))
+			{
+				++entry.buildAttempts;
+				continue;
+			}
+		}
+		else if (!SettingsDisk_InsertAsset(entry.guid, entry.header, &slotIndex))
 		{
 			++entry.buildAttempts;
 			continue;
@@ -1192,10 +1916,31 @@ static void SettingsDisk_TryBuildPending(void)
 			layoutName = entry.header->layoutHeader->name;
 
 		Msg(eDLL_T::RTECH,
-			"[SETTINGS-DISK] built '%s' donor='%s' layout='%s' uniqueId=%u written=%d skipped=%d (attempt %d) slot=%d\n",
+			"[SETTINGS-DISK] built '%s' donor='%s' layout='%s' uniqueId=%u written=%d skipped=%d (attempt %d) slot=%d%s\n",
 			entry.assetName.c_str(), entry.donorName.c_str(), layoutName,
 			entry.uniqueId, fieldsWritten, fieldsSkipped, entry.buildAttempts,
-			entry.slotIndex);
+			entry.slotIndex, entry.isOverride ? " [override]" : "");
+	}
+}
+
+static void SettingsDisk_EnforceOverrides(void)
+{
+	std::lock_guard<std::mutex> lk(s_buildMutex);
+	for (const uint64_t guid : s_overrideGuids)
+	{
+		const auto it = s_pendingByGuid.find(guid);
+		if (it == s_pendingByGuid.end())
+			continue;
+		PendingEntry& entry = it->second;
+		if (!entry.built || !entry.header)
+			continue;
+		int slotIndex = -1;
+		void* const current = SettingsDisk_SlotHeader(guid, &slotIndex);
+		if (current == entry.header)
+			continue;
+		if (current)
+			s_packedDonors[guid] = current;
+		SettingsDisk_ReplaceAsset(guid, entry.header, &slotIndex);
 	}
 }
 
@@ -1208,6 +1953,8 @@ static __int64 __fastcall Hook_Pak_AssetPublish_S3(void* a1, __int64 a2)
 		SettingsDisk_EnsureParsed();
 		if (s_pendingRemaining.load(std::memory_order_relaxed) > 0)
 			SettingsDisk_TryBuildPending();
+		if (!s_overrideGuids.empty())
+			SettingsDisk_EnforceOverrides();
 	}
 	return result;
 }

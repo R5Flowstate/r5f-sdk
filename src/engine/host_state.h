@@ -9,6 +9,7 @@ extern ConVar sv_modsProfile;
 extern ConVar sv_requiredMods;
 extern ConVar sv_allowedMods;
 extern ConVar sv_modPolicy;
+extern ConVar sv_engine_mods;
 void ModPolicy_GetEffectiveRequired(CUtlVector<CUtlString>& out);
 void ModPolicy_GetEffectiveAllowed(CUtlVector<CUtlString>& out);
 #endif // !CLIENT_DLL

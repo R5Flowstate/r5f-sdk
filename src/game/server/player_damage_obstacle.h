@@ -23,6 +23,9 @@ typedef __int64 (__fastcall* PFN_PlayerMelee_AttackTraces)(__int64 player, float
 	__int64 a4, void* pFilter, CGameTrace* pTrace);
 inline PFN_PlayerMelee_AttackTraces v_PlayerMelee_AttackTraces = nullptr;
 
+typedef __int64 (__fastcall* PFN_Script_PlayerMelee_AttackTrace)(void* v);
+inline PFN_Script_PlayerMelee_AttackTrace v_Script_PlayerMelee_AttackTrace = nullptr;
+
 bool Obstacle_IsPlayer(const CBaseEntity* const pEntity);
 bool Player_IsDamageBlockedByObstacle(CBaseEntity* const pPlayer, const Vector3D& hitPos);
 
@@ -33,6 +36,7 @@ class VPlayerDamageObstacle : public IDetour
 	{
 		LogFunAdr("CCrossbowBolt__BoltTouch", v_CCrossbowBolt_BoltTouch);
 		LogFunAdr("PlayerMelee_AttackTraces", v_PlayerMelee_AttackTraces);
+		LogFunAdr("Script_PlayerMelee_AttackTrace", v_Script_PlayerMelee_AttackTrace);
 	}
 	virtual void GetFun(void) const;
 	virtual void GetVar(void) const;

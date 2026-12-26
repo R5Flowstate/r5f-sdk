@@ -16,6 +16,7 @@
 #include "trigger_gravity.h"
 #include "vscript_server.h"
 #include "vscript_server_natives.h"
+#include "game/shared/dt_extend.h"
 #include "game/shared/sdk_entity_state.h"
 #include "public/edict.h"
 #include "public/gametrace.h"
@@ -29,7 +30,7 @@
 #include <cstring>
 #include <random>
 
-extern CGlobalVars* gpGlobals;
+#include "game/server/game_globals.h"
 
 static ConVar bridge_missile_expand_contract("bridge_missile_expand_contract", "1", FCVAR_RELEASE,
 	"Fly missiles set up with the S21 InitMissileExpandContract on the S21 path (third phase, "
@@ -522,6 +523,8 @@ static void* Missile_This(HSQUIRRELVM v)
 {
 	void* pEnt = nullptr;
 	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pEnt)) || !pEnt)
+		return nullptr;
+	if (!DTExtend_EntityHasSendTable(pEnt, "DT_Missile"))
 		return nullptr;
 	return pEnt;
 }

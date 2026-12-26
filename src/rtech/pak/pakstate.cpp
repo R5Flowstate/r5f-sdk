@@ -591,6 +591,21 @@ const char* Pak_GetWritePath()
 	return s_pakWritePath;
 }
 
+void* Pak_FindLoadedHead(const PakGuid_t guid)
+{
+	if (!g_pakGlobals || guid <= 1)
+		return nullptr;
+	for (unsigned int probe = 0; probe < PAK_MAX_LOADED_ASSETS; ++probe)
+	{
+		const PakAssetShort_s& asset = g_pakGlobals->loadedAssets[(guid + probe) & PAK_MAX_LOADED_ASSETS_MASK];
+		if (asset.guid <= 1)
+			return nullptr;
+		if (asset.guid == guid)
+			return asset.head;
+	}
+	return nullptr;
+}
+
 /*
 =====================
 Pak_ListPaks_f

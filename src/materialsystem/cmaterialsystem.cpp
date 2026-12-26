@@ -122,7 +122,11 @@ static ConVar mat_alwaysComplain("mat_alwaysComplain", "0", FCVAR_RELEASE | FCVA
 
 static bool Mat_ShouldSuppressMissingLog(const char* const pMaterialName)
 {
-	return (pMaterialName && !V_stricmp(pMaterialName, "error"));
+	if (!pMaterialName)
+		return false;
+
+	// Debug-material init probes engine/lightsprite and discards the result; no S21 pak ships it.
+	return (!V_stricmp(pMaterialName, "error") || !V_stricmp(pMaterialName, "engine/lightsprite"));
 }
 
 CMaterialGlue* CMaterialSystem::FindMaterialEx(CMaterialSystem* pMatSys, const char* pMaterialName, uint8_t nMaterialType, int nUnk, bool bComplain)
@@ -313,9 +317,9 @@ void Material_UnregisterStreaming(void* const pMaterial)
 				if (!s_bTimedOut)
 				{
 					s_bTimedOut = true;
-					Warning(eDLL_T::MS, "[TEXSTREAM-SYNC] feedback build did not finish in 100 ms -- unloading anyway\n");
+					Warning(eDLL_T::MS, "[TEXSTREAM-SYNC] feedback build did not finish in 100 ms -- unload deferred\n");
 				}
-				break;
+				return;
 			}
 			ThreadSleep(0);
 		}

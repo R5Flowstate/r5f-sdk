@@ -5,6 +5,8 @@
 //===========================================================================//
 #include "core/stdafx.h"
 #include <cfloat>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include "common/protocol.h"
 #include "game/shared/shareddefs.h"
@@ -13,21 +15,44 @@
 #include "game/shared/weapon_types.h"
 #include "game/shared/weapon_script_vars.h"
 #include "game/server/movehelper_server.h"
+#include "game/server/parallel_movement.h"
 #include "gameinterface.h"
 #include "player.h"
 #include "player_command.h"
 #include "bridge_cmd_chain.h"
 #include "game/shared/dt_extend.h"
+#include "game/shared/edict_dirty.h"
+#include "game/shared/player_extend_sidecar.h"
+#include "game/shared/activity_s3_to_s21.h"
+#include "trigger_cannon.h"
 #include "translocation.h"
+#include "weapon_deferred_stop.h"
+#include "bot_buttons.h"
 #if defined(SDK_WIP)
-#include "game/server/portal/weapon_portalgun.h"
+#include "slop/portal/server/weapon_portalgun.h"
 #endif // SDK_WIP
 
 #include "engine/server/server.h"
+#include "engine/shared/cmdq_shed.h"
+#include "game/shared/sdk_entity_state.h"
+#include "common/netmessages.h"
 #include "vscript/vscript.h"
 
 // NOTE[ AMOS ]: default tick interval (0.05) * default cvar value (10) = total time buffer of 0.5, which is the default of cvar 'sv_maxunlag'.
 static ConVar sv_maxUserCmdProcessTicks("sv_maxUserCmdProcessTicks", "10", FCVAR_NONE, "Maximum number of client-issued UserCmd ticks that can be replayed in packet loss conditions, 0 to allow no restrictions.");
+
+// The tick budget above was sized for a 20Hz tick; this floor keeps it in seconds so a
+// faster tick never shrinks it below a client's largest legal command frametime.
+static constexpr float USERCMD_PROCESS_BUDGET_MIN_SEC = 0.5f;
+
+static ConVar bridge_usercmd_keep_ms("bridge_usercmd_keep_ms", "300", FCVAR_RELEASE,
+	"[CMDQ-TRIM] unexecuted input the engine may keep queued per player, milliseconds. "
+	"Converted to sv_usercmd_max_queued at the fastest legal command rate "
+	"(usercmd_frametime_min) so the trim is a time window at any frame rate. 0 = stock count.",
+	true, 0.f, true, 1200.f);
+
+// Stock engine keep-cap (sv_usercmd_max_queued default).
+static constexpr int USERCMD_KEEP_STOCK = 40;
 
 //------------------------------------------------------------------------------
 // Purpose: executes a null command for this player
@@ -402,13 +427,44 @@ void Player_ApplyViewPunch(CPlayer* thisptr, const CTakeDamageInfo* inputInfo)
 	CPlayer__ApplyViewPunch(thisptr, inputInfo);
 }
 
+// The S30 client builds its client ragdoll from m_ragdollCreationOrigin/Yaw; the S3 dedi has no
+// such props, so publish the dying player's point in the same tick the ragdoll request goes out.
+static bool __fastcall Player_BecomeRagdoll(CPlayer* pPlayer, const float* pVelocity)
+{
+	if (pPlayer)
+	{
+		TriggerPass_EnsureAbsOrigin(pPlayer);
+		const CBaseEntity* const pEntity = reinterpret_cast<const CBaseEntity*>(pPlayer);
+		const Vector3D& origin = pEntity->Diag_AbsOrigin();
+		const Vector3D& angles = pEntity->Diag_AbsRotation();
+		if (std::isfinite(origin.x) && std::isfinite(origin.y) && std::isfinite(origin.z)
+			&& std::isfinite(angles.y))
+		{
+			const float xyz[3] = { origin.x, origin.y, origin.z };
+			PlayerExtend_SetVecAndF32(pPlayer, offsetof(PlayerExtendWire, m_ragdollCreationOrigin), xyz,
+				offsetof(PlayerExtendWire, m_ragdollCreationYaw), angles.y);
+			MarkEntityEdictDirty(pPlayer);
+		}
+		WeaponDeferredStop_OnOwnerDeath(pPlayer);
+	}
+	return CPlayer__BecomeRagdoll(pPlayer, pVelocity);
+}
+
 // Mode 1 disables timeBase rewind so the clock is a per-command accumulator.
-// Mode 2 also raises sv_clockcorrection_msecs so the push-up never fires.
+// The push-up must stay on: it is what lifts a joining player's clock from 0 to
+// server time, and script stamps effect and weapon times in server time.
 static ConVar bridge_timebase_native("bridge_timebase_native", "1", FCVAR_RELEASE,
 	"[TB-NATIVE] player sim clock model: 1 = disable the engine timeBase rewind so the "
-	"clock is a pure per-command accumulator the client can reproduce; 2 = additionally "
-	"neutralize the push-up correction; 0 = stock engine clock (rewind on).",
-	true, 0.f, true, 2.f);
+	"clock is a pure per-command accumulator the client can reproduce; "
+	"0 = stock engine clock (rewind on).",
+	true, 0.f, true, 1.f);
+
+// The push-up lands the clock half this window behind server time. The client
+// carries hitch time into its next commands, so only time it could not carry
+// (a hitch past two commands' worth, lost commands) reaches the push-up.
+static ConVar bridge_clock_pushup_ms("bridge_clock_pushup_ms", "100", FCVAR_RELEASE,
+	"[TB-NATIVE] mode 1: player clock lag (ms) before the engine push-up correction fires "
+	"(stock 100). Lag is bounded by this value.", true, 100.f, true, 5000.f);
 
 //------------------------------------------------------------------------------
 // Recompute desired clock mode every call so a live convar flip stays consistent.
@@ -418,18 +474,23 @@ static void Bridge_ApplyTimebaseMode(void)
 	const int nMode = bridge_timebase_native.GetInt();
 
 	const int nWantShift = (nMode >= 1) ? 0 : 1;
-	const int nWantPush = (nMode >= 2) ? 2000000000 : 100; // 100 = stock default
+	const int nWantPush = bridge_clock_pushup_ms.GetInt();
+	// The S30 client restores its clock on a push-up but never shifts its timers,
+	// so the engine's player/weapon timer rebase leaves every timer one push ahead.
+	const int nWantRebase = (nMode >= 1 && Bridge_ClientIsS30()) ? 0 : 1;
 
 	static int s_nAppliedShift = -1;
 	static int s_nAppliedPush = -1;
+	static int s_nAppliedRebase = -1;
 
-	if (s_nAppliedShift == nWantShift && s_nAppliedPush == nWantPush)
+	if (s_nAppliedShift == nWantShift && s_nAppliedPush == nWantPush && s_nAppliedRebase == nWantRebase)
 		return;
 
 	ConVar* const pShift = g_pCVar->FindVar("sv_shiftPlayerSimTimeBackwards");
 	ConVar* const pPush = g_pCVar->FindVar("sv_clockcorrection_msecs");
+	ConVar* const pRebase = g_pCVar->FindVar("player_adjustTimersWithTimeBase");
 
-	if (!pShift || !pPush)
+	if (!pShift || !pPush || !pRebase)
 	{
 		static bool s_bWarnedUnregistered = false;
 
@@ -444,11 +505,13 @@ static void Bridge_ApplyTimebaseMode(void)
 
 	pShift->SetValue(nWantShift);
 	pPush->SetValue(nWantPush);
+	pRebase->SetValue(nWantRebase);
 	s_nAppliedShift = nWantShift;
 	s_nAppliedPush = nWantPush;
+	s_nAppliedRebase = nWantRebase;
 
-	Msg(eDLL_T::SERVER, "[TB-NATIVE] clock mode applied: rewind=%s pushup=%s\n",
-		(nWantShift == 0) ? "OFF" : "stock", (nWantPush != 100) ? "OFF" : "stock");
+	Msg(eDLL_T::SERVER, "[TB-NATIVE] clock mode applied: rewind=%s pushup=%d ms timer rebase=%s\n",
+		(nWantShift == 0) ? "OFF" : "stock", nWantPush, (nWantRebase == 0) ? "OFF" : "stock");
 
 	// host_limitlocal must stay 1: one usercmd per client frame. Never override it.
 	static bool s_bCheckedCmdPerFrame = false;
@@ -467,6 +530,44 @@ static void Bridge_ApplyTimebaseMode(void)
 					"outrun server time and starve the execution gate\n");
 		}
 	}
+}
+
+//------------------------------------------------------------------------------
+// The engine trims the queue to the newest sv_usercmd_max_queued commands on every
+// simulate call, executed or not. Keep that a time window, not a command count.
+//------------------------------------------------------------------------------
+static void Bridge_ApplyUserCmdKeepCap(void)
+{
+	static ConVar* s_pKeep = nullptr;
+	static ConVar* s_pFtMin = nullptr;
+	static int s_nApplied = -1;
+
+	if (!s_pKeep)
+		s_pKeep = g_pCVar->FindVar("sv_usercmd_max_queued");
+	if (!s_pFtMin)
+		s_pFtMin = g_pCVar->FindVar("usercmd_frametime_min");
+	if (!s_pKeep || !s_pFtMin)
+		return;
+
+	int nWant = USERCMD_KEEP_STOCK;
+	const float flKeep = bridge_usercmd_keep_ms.GetFloat() * 0.001f;
+	const float flFtMin = s_pFtMin->GetFloat();
+
+	if (flKeep > 0.0f && flFtMin > 0.0f)
+	{
+		nWant = static_cast<int>(ceilf(flKeep / flFtMin));
+		nWant = Clamp(nWant, USERCMD_KEEP_STOCK, MAX_QUEUED_COMMANDS_PROCESS);
+	}
+
+	if (nWant == s_nApplied && s_pKeep->GetInt() == nWant)
+		return;
+
+	s_pKeep->SetValue(nWant);
+	s_nApplied = nWant;
+
+	Msg(eDLL_T::SERVER, "[CMDQ-TRIM] sv_usercmd_max_queued = %d (%.0fms at %.1f cmd/s)\n",
+		nWant, static_cast<double>(flKeep * 1000.0f),
+		flFtMin > 0.0f ? static_cast<double>(1.0f / flFtMin) : 0.0);
 }
 
 static ConVar bridge_gate_trace("bridge_gate_trace", "0", FCVAR_DEVELOPMENTONLY,
@@ -513,6 +614,19 @@ static constexpr float CMDQ_MIN_FRAMETIME = 0.003f;
 
 // Below this speed (units/s, squared) a grounded player with no input is at rest.
 static constexpr float CMDQ_REST_SPEED_SQR = 1.0f;
+
+static ConVar bridge_cmdqueue_move_shave_frac("bridge_cmdqueue_move_shave_frac", "0.25", FCVAR_RELEASE,
+	"[CMDQ-GOV] while the queued window only moves (no fire, zoom or switch), shave at most "
+	"this fraction of each command's frametime. The execution gate admits exactly the arrival "
+	"rate, so without it a backlog from any stall stands as input latency for as long as the "
+	"player keeps moving. 0 = never shave while moving.",
+	true, 0.f, true, 1.f);
+
+static ConVar bridge_cmdqueue_move_shave_min_ms("bridge_cmdqueue_move_shave_min_ms", "50", FCVAR_RELEASE,
+	"[CMDQ-GOV] smallest backlog over the target, milliseconds, that the movement shave acts on. "
+	"Every shaved command shows up as a prediction correction, so ordinary queue jitter is left "
+	"alone and only a stall's backlog is drained.",
+	true, 0.f, true, 1000.f);
 
 static ConVar bridge_cmdqueue_slack_ms("bridge_cmdqueue_slack_ms", "15", FCVAR_RELEASE,
 	"[CMDQ] largest curTime slack granted per simulate call, milliseconds. Raised to "
@@ -601,7 +715,7 @@ static bool Player_QueuedCommandsHoldFireOrSwitch(const CPlayer* const player, c
 
 	for (int i = 0; i < nCount; ++i)
 	{
-		if (player->Cmdq_QueuedCommandButtons(i) & (IN_ATTACK | IN_ATTACK2 | IN_ZOOM))
+		if (player->Cmdq_QueuedCommandButtons(i) & (IN_ATTACK | BOTBTN_ZOOM | BOTBTN_ZOOM_TOGGLE))
 			return true;
 
 		if (player->Cmdq_QueuedCommandCycleslot(i) != nBaseSlot
@@ -638,6 +752,205 @@ static bool Player_QueuedCommandsMove(const CPlayer* const player, const int nCo
 	return false;
 }
 
+static ConVar bridge_cmdqueue_shed("bridge_cmdqueue_shed", "1", FCVAR_RELEASE,
+	"[CMDQ-SHED] a client that announces sdk_cmdq_shed drops the oversupply from its own coming "
+	"commands, which it predicts, instead of the server shaving commands it already predicted. "
+	"The server shave stays the fallback past bridge_cmdqueue_shed_fallback_ms. 0 = server shave only.");
+
+static ConVar bridge_cmdqueue_shed_frac("bridge_cmdqueue_shed_frac", "0.25", FCVAR_RELEASE,
+	"[CMDQ-SHED] most of each client command's frametime a shed request may drop.",
+	true, 0.05f, true, 0.9f);
+
+static ConVar bridge_cmdqueue_shed_min_ms("bridge_cmdqueue_shed_min_ms", "5", FCVAR_RELEASE,
+	"[CMDQ-SHED] smallest unrequested excess over the target, milliseconds, worth a request.",
+	true, 1.f, true, 100.f);
+
+static ConVar bridge_cmdqueue_shed_fallback_ms("bridge_cmdqueue_shed_fallback_ms", "250", FCVAR_RELEASE,
+	"[CMDQ-SHED] excess over the target, milliseconds, past which the server also shaves for a "
+	"shedding client: one that stops paying, or a stall too large to wait out.",
+	true, 50.f, true, 2000.f);
+
+struct CmdqShed_s
+{
+	uint32_t m_nOwner;   // entity handle of the player this slot belongs to
+	uint32_t m_nSeq;
+	double   m_dSentAt;  // Plat_FloatTime of the last request
+	float    m_flAmount; // seconds asked for by the last request
+	float    m_flWindow; // seconds the client needs to pay it
+	float    m_flRtt;
+};
+static CmdqShed_s s_cmdqShed[MAX_PLAYERS];
+
+//------------------------------------------------------------------------------
+// Purpose: the client's shed capability, from its connect userinfo.
+//------------------------------------------------------------------------------
+static bool Player_CmdqShedCapable(const CPlayer* const player)
+{
+	const int nSlot = player->GetEdict() - 1;
+	if (!bridge_cmdqueue_shed.GetBool() || nSlot < 0 || nSlot >= MAX_PLAYERS || player->IsBot())
+		return false;
+	return g_pServer->GetClientExtended(nSlot)->IsCmdqShedCapable();
+}
+
+static CmdqShed_s& Player_CmdqShedSlot(const CPlayer* const player)
+{
+	CmdqShed_s& s = s_cmdqShed[player->GetEdict() - 1];
+	const uint32_t nOwner = SDKEntityState_GetHandle(player).Raw();
+	if (s.m_nOwner != nOwner)
+	{
+		s = CmdqShed_s{};
+		s.m_nOwner = nOwner;
+	}
+	return s;
+}
+
+//------------------------------------------------------------------------------
+// Purpose: requested time the queue cannot show yet: the request travels one way,
+// the shortened commands travel back, and the client pays over m_flWindow.
+//------------------------------------------------------------------------------
+static float Player_CmdqShedOutstanding(const CmdqShed_s& s, const double dNow)
+{
+	if (s.m_flAmount <= 0.0f)
+		return 0.0f;
+	const float flPaid = static_cast<float>(dNow - s.m_dSentAt) - s.m_flRtt;
+	if (flPaid <= 0.0f)
+		return s.m_flAmount;
+	if (flPaid >= s.m_flWindow)
+		return 0.0f;
+	return s.m_flAmount * (1.0f - flPaid / s.m_flWindow);
+}
+
+//------------------------------------------------------------------------------
+// Purpose: ask the client to drop flExcess from its coming commands.
+// Output: false when the request could not be sent.
+//------------------------------------------------------------------------------
+static bool Player_CmdqShedRequest(const CPlayer* const player, CmdqShed_s& s, float flExcess, const double dNow)
+{
+	const int nSlot = player->GetEdict() - 1;
+	CClient* const pClient = g_pServer->GetClient(nSlot);
+	CNetChan* const pChan = pClient ? pClient->GetNetChan() : nullptr;
+	if (!pClient || !pClient->IsActive() || !pChan)
+		return false;
+
+	const float flFrac = bridge_cmdqueue_shed_frac.GetFloat();
+	flExcess = Min(flExcess, CMDQ_SHED_MAX_REQUEST);
+
+	CmdqShedFrame_t frame;
+	frame.nMagic = CMDQ_SHED_MAGIC;
+	frame.nSeq = ++s.m_nSeq;
+	frame.flShed = flExcess;
+	frame.flFrac = flFrac;
+
+	NET_ScriptMessage msg;
+	msg.InitWrite();
+	msg.m_bIsTyped = false;
+	msg.SetReliable(false);
+	msg.m_DataOut.WriteBytes(&frame, sizeof(frame));
+	if (msg.m_DataOut.IsOverflowed() || !pClient->SendNetMsgEx(&msg, false, false, false))
+		return false;
+
+	const float flRtt = pChan->GetAvgLatency(FLOW_OUTGOING);
+	s.m_dSentAt = dNow;
+	s.m_flAmount = flExcess;
+	s.m_flRtt = (flRtt > 0.0f && flRtt < 1.0f) ? flRtt : 0.1f;
+	// Commands come at least every tick; the client drops flFrac of each.
+	s.m_flWindow = flExcess / flFrac + TICK_INTERVAL * 2.0f;
+
+	static uint32_t s_nRequests = 0;
+	if (++s_nRequests <= 64 || (s_nRequests % 256) == 0)
+		Msg(eDLL_T::SERVER, "[CMDQ-SHED] #%u slot %d seq %u asked the client to drop %.4fs (at most %.0f%% of each command)\n",
+			s_nRequests, nSlot, frame.nSeq, flExcess, flFrac * 100.0f);
+	return true;
+}
+
+static ConVar bridge_clock_jump_probe("bridge_clock_jump_probe", "1", FCVAR_RELEASE,
+	"[TB-JUMP] log when a player's sim clock moves by more than the frametimes of the "
+	"commands that ran (engine clock correction). Rate limited.");
+
+static constexpr int CLOCK_PROBE_CMDS = 64;
+
+//------------------------------------------------------------------------------
+// Purpose: report a sim clock step that the executed commands do not explain.
+// Output: the step, 0 when the commands explain the clock.
+//------------------------------------------------------------------------------
+static float Player_ClockJumpProbe(const CPlayer* const player, const float flBefore,
+	const float* const pFt, const int nFt, const int nQueuedBefore, const int nQueuedAfter,
+	const float flCurTime)
+{
+	const int nRun = Max(0, nQueuedBefore - nQueuedAfter);
+	if (nRun > nFt)
+		return 0.0f;
+
+	float flExpected = 0.0f;
+	for (int i = 0; i < nRun; ++i)
+		flExpected += Max(pFt[i], 0.0f);
+
+	const float flAfter = player->GetTimeBase();
+	const float flJump = (flAfter - flBefore) - flExpected;
+
+	// The remainder quantizes to 1/1023 of a tick per command.
+	if (fabsf(flJump) < 0.005f)
+		return 0.0f;
+
+	static uint32_t s_nJumps = 0;
+	if (++s_nJumps <= 64 || (s_nJumps % 256) == 0)
+		Warning(eDLL_T::SERVER,
+			"[TB-JUMP] #%u slot %d clock %.4f -> %.4f, commands ran %.4f, jump %+.4f "
+			"(q=%d run=%d curTime=%.4f lag=%.4f)\n",
+			s_nJumps, player->GetEdict() - 1, flBefore, flAfter, flExpected, flJump,
+			nQueuedBefore, nRun, flCurTime, flCurTime - (flBefore + flExpected));
+	return flJump;
+}
+
+static ConVar bridge_clock_lag_probe("bridge_clock_lag_probe", "0", FCVAR_DEVELOPMENTONLY,
+	"[CLOCK-LAG] every 10 s: how far human players' sim clocks sit behind server time "
+	"after their commands ran, and how many clock jumps the engine made.");
+
+struct ClockLagWindow_s
+{
+	double m_dStartWall;
+	double m_dLagSum;
+	float  m_flLagMax;
+	int    m_nSamples;
+	int    m_nPushUps;
+	int    m_nBackSteps;
+};
+static ClockLagWindow_s s_clockLag;
+
+//------------------------------------------------------------------------------
+// Purpose: sample one human simulate: lag = server time - sim clock after the run.
+//------------------------------------------------------------------------------
+static void Player_ClockLagProbe(const CPlayer* const player, const float flCurTime, const float flJump)
+{
+	const double dNow = Plat_FloatTime();
+	ClockLagWindow_s& w = s_clockLag;
+
+	if (w.m_dStartWall == 0.0)
+		w.m_dStartWall = dNow;
+
+	const float flLag = flCurTime - player->GetTimeBase();
+	w.m_dLagSum += flLag;
+	w.m_flLagMax = (w.m_nSamples == 0) ? flLag : Max(w.m_flLagMax, flLag);
+	++w.m_nSamples;
+
+	if (flJump > 0.0f)
+		++w.m_nPushUps;
+	else if (flJump < 0.0f)
+		++w.m_nBackSteps;
+
+	if (dNow - w.m_dStartWall < 10.0)
+		return;
+
+	Msg(eDLL_T::SERVER,
+		"[CLOCK-LAG] %.0f s: humans' sim clock behind server time avg %.4f max %.4f over %d simulates, "
+		"%d push-up(s), %d back-step(s) (push-up at %d ms)\n",
+		dNow - w.m_dStartWall, w.m_dLagSum / w.m_nSamples, w.m_flLagMax, w.m_nSamples,
+		w.m_nPushUps, w.m_nBackSteps, bridge_clock_pushup_ms.GetInt());
+
+	w = {};
+	w.m_dStartWall = dNow;
+}
+
 //------------------------------------------------------------------------------
 // Purpose: run physics simulation for player
 // Input: *player (this) -
@@ -645,12 +958,47 @@ static bool Player_QueuedCommandsMove(const CPlayer* const player, const int nCo
 // adjustTimeBase -
 //------------------------------------------------------------------------------
 // Positive lead: sim clock is ahead of server time, so queued cmds are held.
+static bool Player_PhysicsSimulateBody(CPlayer* player, int numPerIteration, bool adjustTimeBase);
+
 bool Player_PhysicsSimulate(CPlayer* player, int numPerIteration, bool adjustTimeBase)
 {
+	if (ParallelMove_Enabled())
+		return ParallelMove_PlayerRound(player, numPerIteration, adjustTimeBase, &Player_PhysicsSimulateBody);
+	return Player_PhysicsSimulateBody(player, numPerIteration, adjustTimeBase);
+}
+
+static bool Player_PhysicsSimulateBody(CPlayer* player, int numPerIteration, bool adjustTimeBase)
+{
+	if (!player->IsBot())
+	{
+		static int s_nLastPredState = -1;
+		const uint8_t* const pRaw = reinterpret_cast<const uint8_t*>(player);
+		const int nState = pRaw[0x6104] | (pRaw[0x6105] << 8) | (pRaw[0x6106] << 16);
+		if (nState != s_nLastPredState)
+		{
+			s_nLastPredState = nState;
+			const char* const pszPredict = g_pEngineServer ? g_pEngineServer->GetClientConVarValue(player->GetEdict(), "cl_predict") : nullptr;
+			const char* const pszWeapons = g_pEngineServer ? g_pEngineServer->GetClientConVarValue(player->GetEdict(), "cl_predictweapons") : nullptr;
+			const char* const pszLag = g_pEngineServer ? g_pEngineServer->GetClientConVarValue(player->GetEdict(), "cl_lagcompensation") : nullptr;
+			const char* const pszRate = g_pEngineServer ? g_pEngineServer->GetClientConVarValue(player->GetEdict(), "cl_updaterate_mp") : nullptr;
+			const char* const pszFov = g_pEngineServer ? g_pEngineServer->GetClientConVarValue(player->GetEdict(), "cl_fovScale") : nullptr;
+			const char* const pszMods = g_pEngineServer ? g_pEngineServer->GetClientConVarValue(player->GetEdict(), "sdk_mods") : nullptr;
+			Warning(eDLL_T::SERVER, "[PRED-STATE] slot %d lag %d predicts %d predEnabled %d | userinfo cl_predict='%s' cl_predictweapons='%s' cl_lagcompensation='%s' | rate='%s' fov='%s' mods='%.40s'\n",
+				player->GetEdict() - 1, pRaw[0x6104], pRaw[0x6105], pRaw[0x6106],
+				pszPredict ? pszPredict : "", pszWeapons ? pszWeapons : "", pszLag ? pszLag : "",
+				pszRate ? pszRate : "", pszFov ? pszFov : "", pszMods ? pszMods : "");
+		}
+	}
+
 	CClientExtended* const cle = g_pServer->GetClientExtended(player->GetEdict() - 1);
-	const int numUserCmdProcessTicksMax = sv_maxUserCmdProcessTicks.GetInt();
+	int numUserCmdProcessTicksMax = sv_maxUserCmdProcessTicks.GetInt();
+
+	if (numUserCmdProcessTicksMax > 0 && TICK_INTERVAL > 0.0f)
+		numUserCmdProcessTicksMax = Max(numUserCmdProcessTicksMax,
+			static_cast<int>(ceilf(USERCMD_PROCESS_BUDGET_MIN_SEC / TICK_INTERVAL)));
 
 	Bridge_ApplyTimebaseMode();
+	Bridge_ApplyUserCmdKeepCap();
 
 	if (numUserCmdProcessTicksMax && gpGlobals->gameMode != GameMode_t::SP_MODE) // don't apply this filter in SP games
 		cle->InitializeMovementTimeForUserCmdProcessing(numUserCmdProcessTicksMax, TICK_INTERVAL);
@@ -688,19 +1036,34 @@ bool Player_PhysicsSimulate(CPlayer* player, int numPerIteration, bool adjustTim
 			float flExcess = flCharge
 				- (flTarget + bridge_cmdqueue_slack_ms.GetFloat() * 0.001f);
 
+			// A shedding client pays the excess on commands it has not predicted yet; the
+			// server shave below then only takes what lies past the fallback.
+			if (Player_CmdqShedCapable(player))
+			{
+				CmdqShed_s& shed = Player_CmdqShedSlot(player);
+				const double dNow = Plat_FloatTime();
+				const float flUnrequested = flExcess - Player_CmdqShedOutstanding(shed, dNow);
+				if (flUnrequested >= bridge_cmdqueue_shed_min_ms.GetFloat() * 0.001f)
+					Player_CmdqShedRequest(player, shed, flUnrequested, dNow);
+				flExcess -= bridge_cmdqueue_shed_fallback_ms.GetFloat() * 0.001f;
+			}
+
 			// A compressed hold is a corrupted hold: while the window carries
 			// attack/zoom input or a weapon-switch edge the backlog drains with
 			// intact frametimes instead of being shaved.
 			const int nWindow = Min(nQueuedBefore, MAX_QUEUED_COMMANDS_PROCESS);
-			const bool bHoldWindow = Player_QueuedCommandsHoldFireOrSwitch(player, nWindow)
-				|| Player_QueuedCommandsMove(player, nWindow);
+			const bool bFireWindow = Player_QueuedCommandsHoldFireOrSwitch(player, nWindow);
+			const bool bMoveWindow = !bFireWindow && Player_QueuedCommandsMove(player, nWindow);
+			const float flMoveFrac = bridge_cmdqueue_move_shave_frac.GetFloat();
+			const bool bHoldWindow = bFireWindow || (bMoveWindow && (flMoveFrac <= 0.0f
+				|| flExcess < bridge_cmdqueue_move_shave_min_ms.GetFloat() * 0.001f));
 
 			if (bHoldWindow)
 			{
 				static uint32_t s_nGovSkips = 0;
 				if (++s_nGovSkips <= 4 || (s_nGovSkips % 512) == 0)
-					DevMsg(eDLL_T::SERVER, "[CMDQ-GOV] skip shave: fire/switch/movement window (q=%d charge=%.4f)\n",
-						nQueuedBefore, flCharge);
+					DevMsg(eDLL_T::SERVER, "[CMDQ-GOV] skip shave: %s window (q=%d charge=%.4f)\n",
+						bFireWindow ? "fire/switch" : "movement", nQueuedBefore, flCharge);
 			}
 
 			if (!bHoldWindow && flExcess > 0.001f)
@@ -711,7 +1074,12 @@ bool Player_PhysicsSimulate(CPlayer* player, int numPerIteration, bool adjustTim
 				for (int i = 0; i < nCount && flExcess > 0.0f; ++i)
 				{
 					const float flFt = player->Cmdq_QueuedCommandFrameTime(i);
-					const float flCut = Min(flExcess, flFt - CMDQ_MIN_FRAMETIME);
+					// A moving player lands where the client did not predict by the
+					// shaved time times speed; a bounded cut keeps that under a unit.
+					const float flRoom = bMoveWindow
+						? Min(flFt * flMoveFrac, flFt - CMDQ_MIN_FRAMETIME)
+						: flFt - CMDQ_MIN_FRAMETIME;
+					const float flCut = Min(flExcess, flRoom);
 
 					if (flCut <= 0.0f)
 						continue;
@@ -727,12 +1095,12 @@ bool Player_PhysicsSimulate(CPlayer* player, int numPerIteration, bool adjustTim
 					flHeadFrameTime = player->Cmdq_QueuedCommandFrameTime(0);
 
 					static uint32_t s_nGovLogs = 0;
-					if (++s_nGovLogs <= 8 || (s_nGovLogs % 512) == 0)
+					if (++s_nGovLogs <= 64 || (s_nGovLogs % 256) == 0)
 						Warning(eDLL_T::SERVER,
 							"[CMDQ-GOV] #%u slot %d shaved %.4fs of oversupply "
-							"(q=%d charge=%.4f target=%.4f)\n",
+							"(q=%d charge=%.4f target=%.4f move=%d)\n",
 							s_nGovLogs, player->GetEdict() - 1, flShaved,
-							nQueuedBefore, flCharge, flTarget);
+							nQueuedBefore, flCharge, flTarget, bMoveWindow ? 1 : 0);
 				}
 			}
 		}
@@ -757,7 +1125,27 @@ bool Player_PhysicsSimulate(CPlayer* player, int numPerIteration, bool adjustTim
 		}
 	}
 
+	const int nRunCountBefore = PlayerMove_RunCount(player);
+	// The client advances its clock by exactly the frametimes it predicted; any
+	// other step here (push-up correction) desyncs every absolute stamp.
+	const bool bClockProbe = bridge_clock_jump_probe.GetBool() && !player->IsBot();
+	const float flTimeBaseBefore = bClockProbe ? player->GetTimeBase() : 0.0f;
+	float flQueuedFt[CLOCK_PROBE_CMDS];
+	const int nProbeCmds = bClockProbe ? Min(nQueuedBefore, CLOCK_PROBE_CMDS) : 0;
+	for (int i = 0; i < nProbeCmds; ++i)
+		flQueuedFt[i] = player->Cmdq_QueuedCommandFrameTime(i);
+
 	const bool bResult = CPlayer__PhysicsSimulate(player, numPerIteration, adjustTimeBase);
+	const int nRanNow = PlayerMove_RunCount(player) - nRunCountBefore;
+
+	if (bClockProbe)
+	{
+		const float flJump = Player_ClockJumpProbe(player, flTimeBaseBefore, flQueuedFt, nProbeCmds,
+			nQueuedBefore, player->Cmdq_QueuedCommandCount(), flSavedCurTime + flSlack);
+
+		if (bridge_clock_lag_probe.GetBool())
+			Player_ClockLagProbe(player, flSavedCurTime, flJump);
+	}
 
 	if (flSlack > 0.0f)
 	{
@@ -766,9 +1154,22 @@ bool Player_PhysicsSimulate(CPlayer* player, int numPerIteration, bool adjustTim
 	}
 
 	const int nQueuedAfter = player->Cmdq_QueuedCommandCount();
-	const int nRun = Max(0, nQueuedBefore - nQueuedAfter);
+	const int nDequeued = Max(0, nQueuedBefore - nQueuedAfter);
+	const int nRun = Min(nDequeued, Max(0, nRanNow));
+	const int nTrimmed = nDequeued - nRun;
 
 	CmdChain_Bump(CMDCHAIN_SIM_EXECUTED, static_cast<uint64_t>(nRun));
+
+	if (nTrimmed > 0)
+	{
+		CmdChain_Bump(CMDCHAIN_SIM_TRIMMED, static_cast<uint64_t>(nTrimmed));
+
+		static uint32_t s_nTrimLogs = 0;
+		if (!player->IsBot() && (++s_nTrimLogs <= 8 || (s_nTrimLogs % 256) == 0))
+			Warning(eDLL_T::SERVER,
+				"[CMDQ-TRIM] #%u slot %d: engine discarded %d unexecuted command(s) (q=%d -> %d)\n",
+				s_nTrimLogs, player->GetEdict() - 1, nTrimmed, nQueuedBefore, nQueuedAfter);
+	}
 	CmdChain_Bump(CMDCHAIN_SIM_QUEUE_LEFT, static_cast<uint64_t>(Max(0, nQueuedAfter)));
 
 	if ((player->GetEdict() - 1) == 0)
@@ -844,6 +1245,12 @@ CC_CreateFakePlayer_f
 */
 static void CC_CreateFakePlayer_f(const CCommand& args)
 {
+	if (UTIL_GetCommandClient() != nullptr)
+	{
+		Warning(eDLL_T::SERVER, "sv_addbot: rejected, server console only\n");
+		return;
+	}
+
 	if (!g_pServer->IsActive())
 		return;
 
@@ -898,4 +1305,6 @@ void VPlayer::Detour(const bool bAttach) const
 {
 	DetourSetup(&CPlayer__PhysicsSimulate, &Player_PhysicsSimulate, bAttach);
 	DetourSetup(&CPlayer__ApplyViewPunch, &Player_ApplyViewPunch, bAttach);
+	if (CPlayer__BecomeRagdoll)
+		DetourSetup(&CPlayer__BecomeRagdoll, &Player_BecomeRagdoll, bAttach);
 }

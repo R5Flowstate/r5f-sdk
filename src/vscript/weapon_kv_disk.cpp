@@ -22,8 +22,6 @@
 
 // MemAllocator_s ABI: the object's first qword is Alloc(self, size, align, flag).
 typedef void* (__fastcall* RTechAlloc_fn)(void* self, size_t size, size_t align, int flag);
-// GetSymbolString(this=symbol-table object, unsigned symbol) -> const char*.
-typedef const char* (__fastcall* KVGetSymStr_fn)(void* self, unsigned int symbol);
 
 static ConVar weapon_kv_disk(
 	"weapon_kv_disk", "1", FCVAR_RELEASE,
@@ -39,28 +37,6 @@ static std::mutex s_diskGroupsMtx;
 
 // Per-build diagnostics (reset each BuildDiskWeaponGroup call).
 static thread_local int s_tls_nUnsignedNegRecovered = 0;
-
-// Engine KeyValues node offsets (not SDK tier1 KeyValues).
-static inline void*    KVN_Sub (void* n) { return *reinterpret_cast<void**>(reinterpret_cast<char*>(n) + 0x30); }
-static inline void*    KVN_Peer(void* n) { return *reinterpret_cast<void**>(reinterpret_cast<char*>(n) + 0x28); }
-static inline uint8_t  KVN_Type(void* n) { return *reinterpret_cast<uint8_t*>(reinterpret_cast<char*>(n) + 0x06); }
-static inline const char* KVN_Str(void* n) { return *reinterpret_cast<const char**>(reinterpret_cast<char*>(n) + 0x08); }
-static inline int      KVN_Int (void* n) { return *reinterpret_cast<int*>(reinterpret_cast<char*>(n) + 0x18); }
-static inline float    KVN_Flt (void* n) { return *reinterpret_cast<float*>(reinterpret_cast<char*>(n) + 0x18); }
-
-// Resolve a node's key name via the engine symbol table (name symbol = 24 bits
-// at node+3). Returns a persistent symbol-table string (no copy needed).
-static const char* KVN_Name(void* n)
-{
-	if (!g_pKVSymbolTable_S21)
-		return nullptr;
-	const unsigned int symbol =
-		static_cast<unsigned int>(*reinterpret_cast<uint8_t*>(reinterpret_cast<char*>(n) + 0x03))
-		| (static_cast<unsigned int>(*reinterpret_cast<uint16_t*>(reinterpret_cast<char*>(n) + 0x04)) << 8);
-	void** vtbl = *reinterpret_cast<void***>(g_pKVSymbolTable_S21);
-	KVGetSymStr_fn getSym = reinterpret_cast<KVGetSymStr_fn>(vtbl[4]);   // vtable+0x20
-	return getSym(g_pKVSymbolTable_S21, symbol);
-}
 
 // Exact rtech HashName -- aligned variant for 4-aligned strings, unaligned else
 // (same result; matches the pak + parser KVKEY hashes). Returns the u32 keyHash.
@@ -159,70 +135,79 @@ static const char* KV_DupString(void* gh, RTechAlloc_fn alloc, const char* s)
 	return reinterpret_cast<const char*>(buf);
 }
 
-// 24B KVValue from a leaf; numeric strings become INT/FLOAT.
-static void KV_SetValue(char* v, void* node, uint8_t dt, void* gh, RTechAlloc_fn alloc)
+// 24B KVValue from a text value; numeric strings become INT/FLOAT.
+static void KV_SetValueString(char* const v, const char* s, void* const gh, RTechAlloc_fn alloc)
 {
+	if (!s)
+		s = "";
+
 	// KVValue: dataType@0xC (0=INT,1=FLOAT,2=STRING), value@0x10 (8B union).
-	if (dt == 1)   // KeyValues STRING
+	if (KV_IsPlainNumeric(s))
 	{
-		const char* s = KVN_Str(node);
-		if (KV_IsPlainNumeric(s))
+		int iv = 0;
+		if (KV_TryParseInt32(s, &iv))
 		{
-			int iv = 0;
-			if (KV_TryParseInt32(s, &iv))
-			{
-				*reinterpret_cast<long long*>(v + 0x10) = static_cast<long long>(iv);
-				*reinterpret_cast<uint32_t*>(v + 0x0C) = 0;   // INT
-				return;
-			}
-			char* end = nullptr;
-			const double fv = strtod(s, &end);
-			if (end && *end == '\0')
-			{
-				*reinterpret_cast<uint32_t*>(v + 0x14) = 0;
-				*reinterpret_cast<float*>(v + 0x10) = static_cast<float>(fv);
-				*reinterpret_cast<uint32_t*>(v + 0x0C) = 1;   // FLOAT
-				return;
-			}
+			*reinterpret_cast<long long*>(v + 0x10) = static_cast<long long>(iv);
+			*reinterpret_cast<uint32_t*>(v + 0x0C) = 0;   // INT
+			return;
 		}
-		// Vectors ("0 13 -0.15"), paths, enum names, multipliers ("*0.85"), etc.
-		// Deep-copy so the group does not alias the transient KeyValues tree.
-		*reinterpret_cast<const char**>(v + 0x10) = KV_DupString(gh, alloc, s);
-		*reinterpret_cast<uint32_t*>(v + 0x0C) = 2;            // STRING
+		char* end = nullptr;
+		const double fv = strtod(s, &end);
+		if (end && *end == '\0')
+		{
+			*reinterpret_cast<uint32_t*>(v + 0x14) = 0;
+			*reinterpret_cast<float*>(v + 0x10) = static_cast<float>(fv);
+			*reinterpret_cast<uint32_t*>(v + 0x0C) = 1;   // FLOAT
+			return;
+		}
 	}
-	else if (dt == 2 || dt == 4)   // KeyValues INT
+	// Vectors ("0 13 -0.15"), paths, enum names, multipliers ("*0.85"), etc.
+	// Deep-copy into the rtech heap so the value outlives the parse tree.
+	*reinterpret_cast<const char**>(v + 0x10) = KV_DupString(gh, alloc, s);
+	*reinterpret_cast<uint32_t*>(v + 0x0C) = 2;            // STRING
+}
+
+static void KV_SetValueFromSdk(char* const v, KeyValues* const node, void* const gh, RTechAlloc_fn alloc)
+{
+	switch (node->GetDataType())
 	{
-		*reinterpret_cast<long long*>(v + 0x10) = static_cast<long long>(KVN_Int(node));
+	case TYPE_STRING:
+		KV_SetValueString(v, node->GetString(), gh, alloc);
+		break;
+	case TYPE_INT:
+	case TYPE_PTR:
+		*reinterpret_cast<long long*>(v + 0x10) = static_cast<long long>(node->GetInt(nullptr, 0));
 		*reinterpret_cast<uint32_t*>(v + 0x0C) = 0;            // INT
-	}
-	else if (dt == 3)   // KeyValues FLOAT
-	{
+		break;
+	case TYPE_FLOAT:
 		*reinterpret_cast<uint32_t*>(v + 0x14) = 0;
-		*reinterpret_cast<float*>(v + 0x10) = KVN_Flt(node);
+		*reinterpret_cast<float*>(v + 0x10) = node->GetFloat(nullptr, 0.0f);
 		*reinterpret_cast<uint32_t*>(v + 0x0C) = 1;            // FLOAT
-	}
-	else   // wstring/uint64/other -- absent in weapon KV; safe INT 0.
-	{
+		break;
+	default:   // wstring/uint64/other -- absent in weapon KV; safe INT 0.
 		*reinterpret_cast<long long*>(v + 0x10) = 0;
 		*reinterpret_cast<uint32_t*>(v + 0x0C) = 0;
+		break;
 	}
 }
 
-// Recursively build KVGroup `outGroup` from the children of KeyValues `kvNode`.
+// Recursively build KVGroup `outGroup` from the children of SDK KeyValues `kvNode`.
 // outGroup must be a zeroed 48B block; its keyName/keyHash are set by the caller.
-static void KV_BuildGroup(void* kvNode, void* outGroup, void* gh,
-						  RTechAlloc_fn alloc, int depth, int& nV, int& nG)
+static void KV_BuildGroup(KeyValues* const kvNode, void* const outGroup, void* const gh,
+	RTechAlloc_fn alloc, const int depth, int& nV, int& nG)
 {
 	char* const g = reinterpret_cast<char*>(outGroup);
 	if (depth > 64)
 		return;
 
-	// Count value-children and group-children (dataType byte 0 == group).
 	uint16_t valueCount = 0, groupCount = 0;
 	int guard = 0;
-	for (void* c = KVN_Sub(kvNode); c && ++guard < 8192; c = KVN_Peer(c))
+	for (KeyValues* c = kvNode->GetFirstSubKey(); c && ++guard < 8192; c = c->GetNextKey())
 	{
-		if (KVN_Type(c) == 0) ++groupCount; else ++valueCount;
+		if (c->GetDataType() == TYPE_NONE)
+			++groupCount;
+		else
+			++valueCount;
 	}
 	nV = valueCount; nG = groupCount;
 
@@ -238,15 +223,16 @@ static void KV_BuildGroup(void* kvNode, void* outGroup, void* gh,
 
 	uint16_t vi = 0, gi = 0;
 	guard = 0;
-	for (void* c = KVN_Sub(kvNode); c && ++guard < 8192; c = KVN_Peer(c))
+	for (KeyValues* c = kvNode->GetFirstSubKey(); c && ++guard < 8192; c = c->GetNextKey())
 	{
-		// Symbol-table name strings are process-lifetime; no copy needed.
-		const char* name = KVN_Name(c);
+		// Node names come from the KeyValues symbol pool; the parsed tree is kept
+		// for the process lifetime, so no copy is needed.
+		const char* const name = c->GetName();
 		const uint32_t h = KV_Hash(name);
-		const uint8_t dt = KVN_Type(c);
-		if (dt == 0)   // subgroup
+		if (c->GetDataType() == TYPE_NONE)   // subgroup
 		{
-			if (!groups || gi >= groupCount) continue;
+			if (!groups || gi >= groupCount)
+				continue;
 			char* sg = groups + static_cast<size_t>(gi++) * 48;
 			std::memset(sg, 0, 48);
 			*reinterpret_cast<const char**>(sg + 0x00) = name;
@@ -256,12 +242,13 @@ static void KV_BuildGroup(void* kvNode, void* outGroup, void* gh,
 		}
 		else           // value
 		{
-			if (!values || vi >= valueCount) continue;
+			if (!values || vi >= valueCount)
+				continue;
 			char* v = values + static_cast<size_t>(vi++) * 24;
 			std::memset(v, 0, 24);
 			*reinterpret_cast<const char**>(v + 0x00) = name;
 			*reinterpret_cast<uint32_t*>(v + 0x08) = h;
-			KV_SetValue(v, c, dt, gh, alloc);
+			KV_SetValueFromSdk(v, c, gh, alloc);
 		}
 	}
 }
@@ -318,10 +305,74 @@ static bool WeaponKV_DeclaredByMod(const char* weaponName, const CModSystem::Mod
 	return false;
 }
 
-// Enabled mods serve only files they own; the base GAME load above always wins.
+static constexpr ssize_t kWeaponKVDiskMaxBytes = 4 * 1024 * 1024;
+
+static bool WeaponKV_ReadWholeFile(const char* const pszPath, const char* const pszPathID, std::string& out)
+{
+	if (!pszPath || !pszPath[0] || !FileSystem())
+		return false;
+
+	const FileHandle_t hFile = FileSystem()->Open(pszPath, "rb", pszPathID);
+	if (!hFile)
+		return false;
+
+	const ssize_t nSize = FileSystem()->Size(hFile);
+	bool bOk = false;
+	if (nSize > 0 && nSize <= kWeaponKVDiskMaxBytes)
+	{
+		out.resize(static_cast<size_t>(nSize));
+		const ssize_t nRead = FileSystem()->Read(&out[0], nSize, hFile);
+		bOk = nRead == nSize;
+	}
+	FileSystem()->Close(hFile);
+	return bOk;
+}
+
+static bool WeaponKV_ReadModFile(const char* const pszModRel, std::string& out,
+	char* const pszUsed, const size_t nUsed)
+{
+	if (pszUsed && nUsed)
+		pszUsed[0] = '\0';
+
+	if (WeaponKV_ReadWholeFile(pszModRel, "GAME", out))
+	{
+		if (pszUsed && nUsed)
+			V_strncpy(pszUsed, pszModRel, nUsed);
+		return true;
+	}
+
+	char exeDir[MAX_PATH] = {};
+	if (!GetModuleFileNameA(NULL, exeDir, sizeof(exeDir)))
+		return false;
+	char* pSlash = strrchr(exeDir, '\\');
+	if (!pSlash)
+		pSlash = strrchr(exeDir, '/');
+	if (!pSlash)
+		return false;
+	*pSlash = '\0';
+
+	char abs[MAX_PATH * 2] = {};
+	if (_snprintf_s(abs, sizeof(abs), _TRUNCATE, "%s\\%s", exeDir, pszModRel) <= 0)
+		return false;
+	for (char* q = abs; *q; ++q)
+	{
+		if (*q == '/')
+			*q = '\\';
+	}
+
+	if (WeaponKV_ReadWholeFile(abs, nullptr, out))
+	{
+		if (pszUsed && nUsed)
+			V_strncpy(pszUsed, abs, nUsed);
+		return true;
+	}
+	return false;
+}
+
+// Enabled mods serve only files they own; the base install always wins.
 // A declared (non-namespaced) name must also be absent from the packed data and
 // claimed by exactly one enabled mod, so a mod can never replace a stock weapon.
-static bool LoadModWeaponGroup(void* rootKV, void* ifs, const char* weaponName)
+static bool LoadModWeaponText(const char* const weaponName, std::string& outText)
 {
 	if (!WeaponKV_NameIsSafe(weaponName) || !ModSystem()->IsEnabled())
 		return false;
@@ -362,41 +413,17 @@ static bool LoadModWeaponGroup(void* rootKV, void* ifs, const char* weaponName)
 			&& !(bDeclaredUsable && WeaponKV_DeclaredByMod(weaponName, mod)))
 			continue;
 
-		CUtlString modRel = mod->GetBasePath() + rel;
-		if (v_KV_LoadFromFile_S21(rootKV, ifs, modRel.String(), 0, 0, "GAME", nullptr))
+		const CUtlString modRel = mod->GetBasePath() + rel;
+		char used[MAX_PATH * 2] = {};
+		if (WeaponKV_ReadModFile(modRel.String(), outText, used, sizeof(used)))
 		{
-			Msg(eDLL_T::FS, "[WEAP-DISK] loaded '%s' from mod '%s' (GAME '%s')\n",
-				weaponName, mod->id.String(), modRel.String());
+			Msg(eDLL_T::FS, "[WEAP-DISK] loaded '%s' from mod '%s' ('%s')\n",
+				weaponName, mod->id.String(), used);
 			bLoaded = true;
 			break;
 		}
-
-		char exeDir[MAX_PATH] = {};
-		if (GetModuleFileNameA(NULL, exeDir, sizeof(exeDir)))
-		{
-			char* pSlash = strrchr(exeDir, '\\');
-			if (!pSlash)
-				pSlash = strrchr(exeDir, '/');
-			if (pSlash)
-				*pSlash = '\0';
-
-			char abs[MAX_PATH * 2] = {};
-			_snprintf_s(abs, sizeof(abs), _TRUNCATE, "%s\\%s", exeDir, modRel.String());
-			for (char* q = abs; *q; ++q)
-			{
-				if (*q == '/')
-					*q = '\\';
-			}
-
-			if (v_KV_LoadFromFile_S21(rootKV, ifs, abs, 0, 0, NULL, nullptr))
-			{
-				Msg(eDLL_T::FS, "[WEAP-DISK] loaded '%s' from mod '%s' (abs '%s')\n",
-					weaponName, mod->id.String(), abs);
-				bLoaded = true;
-				break;
-			}
-		}
 	}
+
 	ModSystem()->UnlockModList();
 	return bLoaded;
 }
@@ -407,23 +434,30 @@ static void* BuildDiskWeaponGroup(const char* weaponName)
 	if (!globalHeap || !g_pKVSymbolTable_S21 || !v_KVHashAligned_S21 || !v_KVHashUnaligned_S21)
 		return nullptr;
 
-	// IBaseFileSystem sub-object lives at (*g_pFullFileSystem) + 8.
-	if (!g_pFullFileSystem || !*g_pFullFileSystem)
+	if (!WeaponKV_NameIsSafe(weaponName))
+	{
+		Warning(eDLL_T::FS, "[WEAP-DISK] refused unsafe weapon name\n");
 		return nullptr;
-	void* const ifs = reinterpret_cast<void*>(
-		reinterpret_cast<uintptr_t>(*g_pFullFileSystem) + 8);
+	}
 
+	std::string text;
 	char rel[260];
 	std::snprintf(rel, sizeof(rel), "scripts/weapons/%s.txt", weaponName);
-
-	// Zeroed buffer is a valid empty engine KeyValues (no vtable).
-	alignas(16) unsigned char rootKV[0x60];
-	std::memset(rootKV, 0, sizeof(rootKV));
-
-	if (!v_KV_LoadFromFile_S21(rootKV, ifs, rel, 0, 0, "GAME", nullptr))
+	const bool bLoaded = WeaponKV_ReadWholeFile(rel, "GAME", text);
+	if (!bLoaded)
 	{
-		if (!LoadModWeaponGroup(rootKV, ifs, weaponName))
+		if (!LoadModWeaponText(weaponName, text))
 			return nullptr;
+	}
+
+	ModSystem_ApplyWeaponPatches(weaponName, text);
+
+	// The tree is kept for the process lifetime; group names alias its symbol strings.
+	KeyValues* const rootKV = new KeyValues("WeaponData");
+	if (!rootKV->LoadFromBuffer(weaponName, text.c_str(), nullptr, nullptr))
+	{
+		Warning(eDLL_T::FS, "[WEAP-DISK] '%s' failed to parse; packed data stays\n", weaponName);
+		return nullptr;
 	}
 
 	RTechAlloc_fn alloc = *reinterpret_cast<RTechAlloc_fn*>(globalHeap);
@@ -434,7 +468,7 @@ static void* BuildDiskWeaponGroup(const char* weaponName)
 
 	// Root group name = the file's outer block name (cosmetic; the caller reads
 	// the group's children, not its own name).
-	const char* rootName = KVN_Name(rootKV);
+	const char* const rootName = rootKV->GetName();
 	*reinterpret_cast<const char**>(reinterpret_cast<char*>(group) + 0x00) = rootName;
 	*reinterpret_cast<uint32_t*>(reinterpret_cast<char*>(group) + 0x08) = KV_Hash(rootName);
 
@@ -444,8 +478,13 @@ static void* BuildDiskWeaponGroup(const char* weaponName)
 	(void)nV;
 	(void)nG;
 
-	// STRING payloads are heap copies; the KeyValues tree is not freed.
 	return group;
+}
+
+void WeaponKVDisk_DropCache(void)
+{
+	std::lock_guard<std::mutex> lk(s_diskGroupsMtx);
+	s_diskGroups.clear();
 }
 
 //-----------------------------------------------------------------------------

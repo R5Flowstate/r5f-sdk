@@ -1,0 +1,6 @@
+# Line ending policy: preserve every file's committed bytes exactly.
+# `-text` disables EOL conversion on checkin and checkout for all files, so a
+# fresh clone on any machine (local or CI runner) reproduces the exact bytes
+# the /Brepro release builds were built from. Change a file's line endings only
+# by committing the changed bytes deliberately; do not normalize in bulk.
+* -text

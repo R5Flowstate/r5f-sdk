@@ -17,9 +17,11 @@
 #include <cmath>
 #include <cstdint>
 
+#include "public/worldsize.h"
+
 inline constexpr int SOURCE_PUSH_MAX_VOLUMES = 1024;
 inline constexpr float SOURCE_PUSH_MAX_SPEED = 10000.0f;
-inline constexpr float SOURCE_PUSH_MAX_COORD = 65536.0f;
+inline constexpr float SOURCE_PUSH_MAX_COORD = MAX_WORLD_COORD_FLOAT;
 
 // Boost mode: the fastest a run of pushes can make the player's horizontal speed.
 inline constexpr float SOURCE_PUSH_BOOST_MAX_SPEED = 3500.0f;

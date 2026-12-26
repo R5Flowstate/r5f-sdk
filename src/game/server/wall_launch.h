@@ -26,4 +26,9 @@ class VWallLaunch : public IDetour
 };
 ///////////////////////////////////////////////////////////////////////////////
 
+bool WallLaunch_HasUsed(void* pPlayer);
+
+// The client's m_lastJumpWasWallHighJump: launched, and no ground, new wall or jump since.
+bool WallLaunch_LastJumpWasHighJump(void* pPlayer);
+
 #endif // WALL_LAUNCH_H

@@ -396,6 +396,24 @@ static ConVar sdk_pred_attacktime_cmp_only("sdk_pred_attacktime_cmp_only", "1", 
 	"[WEAP-CLOCK] Bipolar unset equalize for m_attackTimeThisFrame (either side <=1 "
 	"while the other is live). Compare-only, no live repair. 1=on (default).");
 
+// The server is the only writer of status effects, and on a clean ack the engine
+// restores the newest predicted record over the decoded members. Equalizing the
+// compare therefore holds the local player's effects at their last rebase value.
+static ConVar sdk_pred_secombo_mask("sdk_pred_secombo_mask", "0", FCVAR_RELEASE,
+	"[PRED-AUTH] Equalize the seComboVars compare so a server status-effect change "
+	"never forces a rebase. 0=native compare (default; the local player adopts every "
+	"server change), 1=masked (local effects only update on unrelated rebases).");
+
+// A server-only status-effect change (a shield regen restacks its effect every
+// regen step) is a field-only mismatch, but the rebase it forces replays from the
+// server origin, so the cross-engine drift the origin tolerance hides becomes an
+// eye jump that lights the prediction-error icon while moving.
+static ConVar sdk_pred_status_adopt("sdk_pred_status_adopt", "1", FCVAR_RELEASE,
+	"[PRED-SE-ADOPT] Carry a server status-effect change into the acked record and every "
+	"newer predicted record that still holds the old value, so the ack is clean and the "
+	"next restore installs the server value. 1=on (default), 0=native compare (rebase "
+	"per server change).");
+
 // idealSequence residual is authorship/timing on a 1:1 seqtable (parity proven), not
 // a namespace translator case. CLIENT_TIMING+repair was a regression (latched stale
 // deploy). NO_ERRORCHECK only drops the field from had-errors; wire still applies.
@@ -852,10 +870,20 @@ static const PredAuthEntry_t s_authTable[] =
 	//-------------------------------------------------------------------
 	// CLIENT_TIMING_COMPARE_ONLY
 	//-------------------------------------------------------------------
-	{ "seComboVars", PredAuthClass_t::CLIENT_TIMING_COMPARE_ONLY, AUTH_SCOPE_ANY, nullptr, nullptr, 0,
-		"status-effect packed dword: server copy is authoritative-ish bookkeeping (server-only apply/pack writer); repairing the live member would change semantics." },
+	{ "seComboVars", PredAuthClass_t::CLIENT_TIMING_COMPARE_ONLY, AUTH_SCOPE_ANY, nullptr, &sdk_pred_secombo_mask, 0,
+		"status-effect packed dword, server-written CONTENT. Masked, a clean ack restores the stale predicted value, so server-only effects (placement meters, scans) reach the local player only on unrelated rebases. Gated off by default." },
 	{ "m_lastUCmdSimulationTicks", PredAuthClass_t::CLIENT_TIMING_COMPARE_ONLY, AUTH_SCOPE_ANY, nullptr, nullptr, 0,
 		"FIELD_INTEGER twin of the timeBase sawtooth: pure sim-bookkeeping the client recomputes per cmd; repairing the live member would change semantics." },
+
+	//-------------------------------------------------------------------
+	// SERVER_ADOPT
+	//-------------------------------------------------------------------
+	{ "seComboVars", PredAuthClass_t::SERVER_ADOPT, AUTH_SCOPE_PLAYER, nullptr, &sdk_pred_status_adopt, 0,
+		"status-effect slot, copied from the networked array each update. Server-authored; adopted forward instead of rebasing." },
+	{ "seTimeEnd", PredAuthClass_t::SERVER_ADOPT, AUTH_SCOPE_PLAYER, nullptr, &sdk_pred_status_adopt, 0,
+		"timed status-effect expiry, same slot and author as seComboVars." },
+	{ "seEaseOut", PredAuthClass_t::SERVER_ADOPT, AUTH_SCOPE_PLAYER, nullptr, &sdk_pred_status_adopt, 0,
+		"timed status-effect fade, same slot and author as seComboVars." },
 
 	//-------------------------------------------------------------------
 	// TOLERANCE (Shape B)
@@ -1181,12 +1209,13 @@ static void PredAuth_ValidateTable(void)
 {
 	int nConflicts = 0;
 	int nTiming = 0, nCmpOnly = 0, nTol = 0, nTransplant = 0, nSimDiv = 0, nContent = 0, nSat = 0;
-	int nNoErrChk = 0, nForceErrChk = 0;
+	int nNoErrChk = 0, nForceErrChk = 0, nAdopt = 0;
 
 	for (int i = 0; i < kAuthTableCount; ++i)
 	{
 		switch (s_authTable[i].eClass)
 		{
+		case PredAuthClass_t::SERVER_ADOPT:               ++nAdopt;       break;
 		case PredAuthClass_t::CLIENT_TIMING:              ++nTiming;      break;
 		case PredAuthClass_t::CLIENT_TIMING_COMPARE_ONLY: ++nCmpOnly;     break;
 		case PredAuthClass_t::TOLERANCE:                  ++nTol;         break;
@@ -1251,8 +1280,8 @@ static void PredAuth_ValidateTable(void)
 	}
 
 	Warning(eDLL_T::CLIENT,
-		"[PRED-AUTH] table validated: %d entries (timing=%d cmpOnly=%d tol=%d transplant=%d simDiv=%d sat=%d noErrChk=%d forceErrChk=%d content=%d) conflicts=%d\n",
-		kAuthTableCount, nTiming, nCmpOnly, nTol, nTransplant, nSimDiv, nSat, nNoErrChk, nForceErrChk, nContent, nConflicts);
+		"[PRED-AUTH] table validated: %d entries (timing=%d cmpOnly=%d tol=%d transplant=%d simDiv=%d sat=%d noErrChk=%d forceErrChk=%d adopt=%d content=%d) conflicts=%d\n",
+		kAuthTableCount, nTiming, nCmpOnly, nTol, nTransplant, nSimDiv, nSat, nNoErrChk, nForceErrChk, nAdopt, nContent, nConflicts);
 }
 
 //-----------------------------------------------------------------------------
@@ -1265,6 +1294,7 @@ enum { kClockDrvSlotMax = 32 }; // player gates + weapon fire/kick/idle stamps
 enum { kByteMaskSlotMax = 4 };
 enum { kSatSlotMax = 4 };
 enum { kStampSlotMax = 24 };
+enum { kAdoptSlotMax = 48 };   // 10 endless + 10 timed x 3 status-effect fields
 
 enum AuthDmapKind_t { AUTHKIND_ANY = 0, AUTHKIND_PLAYER, AUTHKIND_WEAPON, AUTHKIND_VIEWMODEL };
 
@@ -1296,6 +1326,10 @@ struct AuthCache_t
 	// once-written stamp family (sdk_pred_tol_time rows): record + member offsets
 	int stampN; int stampOff[kStampSlotMax]; int stampMOff[kStampSlotMax];
 	const PredAuthEntry_t* stampEntry[kStampSlotMax];
+
+	// SERVER_ADOPT -- record offset + width
+	int adoptN; int adoptOff[kAdoptSlotMax]; int adoptSize[kAdoptSlotMax];
+	const PredAuthEntry_t* adoptEntry[kAdoptSlotMax];
 
 	int orgOff; // m_localOrigin packed offset; -1 if unbound
 };
@@ -1461,6 +1495,25 @@ static void PredAuth_BindOneEntry(AuthCache_t* pc, int e, uintptr_t td, const ch
 				"[PRED-UNFED-MISS] '%s' matched by name but fieldType=%d has no "
 				"width handler -- left UNMASKED on dmap=0x%p\n",
 				name, type, reinterpret_cast<void*>(dmap));
+		}
+		break;
+	}
+	case PredAuthClass_t::SERVER_ADOPT:
+	{
+		const int w = AuthWidthForType(type, cnt);
+		if (w > 0 && pc->adoptN < kAdoptSlotMax)
+		{
+			pc->adoptOff[pc->adoptN]   = *reinterpret_cast<int*>(td + TD_FLATOFFSET1);
+			pc->adoptSize[pc->adoptN]  = w;
+			pc->adoptEntry[pc->adoptN] = &ent;
+			++pc->adoptN;
+			matched[e] = true;
+		}
+		else if (!matched[e])
+		{
+			Warning(eDLL_T::CLIENT,
+				"[PRED-SE-ADOPT] '%s' type=%d not bound (width %d, %d/%d slots) on dmap=0x%p\n",
+				name, type, w, pc->adoptN, kAdoptSlotMax, reinterpret_cast<void*>(dmap));
 		}
 		break;
 	}
@@ -1683,35 +1736,57 @@ enum { kTdLatchEntMax = 24, kTdLatchSlotMax = 96 };
 
 struct TimeDomainLatch_t
 {
-	void*  pEntity;
-	int    n;
-	int    off[kTdLatchSlotMax];
-	float  flWritten[kTdLatchSlotMax];
+	void*    pEntity;
+	uint32_t nDispatch;   // s_tdDispatchSeq of the last dispatch that ran this entity
+	int      n;
+	int      off[kTdLatchSlotMax];
+	int      packedOff[kTdLatchSlotMax];
+	float    flWritten[kTdLatchSlotMax];
+	float    flRaw[kTdLatchSlotMax];      // the wire value before conversion
 };
 static TimeDomainLatch_t s_tdLatch[kTdLatchEntMax] = {};
 static unsigned s_tdLatchCmd = 0;
+static uint32_t s_tdDispatchSeq = 0;
+
+static ConVar bridge_time_domain_rebase_revert("bridge_time_domain_rebase_revert", "1", FCVAR_RELEASE,
+	"[TIME-DOMAIN] on an ack that rebases prediction, put every converted stamp back to its "
+	"wire value. The rebase installs the server's timeBase, so a stamp left in the client's "
+	"domain is off by clientTb-serverTb for the whole replay (knockback windows, ride stamps). "
+	"1=on (default), 0=leave converted (legacy).");
 
 static void TimeDomain_ResetLatches(void)
 {
 	for (int i = 0; i < kTdLatchEntMax; ++i)
 	{
 		s_tdLatch[i].pEntity = nullptr;
+		s_tdLatch[i].nDispatch = 0;
 		s_tdLatch[i].n = 0;
 	}
 }
 
-static TimeDomainLatch_t* TimeDomain_LatchFor(void* pEntity)
+static TimeDomainLatch_t* TimeDomain_FindLatch(void* pEntity)
 {
 	for (int i = 0; i < kTdLatchEntMax; ++i)
 	{
 		if (s_tdLatch[i].pEntity == pEntity)
 			return &s_tdLatch[i];
 	}
+	return nullptr;
+}
+
+static TimeDomainLatch_t* TimeDomain_LatchFor(void* pEntity)
+{
+	if (TimeDomainLatch_t* const pFound = TimeDomain_FindLatch(pEntity))
+	{
+		pFound->nDispatch = s_tdDispatchSeq;
+		return pFound;
+	}
 	for (int i = 0; i < kTdLatchEntMax; ++i)
 	{
 		if (!s_tdLatch[i].pEntity)
 		{
 			s_tdLatch[i].pEntity = pEntity;
+			s_tdLatch[i].nDispatch = s_tdDispatchSeq;
 			s_tdLatch[i].n = 0;
 			return &s_tdLatch[i];
 		}
@@ -1724,13 +1799,13 @@ static TimeDomainLatch_t* TimeDomain_LatchFor(void* pEntity)
 	return nullptr;
 }
 
-// Shadow cell for one flat offset, or null when the row has no room left.
-static float* TimeDomain_LatchSlot(TimeDomainLatch_t* pLatch, int nOff)
+// Shadow cell index for one flat offset, or -1 when the row has no room left.
+static int TimeDomain_LatchSlot(TimeDomainLatch_t* pLatch, int nOff, int nPackedOff)
 {
 	for (int i = 0; i < pLatch->n; ++i)
 	{
 		if (pLatch->off[i] == nOff)
-			return &pLatch->flWritten[i];
+			return i;
 	}
 	if (pLatch->n >= kTdLatchSlotMax)
 	{
@@ -1738,12 +1813,14 @@ static float* TimeDomain_LatchSlot(TimeDomainLatch_t* pLatch, int nOff)
 		if (++s_nFull <= 2)
 			Warning(eDLL_T::CLIENT, "[TIME-DOMAIN] latch slots exhausted (%d/entity) -- "
 				"remaining stamps convert unlatched and will drift\n", kTdLatchSlotMax);
-		return nullptr;
+		return -1;
 	}
 	const int i = pLatch->n++;
 	pLatch->off[i] = nOff;
+	pLatch->packedOff[i] = nPackedOff;
 	pLatch->flWritten[i] = 0.f;   // never equals a live stamp (>1.0 gate below)
-	return &pLatch->flWritten[i];
+	pLatch->flRaw[i] = 0.f;
+	return i;
 }
 
 static bool TimeDomain_ResolveFlatOff(uintptr_t dmap, const char* want, int* pOff0, int* pOff1)
@@ -1775,7 +1852,7 @@ static bool TimeDomain_ResolveFlatOff(uintptr_t dmap, const char* want, int* pOf
 
 // serverTimeBase from live members (just-applied network), clientTimeBase from
 // the predicted slot for nCmd. Prefers m_currentFramePlayer.timeBase; falls
-// back to ticks*interval + remainder (interval 0.05 = 20Hz dedi).
+// back to ticks*interval + remainder.
 static bool TimeDomain_ComputeDelta(void* pPlayer, unsigned int nCmd, float* pDelta,
 	TdReason_t* pReason)
 {
@@ -1792,7 +1869,7 @@ static bool TimeDomain_ComputeDelta(void* pPlayer, unsigned int nCmd, float* pDe
 	// Exact-command lookup: the native walks its ring and returns null unless a
 	// slot's command number equals nCmd, so a record here is never stale.
 	if (pReason) *pReason = TD_NO_RECORD;
-	void* pPredState = C_BaseEntity__GetPredictedEntityState(pPlayer, nCmd);
+	void* pPredState = PredState_Get(pPlayer, nCmd);
 	if (!pPredState)
 		return false;
 	const uint8_t* pPredicted = EntField<uint8_t*>(pPredState, STATE_SERIALIZED_DATA);
@@ -1826,8 +1903,8 @@ static bool TimeDomain_ComputeDelta(void* pPlayer, unsigned int nCmd, float* pDe
 			const int nTicksCli = *reinterpret_cast<const int*>(pPredicted + t1);
 			const float flRemSrv = *reinterpret_cast<const float*>(pLive + r0);
 			const float flRemCli = *reinterpret_cast<const float*>(pPredicted + r1);
-			// dedi / S21 client both run 0.05s tick interval for this bridge.
-			constexpr float kInterval = 0.05f;
+			const float flLive = PredNative_TickInterval();
+			const float kInterval = flLive > 0.f ? flLive : 0.05f;
 			tbSrv = static_cast<float>(nTicksSrv) * kInterval + flRemSrv;
 			tbCli = static_cast<float>(nTicksCli) * kInterval + flRemCli;
 			bResolved = true;
@@ -1918,8 +1995,18 @@ static void TimeDomain_ConvertEntity(void* pEntity, unsigned int nCmd, float flD
 			continue;
 		if (name && !strcmp(name, "m_lastUCmdSimulationRemainderTime"))
 			continue;
-		// The dedi writes these from the per-command clock, which already matches the client's.
-		if (name && (!strcmp(name, "m_jumpPadDebounceExpireTime") || !strcmp(name, "m_prevJumpPressTime")))
+		// Per-command clocks. Both engines stamp these after setting curtime and
+		// latestPredictedTime to that command's timeBase, so the relative rebase
+		// already cancels an epoch gap. Shifting them here applies the gap twice
+		// and the melee gates flag on every press.
+		if (name && (!strcmp(name, "m_jumpPadDebounceExpireTime")
+			|| !strcmp(name, "m_prevJumpPressTime")
+			|| !strcmp(name, "m_flNextAttack")
+			|| !strcmp(name, "m_meleePressTime")
+			|| !strcmp(name, "m_raiseFromMeleeEndTime")
+			|| !strcmp(name, "attackStartTime")
+			|| !strcmp(name, "attackHitEntityTime")
+			|| !strcmp(name, "attackLastHitNonWorldEntity")))
 			continue;
 
 		const int off0 = *reinterpret_cast<int*>(td + TD_FLATOFFSET0);
@@ -1934,16 +2021,21 @@ static void TimeDomain_ConvertEntity(void* pEntity, unsigned int nCmd, float flD
 
 		// A stamp still holding the number this hook wrote was not re-delivered,
 		// so it is already in the client's domain -- shifting it again ratchets.
-		float* const pShadow = pLatch ? TimeDomain_LatchSlot(pLatch, off0) : nullptr;
-		if (pShadow && *pShadow == v)
+		const int nSlot = pLatch
+			? TimeDomain_LatchSlot(pLatch, off0, *reinterpret_cast<int*>(td + TD_FLATOFFSET1))
+			: -1;
+		if (nSlot >= 0 && pLatch->flWritten[nSlot] == v)
 		{
 			++nLatched;
 			continue;
 		}
 
 		*pVal = v + flDelta;
-		if (pShadow)
-			*pShadow = *pVal;
+		if (nSlot >= 0)
+		{
+			pLatch->flWritten[nSlot] = *pVal;
+			pLatch->flRaw[nSlot] = v;
+		}
 		++nConverted;
 	}
 
@@ -1972,6 +2064,85 @@ float TimeDomain_LastDelta(void)
 	return s_tdOk ? s_tdDelta : (s_tdHeldOk ? s_tdHeldDelta : 0.f);
 }
 
+//-----------------------------------------------------------------------------
+// [TIME-DOMAIN] REBASE REVERT -- an ack with errors replays from record[ack],
+// which the entity PNR packed from the live members after the convert. That
+// record carries the server's timeBase, so every stamp in it must be in the
+// server's domain too, or a window like CKnockBack opens d seconds late on the
+// replay (ground not refused at the shove, landing held past the server's).
+// Only entities this dispatch ran are touched; their pointers are live.
+//-----------------------------------------------------------------------------
+static void TimeDomain_RevertForRebase(unsigned int nCmd)
+{
+	if (!bridge_time_domain_rebase_revert.GetBool() || !bridge_time_domain_convert.GetBool()
+		|| !C_BaseEntity__GetPredictedEntityState || nCmd == 0)
+		return;
+
+	int nEnts = 0, nSlots = 0;
+	float flMaxShift = 0.f;
+	for (int e = 0; e < kTdLatchEntMax; ++e)
+	{
+		TimeDomainLatch_t& latch = s_tdLatch[e];
+		if (!latch.pEntity || latch.nDispatch != s_tdDispatchSeq || latch.n <= 0)
+			continue;
+
+		uint8_t* const pLive = reinterpret_cast<uint8_t*>(latch.pEntity);
+		uint8_t* pOrig = nullptr;
+		const uintptr_t states = EntField<uintptr_t>(latch.pEntity, ENT_SAVED_STATES);
+		if (states)
+		{
+			const uintptr_t originalData = states + STATES_ORIGINALDATA;
+			if (*reinterpret_cast<unsigned char*>(originalData))
+				pOrig = *reinterpret_cast<uint8_t**>(originalData + STATE_SERIALIZED_DATA);
+		}
+		uint8_t* pRec = nullptr;
+		if (void* const pState = PredState_Get(latch.pEntity, nCmd))
+			pRec = EntField<uint8_t*>(pState, STATE_SERIALIZED_DATA);
+
+		int nThis = 0;
+		for (int i = 0; i < latch.n; ++i)
+		{
+			const float flWritten = latch.flWritten[i];
+			const float flRaw = latch.flRaw[i];
+			if (flWritten <= 1.0f || flRaw <= 1.0f || flWritten == flRaw)
+				continue;
+
+			float* const pMember = reinterpret_cast<float*>(pLive + latch.off[i]);
+			if (*pMember == flWritten)
+				*pMember = flRaw;
+
+			const int nPacked = latch.packedOff[i];
+			if (nPacked >= 0 && nPacked <= 0x40000)
+			{
+				if (pOrig && *reinterpret_cast<float*>(pOrig + nPacked) == flWritten)
+					*reinterpret_cast<float*>(pOrig + nPacked) = flRaw;
+				if (pRec && *reinterpret_cast<float*>(pRec + nPacked) == flWritten)
+					*reinterpret_cast<float*>(pRec + nPacked) = flRaw;
+			}
+
+			// Next ack restores the member from originalData; the raw value must read
+			// as already handled or it converts again on top of the adopted clock.
+			latch.flWritten[i] = flRaw;
+			flMaxShift = fmaxf(flMaxShift, fabsf(flWritten - flRaw));
+			++nThis;
+		}
+		if (nThis > 0)
+		{
+			++nEnts;
+			nSlots += nThis;
+		}
+	}
+
+	if (nSlots > 0)
+	{
+		static uint32_t s_nRevert = 0;
+		if (++s_nRevert <= 16 || (s_nRevert & 0xFFu) == 0)
+			Warning(eDLL_T::CLIENT,
+				"[TIME-DOMAIN] #%u rebase at cmd=%u -- %d stamps on %d ents back to wire (max |d|=%.4f)\n",
+				s_nRevert, nCmd, nSlots, nEnts, flMaxShift);
+	}
+}
+
 static void TimeDomain_OnEntity(void* pEntity, unsigned int nCmd)
 {
 	// One reset per clock-domain break; cleared when a fresh delta computes.
@@ -1991,6 +2162,11 @@ static void TimeDomain_OnEntity(void* pEntity, unsigned int nCmd)
 		s_tdOorLatchCleared = false;
 	}
 	s_tdLatchCmd = nCmd;
+
+	// Stamps latched on an earlier ack still sit in the client's domain; a rebase on
+	// this ack has to revert them even when no delta computes or it is zero.
+	if (TimeDomainLatch_t* const pKnown = TimeDomain_FindLatch(pEntity))
+		pKnown->nDispatch = s_tdDispatchSeq;
 
 	// Refresh per-cmd delta from the local player (ent index 1 on this bridge,
 	// or the entity itself when it is the player dmap).
@@ -2199,6 +2375,78 @@ static void DuckRemainder_Apply(void* pEntity)
 }
 
 //-----------------------------------------------------------------------------
+// [PRED-SE-ADOPT] The client never authors these slots, so the true predicted
+// value of every command after the ack is the server's. A newer record whose
+// slot still equals the stale acked value gets the server value; one the client
+// changed itself is left alone.
+//-----------------------------------------------------------------------------
+static void PredAuth_AdoptServerSlots(const AuthCache_t* pc, uintptr_t states, unsigned int nCmd,
+	uint8_t* pPredicted, const uint8_t* pServer)
+{
+	static uint32_t s_nAdoptBoot = 0;
+	if (pc->adoptN <= 0)
+	{
+		if (++s_nAdoptBoot <= 3)
+			Warning(eDLL_T::CLIENT,
+				"[PRED-SE-ADOPT] adoptN=0 (no slots bound) on kind=%s dmap=0x%p -- boot #%u\n",
+				AuthKindName(pc->kind), reinterpret_cast<void*>(pc->dmap), s_nAdoptBoot);
+		return;
+	}
+	if (++s_nAdoptBoot <= 3)
+		Warning(eDLL_T::CLIENT,
+			"[PRED-SE-ADOPT] boot: %d slots bound on kind=%s dmap=0x%p\n",
+			pc->adoptN, AuthKindName(pc->kind), reinterpret_cast<void*>(pc->dmap));
+
+	const int nStart = *reinterpret_cast<const int*>(states + STATES_RING_START);
+	const int nCount = *reinterpret_cast<const int*>(states + STATES_RING_COUNT);
+	if (nStart < 0 || nCount <= 0 || nCount > STATES_RING_CAP)
+		return;
+
+	static uint8_t* s_pNewer[STATES_RING_CAP];
+	int nNewer = 0;
+	for (int i = 0; i < nCount; ++i)
+	{
+		const uintptr_t st = states + STATE_STRIDE * (static_cast<unsigned int>(nStart + i) % STATES_RING_CAP);
+		if (*reinterpret_cast<const int*>(st + STATE_COMMAND) <= static_cast<int>(nCmd))
+			continue;
+		uint8_t* const pRec = *reinterpret_cast<uint8_t**>(st + STATE_SERIALIZED_DATA);
+		if (pRec && pRec != pPredicted)
+			s_pNewer[nNewer++] = pRec;
+	}
+
+	static uint32_t s_nAdopt = 0;
+	for (int s = 0; s < pc->adoptN; ++s)
+	{
+		const PredAuthEntry_t* const ent = pc->adoptEntry[s];
+		if (ent && ent->pGateCvar && !ent->pGateCvar->GetBool())
+			continue;
+
+		const int off = pc->adoptOff[s];
+		const int size = pc->adoptSize[s];
+		if (!memcmp(pPredicted + off, pServer + off, size))
+			continue;
+
+		int nFwd = 0;
+		for (int r = 0; r < nNewer; ++r)
+		{
+			if (memcmp(s_pNewer[r] + off, pPredicted + off, size))
+				continue;
+			memcpy(s_pNewer[r] + off, pServer + off, size);
+			++nFwd;
+		}
+
+		if (++s_nAdopt <= 8 || (s_nAdopt & 0x1FFu) == 0)
+			Warning(eDLL_T::CLIENT,
+				"[PRED-SE-ADOPT] #%u cmd=%u '%s' srv=%08X pred=%08X -> %d of %d newer records\n",
+				s_nAdopt, nCmd, ent ? ent->pszName : "?",
+				*reinterpret_cast<const uint32_t*>(pServer + off),
+				*reinterpret_cast<const uint32_t*>(pPredicted + off), nFwd, nNewer);
+
+		memcpy(pPredicted + off, pServer + off, size);
+	}
+}
+
+//-----------------------------------------------------------------------------
 // PredAuth_Apply -- see pred_authority.h. Behavior-identical restructuring of
 // the former PredDiag_MaskUnfedFields, driven off s_authTable.
 //-----------------------------------------------------------------------------
@@ -2213,7 +2461,7 @@ void PredAuth_Apply(void* pEntity, unsigned int nCmd)
 
 	if (!EntField<unsigned char>(pEntity, ENT_PREDICTED_FLAG))
 		return;
-	void* pPredState = C_BaseEntity__GetPredictedEntityState(pEntity, nCmd);
+	void* pPredState = PredState_Get(pEntity, nCmd);
 	if (!pPredState)
 		return;
 	uint8_t* pPredicted = EntField<uint8_t*>(pPredState, STATE_SERIALIZED_DATA);
@@ -2274,6 +2522,7 @@ void PredAuth_Apply(void* pEntity, unsigned int nCmd)
 		}
 		pc->dmap = dmap; pc->kind = AUTHKIND_ANY; pc->n = 0;
 		pc->tbOff = -1; pc->tbMOff = -1; pc->cdN = 0; pc->bmN = 0; pc->satN = 0; pc->stampN = 0;
+		pc->adoptN = 0;
 		pc->orgOff = -1;
 		int nTol = 0;
 		bool matched[kAuthTableCount] = {};
@@ -2572,6 +2821,8 @@ void PredAuth_Apply(void* pEntity, unsigned int nCmd)
 		}
 	}
 
+	PredAuth_AdoptServerSlots(pc, states, nCmd, pPredicted, pServer);
+
 	// [PRED-STAMP-RESET] adopt a server-side clear, bulk rewrite or clock-correction
 	// shift of the time-stamp family before the native compare. A cleared stamp
 	// (<= 0) never carries movement content; a bulk rewrite is 3+ diverging stamps
@@ -2617,11 +2868,17 @@ void PredAuth_Apply(void* pEntity, unsigned int nCmd)
 		int nDiverge = 0, nCleared = 0, nSameValue = 0, nSameDelta = 0;
 		float flFirstSrv = 0.0f, flFirstDelta = 0.0f;
 		bool bHaveFirst = false, bHaveDelta = false;
+		const float flHalfTick = PredNative_TickInterval() * 0.5f;
+		const float flClockEqual = (flHalfTick > 1.0e-3f) ? flHalfTick : 1.0e-3f;
 		for (int k = 0; k < nCand; ++k)
 		{
 			const float fs = *reinterpret_cast<const float*>(pServer + candOff[k]);
 			const float fp = *reinterpret_cast<const float*>(pPredicted + candOff[k]);
-			if (fabsf(fs - fp) <= flTol)
+			// Ride stamps carry sdk_pred_tol_time in the native check. The melee
+			// gates do not -- they compare at half a tick -- so a one-tick
+			// correction must still count as a shift or the native check flags it.
+			const float flEqual = candStamp[k] ? flTol : flClockEqual;
+			if (fabsf(fs - fp) <= flEqual)
 				continue;
 			if (candStamp[k])
 			{
@@ -2647,7 +2904,8 @@ void PredAuth_Apply(void* pEntity, unsigned int nCmd)
 			{
 				const float fs = *reinterpret_cast<const float*>(pServer + candOff[k]);
 				const float fp = *reinterpret_cast<const float*>(pPredicted + candOff[k]);
-				if (fabsf(fs - fp) <= flTol)
+				const float flEqual = candStamp[k] ? flTol : flClockEqual;
+				if (fabsf(fs - fp) <= flEqual)
 					continue;
 				const bool bThisShift = bShift && fp > 1.0f && fs > 1.0f
 					&& fabsf((fs - fp) - flFirstDelta) <= 0.005f;
@@ -2701,7 +2959,7 @@ void PredAuth_Apply(void* pEntity, unsigned int nCmd)
 
 			if (pPlayer && EntField<unsigned char>(pPlayer, ENT_PREDICTED_FLAG))
 			{
-				void* pPlPredState = C_BaseEntity__GetPredictedEntityState(pPlayer, nCmd);
+				void* pPlPredState = PredState_Get(pPlayer, nCmd);
 				const uintptr_t plStates = EntField<uintptr_t>(pPlayer, ENT_SAVED_STATES);
 				if (pPlPredState && plStates)
 				{
@@ -3230,6 +3488,8 @@ void PredAuth_DispatchBegin(void)
 {
 	s_pnrDispatchEntityErrors = 0;
 	s_pnrDispatchActive = 1;
+	if (++s_tdDispatchSeq == 0)
+		s_tdDispatchSeq = 1;
 }
 
 void PredAuth_NoteEntityError(void)
@@ -3266,6 +3526,17 @@ PredAuthDispatchResult_s PredAuth_DispatchEnd(__int64 a1, unsigned int a2, int a
 		}
 	}
 	__except (EXCEPTION_EXECUTE_HANDLER) {}
+
+	if (res.errAfter != 0)
+	{
+		__try {
+			TimeDomain_RevertForRebase(a2);
+		} __except (EXCEPTION_EXECUTE_HANDLER) {
+			static uint32_t s_nRevFaults = 0;
+			if (++s_nRevFaults <= 8)
+				Warning(eDLL_T::CLIENT, "[TIME-DOMAIN] exception #%u -- rebase revert skipped\n", s_nRevFaults);
+		}
+	}
 
 	return res;
 }

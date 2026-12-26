@@ -13,6 +13,7 @@
 #include "thirdparty/detours/include/idetour.h"
 
 bool ZoomGate_AkimboCanZoom(void);
+int ZoomGate_CommandNumberForPlayer(const void* pPlayer);
 
 ///////////////////////////////////////////////////////////////////////////////
 class VBridgeZoomGate : public IDetour

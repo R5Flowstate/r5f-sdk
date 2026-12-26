@@ -3,6 +3,10 @@
 #include "windows/peb.h"
 #include "tier0/sigmaker.h"
 
+// r5apex_ds.exe loaded as a DLL inside the client process.
+#define SDK_HOSTED_SERVER_IMAGE_A "r5apex_listen_host.dll"
+#define SDK_HOSTED_SERVER_IMAGE_W L"r5apex_listen_host.dll"
+
 class CModule
 {
 public:
@@ -85,12 +89,30 @@ public:
 	inline static PEB64* GetProcessEnvironmentBlock()
 	{ return reinterpret_cast<PEB64*>(NtCurrentPeb()); }
 
+	// The image this SDK module drives. A hosted server's process image is the client.
+	inline static QWORD GetGameImageBase()
+	{
+#if !defined(CLIENT_DLL)
+		const HMODULE hHosted = GetModuleHandleW(SDK_HOSTED_SERVER_IMAGE_W);
+		if (hHosted)
+			return reinterpret_cast<QWORD>(hHosted);
+#endif // !CLIENT_DLL
+		return GetProcessEnvironmentBlock()->ImageBaseAddress;
+	}
+
 	inline static TEB64* GetThreadEnvironmentBlock()
 	{ return reinterpret_cast<TEB64*>(NtCurrentTeb()); }
 
 	void                 UnlinkFromPEB(void) const;
 
 private:
+	// A disk cache entry is only an address hint. A hit is usable when the bytes at that RVA are in this image.
+	bool CacheSpanOk(uint64_t nRVA, size_t nNeed) const;
+	bool CachePatternHitOk(uint64_t nRVA, const uint8_t* pPattern, const char* pMask, size_t nLen) const;
+	bool CacheStringHitOk(uint64_t nRVA, const char* pBytes, size_t nLen) const;
+	bool CacheStringXrefHitOk(uint64_t nRVA, const char* szString, bool bNullTerminator) const;
+	bool CacheVtableHitOk(uint64_t nRVA, const char* szTableName) const;
+
 	CMemory FindPatternSIMD(const uint8_t* pPattern, const char* szMask, const size_t nPatternLen,
 		const ModuleSections_t* moduleSection = nullptr, const size_t nOccurrence = 0) const;
 	CMemory ScanSIMD(const uint8_t* pData, const size_t nSize, const uint8_t* pPattern,

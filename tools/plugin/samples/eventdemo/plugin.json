@@ -1,0 +1,1 @@
+{"id":"eventdemo","version":"1.0.0","tier":"wasm","realm":"server","api":2,"caps":["log","script","events"]}

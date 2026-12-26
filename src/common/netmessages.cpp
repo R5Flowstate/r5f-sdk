@@ -13,6 +13,7 @@
 #include "tier1/cvar.h"
 #include "engine/net.h"
 #include "common/netmessages.h"
+#include "common/netmsg_live_read.h"
 #include "common/callback.h"
 #include "game/shared/usermessages.h"
 
@@ -77,10 +78,10 @@ bool SVC_UserMessage::ProcessImpl()
 ///////////////////////////////////////////////////////////////////////////////////
 bool SVC_SetClassVar::ReadFromBuffer(bf_read* buffer)
 {
-	const bool key = buffer->ReadString(m_szKey, sizeof(m_szKey));
-	const bool val = buffer->ReadString(m_szValue, sizeof(m_szValue));
-
-	return key && val;
+	static_assert(sizeof(m_szKey) == NETMSG_SETCLASSVAR_MAX);
+	static_assert(sizeof(m_szValue) == NETMSG_SETCLASSVAR_MAX);
+	NetMsg_LiveRead in{ buffer };
+	return NetMsg_ReadSetClassVar(in, m_szKey, sizeof(m_szKey), m_szValue, sizeof(m_szValue));
 }
 bool SVC_SetClassVar::WriteToBuffer(bf_write* buffer)
 {
@@ -106,10 +107,10 @@ bool SVC_SetClassVar::Process(void)
 
 bool SVC_SystemSayText::ReadFromBuffer(bf_read* buffer)
 {
-	buffer->ReadString(m_szPrefix, sizeof(m_szPrefix));
-	buffer->ReadString(m_szMessage, sizeof(m_szMessage));
-	m_bAdminMsg = buffer->ReadOneBit();
-	return !buffer->IsOverflowed();
+	static_assert(sizeof(m_szPrefix) == NETMSG_SAYTEXT_PREFIX_MAX);
+	static_assert(sizeof(m_szMessage) == NETMSG_SAYTEXT_MESSAGE_MAX);
+	NetMsg_LiveRead in{ buffer };
+	return NetMsg_ReadSystemSayText(in, m_szPrefix, sizeof(m_szPrefix), m_szMessage, sizeof(m_szMessage), &m_bAdminMsg);
 }
 
 bool SVC_SystemSayText::WriteToBuffer(bf_write* buffer)
@@ -132,22 +133,22 @@ bool SVC_SystemSayText::Process(void)
 ///////////////////////////////////////////////////////////////////////////////////
 bool NET_ScriptMessage::ReadFromBuffer(bf_read* buffer)
 {
-	m_bIsTyped = buffer->ReadOneBit() != 0;
-
-	const int nPayloadBytes = buffer->ReadShort();
-	if (nPayloadBytes < 0 || nPayloadBytes > SCRIPT_MESSAGE_BUFFER_SIZE)
+	static_assert(SCRIPT_MESSAGE_BUFFER_SIZE == NETMSG_SCRIPT_PAYLOAD_MAX);
+	NetMsg_LiveRead in{ buffer };
+	const NetMsg_ScriptRead_t rd = NetMsg_ReadScriptPayload(in, m_Buffer, SCRIPT_MESSAGE_BUFFER_SIZE);
+	m_bIsTyped = rd.m_bTyped;
+	if (rd.m_e == NETMSG_SCRIPT_BAD_SIZE)
 	{
-		Warning(eDLL_T::ENGINE, "NET_ScriptMessage: invalid payload size %d\n", nPayloadBytes);
+		Warning(eDLL_T::ENGINE, "NET_ScriptMessage: invalid payload size %d\n", rd.m_nPayloadBytes);
+		return false;
+	}
+	if (rd.m_e == NETMSG_SCRIPT_SHORT)
+	{
+		Warning(eDLL_T::ENGINE, "NET_ScriptMessage: failed to read %d payload bytes\n", rd.m_nPayloadBytes);
 		return false;
 	}
 
-	if (!buffer->ReadBytes(m_Buffer, nPayloadBytes))
-	{
-		Warning(eDLL_T::ENGINE, "NET_ScriptMessage: failed to read %d payload bytes\n", nPayloadBytes);
-		return false;
-	}
-
-	m_DataIn.StartReading(m_Buffer, nPayloadBytes, 0, nPayloadBytes * 8);
+	m_DataIn.StartReading(m_Buffer, rd.m_nPayloadBytes, 0, rd.m_nPayloadBytes * 8);
 	return !buffer->IsOverflowed();
 }
 
@@ -203,35 +204,29 @@ bool CLC_SetPlaylistVarOverride::WriteToBufferImpl(CLC_SetPlaylistVarOverride* t
 }
 
 static ConVar enable_CmdKeyValues("enable_CmdKeyValues", "0", FCVAR_DEVELOPMENTONLY, "Toggle CmdKeyValues transmit and receive.");
+static ConVar sdk_block_cmdkeyvalues("sdk_block_cmdkeyvalues", "1", FCVAR_DEVELOPMENTONLY,
+	"Reject CLC/SVC_CmdKeyValues on arrival. 0 = follow enable_CmdKeyValues.");
 
 static bool CmdKeyValues_ReadGated(Base_CmdKeyValues* thisptr, bf_read* buffer,
 	bool (*orig)(Base_CmdKeyValues*, bf_read*))
 {
-	if (!buffer)
-		return false;
-
-	const ssize_t left = buffer->GetNumBitsLeft();
-	if (left < 32)
+	NetMsg_LiveRead in{ buffer };
+	const bool bAllow = !sdk_block_cmdkeyvalues.GetBool() && enable_CmdKeyValues.GetBool();
+	const NetMsg_CmdKvDecision_t d = NetMsg_CmdKeyValuesDecide(in, bAllow, orig != nullptr);
+	if (d.m_eAction != NETMSG_CMDKV_CALL)
 	{
-		if (left > 0)
-			buffer->SeekRelative(left);
+		static volatile LONG s_nBlocked = 0;
+		const LONG n = InterlockedIncrement(&s_nBlocked);
+		if (n <= 8)
+		{
+			Warning(eDLL_T::ENGINE,
+				"[CMDKV] rejected CmdKeyValues (skip %lld bits, allow=%d, #%ld)\n",
+				static_cast<long long>(d.m_nSkip), bAllow ? 1 : 0, n);
+		}
+		if (buffer && d.m_nSkip > 0)
+			buffer->SeekRelative(static_cast<ssize_t>(d.m_nSkip));
 		return false;
 	}
-
-	const unsigned nBits = buffer->PeekUBitLong(32);
-	unsigned nBytes = 0xFFFFFFFFu;
-	if (nBits <= (0xFFFFFFFFu - 7u))
-		nBytes = (nBits + 7u) / 8u;
-
-	const bool tooBig = nBytes > 65536u || static_cast<ssize_t>(nBits) > (left - 32);
-	if (!enable_CmdKeyValues.GetBool() || tooBig || !orig)
-	{
-		const ssize_t payload = (static_cast<ssize_t>(nBits) <= (left - 32))
-			? static_cast<ssize_t>(nBits) : (left - 32);
-		buffer->SeekRelative(32 + payload);
-		return false;
-	}
-
 	return orig(thisptr, buffer);
 }
 
@@ -325,8 +320,15 @@ void V_NetMessages::Detour(const bool bAttach) const
 
 		CMemory::HookVirtualMethod((uintptr_t)g_pSVC_Print_VFTable, (LPVOID&)hk_SVCPrint_Process, NetMessageVtbl::Process, (LPVOID*)&SVC_Print_Process);
 		CMemory::HookVirtualMethod((uintptr_t)g_pSVC_UserMessage_VFTable, (LPVOID&)hk_SVCUserMessage_Process, NetMessageVtbl::Process, (LPVOID*)&SVC_UserMessage_Process);
-		CMemory::HookVirtualMethod((uintptr_t)g_pBase_CmdKeyValues_VFTable, (LPVOID*)&Base_CmdKeyValues::ReadFromBufferImpl, NetMessageVtbl::ReadFromBuffer, (LPVOID*)&Base_CmdKeyValues_ReadFromBuffer);
-		CMemory::HookVirtualMethod((uintptr_t)g_pBase_CmdKeyValues_VFTable, (LPVOID*)&Base_CmdKeyValues::WriteToBufferImpl, NetMessageVtbl::WriteToBuffer, (LPVOID*)&Base_CmdKeyValues_WriteToBuffer);
+		if (g_pBase_CmdKeyValues_VFTable)
+		{
+			CMemory::HookVirtualMethod((uintptr_t)g_pBase_CmdKeyValues_VFTable, (LPVOID*)&Base_CmdKeyValues::ReadFromBufferImpl, NetMessageVtbl::ReadFromBuffer, (LPVOID*)&Base_CmdKeyValues_ReadFromBuffer);
+			CMemory::HookVirtualMethod((uintptr_t)g_pBase_CmdKeyValues_VFTable, (LPVOID*)&Base_CmdKeyValues::WriteToBufferImpl, NetMessageVtbl::WriteToBuffer, (LPVOID*)&Base_CmdKeyValues_WriteToBuffer);
+		}
+		else
+		{
+			Warning(eDLL_T::ENGINE, "[NET] Base_CmdKeyValues vtable unresolved -- CmdKeyValues RFB unhooked\n");
+		}
 		if (g_pCLC_CmdKeyValues_VFTable)
 		{
 			CMemory::HookVirtualMethod((uintptr_t)g_pCLC_CmdKeyValues_VFTable, (LPVOID)CLC_CmdKeyValues_ReadFromBufferImpl, NetMessageVtbl::ReadFromBuffer, (LPVOID*)&CLC_CmdKeyValues_ReadFromBuffer);
@@ -349,8 +351,11 @@ void V_NetMessages::Detour(const bool bAttach) const
 		void* hkRestore = nullptr;
 		CMemory::HookVirtualMethod((uintptr_t)g_pSVC_Print_VFTable, (LPVOID)SVC_Print_Process, NetMessageVtbl::Process, (LPVOID*)&hkRestore);
 		CMemory::HookVirtualMethod((uintptr_t)g_pSVC_UserMessage_VFTable, (LPVOID)SVC_UserMessage_Process, NetMessageVtbl::Process, (LPVOID*)&hkRestore);
-		CMemory::HookVirtualMethod((uintptr_t)g_pBase_CmdKeyValues_VFTable, (LPVOID)Base_CmdKeyValues_ReadFromBuffer, NetMessageVtbl::ReadFromBuffer, (LPVOID*)&hkRestore);
-		CMemory::HookVirtualMethod((uintptr_t)g_pBase_CmdKeyValues_VFTable, (LPVOID)Base_CmdKeyValues_WriteToBuffer, NetMessageVtbl::WriteToBuffer, (LPVOID*)&hkRestore);
+		if (g_pBase_CmdKeyValues_VFTable)
+		{
+			CMemory::HookVirtualMethod((uintptr_t)g_pBase_CmdKeyValues_VFTable, (LPVOID)Base_CmdKeyValues_ReadFromBuffer, NetMessageVtbl::ReadFromBuffer, (LPVOID*)&hkRestore);
+			CMemory::HookVirtualMethod((uintptr_t)g_pBase_CmdKeyValues_VFTable, (LPVOID)Base_CmdKeyValues_WriteToBuffer, NetMessageVtbl::WriteToBuffer, (LPVOID*)&hkRestore);
+		}
 		if (g_pCLC_CmdKeyValues_VFTable && CLC_CmdKeyValues_ReadFromBuffer)
 			CMemory::HookVirtualMethod((uintptr_t)g_pCLC_CmdKeyValues_VFTable, (LPVOID)CLC_CmdKeyValues_ReadFromBuffer, NetMessageVtbl::ReadFromBuffer, (LPVOID*)&hkRestore);
 		if (g_pCLC_CmdKeyValues_VFTable && CLC_CmdKeyValues_WriteToBuffer)
@@ -378,6 +383,7 @@ void V_NetMessages::Detour(const bool bAttach) const
 #include "tier1/cvar.h"
 #include "engine/net.h"
 #include "common/netmessages.h"
+#include "common/netmsg_live_read.h"
 #include "common/callback.h"
 #include "game/shared/usermessages.h"
 
@@ -440,10 +446,10 @@ bool SVC_UserMessage::ProcessImpl()
 ///////////////////////////////////////////////////////////////////////////////////
 bool SVC_SetClassVar::ReadFromBuffer(bf_read* buffer)
 {
-	const bool key = buffer->ReadString(m_szKey, sizeof(m_szKey));
-	const bool val = buffer->ReadString(m_szValue, sizeof(m_szValue));
-
-	return key && val;
+	static_assert(sizeof(m_szKey) == NETMSG_SETCLASSVAR_MAX);
+	static_assert(sizeof(m_szValue) == NETMSG_SETCLASSVAR_MAX);
+	NetMsg_LiveRead in{ buffer };
+	return NetMsg_ReadSetClassVar(in, m_szKey, sizeof(m_szKey), m_szValue, sizeof(m_szValue));
 }
 bool SVC_SetClassVar::WriteToBuffer(bf_write* buffer)
 {
@@ -469,10 +475,10 @@ bool SVC_SetClassVar::Process(void)
 
 bool SVC_SystemSayText::ReadFromBuffer(bf_read* buffer)
 {
-	buffer->ReadString(m_szPrefix, sizeof(m_szPrefix));
-	buffer->ReadString(m_szMessage, sizeof(m_szMessage));
-	m_bAdminMsg = buffer->ReadOneBit();
-	return !buffer->IsOverflowed();
+	static_assert(sizeof(m_szPrefix) == NETMSG_SAYTEXT_PREFIX_MAX);
+	static_assert(sizeof(m_szMessage) == NETMSG_SAYTEXT_MESSAGE_MAX);
+	NetMsg_LiveRead in{ buffer };
+	return NetMsg_ReadSystemSayText(in, m_szPrefix, sizeof(m_szPrefix), m_szMessage, sizeof(m_szMessage), &m_bAdminMsg);
 }
 
 bool SVC_SystemSayText::WriteToBuffer(bf_write* buffer)
@@ -515,23 +521,8 @@ bool SVC_Sounds::WriteToBuffer(bf_write* buffer)
 
 bool SVC_Sounds::ReadFromBuffer(bf_read* buffer)
 {
-	m_ticks = buffer->ReadLong();
-	buffer->ReadUBitLong(8); // payload bit-length, unused -- variable shape below
-
-	const bool isStart = buffer->ReadOneBit() != 0;
-	if (isStart)
-	{
-		const bool hasSeek = buffer->ReadOneBit() != 0;
-		if (hasSeek)
-			buffer->ReadFloat(); // seek, unused on dedi receive path
-	}
-
-	m_soundHash = static_cast<uint64_t>(buffer->ReadLongLong());
-
-	const bool isOnEntity = buffer->ReadOneBit() != 0;
-	m_entityIndex = isOnEntity ? static_cast<int>(buffer->ReadUBitLong(14)) : -1;
-
-	return !buffer->IsOverflowed();
+	NetMsg_LiveRead in{ buffer };
+	return NetMsg_ReadSounds(in, &m_ticks, &m_soundHash, &m_entityIndex);
 }
 
 ///////////////////////////////////////////////////////////////////////////////////
@@ -539,24 +530,22 @@ bool SVC_Sounds::ReadFromBuffer(bf_read* buffer)
 ///////////////////////////////////////////////////////////////////////////////////
 bool NET_ScriptMessage::ReadFromBuffer(bf_read* buffer)
 {
-	m_bIsTyped = buffer->ReadOneBit() != 0;
-
-	// S21: [1b flag][15b payloadByteLen][1b sign]; ReadShort consumes length+sign.
-
-	const int nPayloadBytes = buffer->ReadShort();
-	if (nPayloadBytes < 0 || nPayloadBytes > SCRIPT_MESSAGE_BUFFER_SIZE)
+	static_assert(SCRIPT_MESSAGE_BUFFER_SIZE == NETMSG_SCRIPT_PAYLOAD_MAX);
+	NetMsg_LiveRead in{ buffer };
+	const NetMsg_ScriptRead_t rd = NetMsg_ReadScriptPayload(in, m_Buffer, SCRIPT_MESSAGE_BUFFER_SIZE);
+	m_bIsTyped = rd.m_bTyped;
+	if (rd.m_e == NETMSG_SCRIPT_BAD_SIZE)
 	{
-		Warning(eDLL_T::ENGINE, "NET_ScriptMessage: invalid payload size %d\n", nPayloadBytes);
+		Warning(eDLL_T::ENGINE, "NET_ScriptMessage: invalid payload size %d\n", rd.m_nPayloadBytes);
+		return false;
+	}
+	if (rd.m_e == NETMSG_SCRIPT_SHORT)
+	{
+		Warning(eDLL_T::ENGINE, "NET_ScriptMessage: failed to read %d payload bytes\n", rd.m_nPayloadBytes);
 		return false;
 	}
 
-	if (!buffer->ReadBytes(m_Buffer, nPayloadBytes))
-	{
-		Warning(eDLL_T::ENGINE, "NET_ScriptMessage: failed to read %d payload bytes\n", nPayloadBytes);
-		return false;
-	}
-
-	m_DataIn.StartReading(m_Buffer, nPayloadBytes, 0, nPayloadBytes * 8);
+	m_DataIn.StartReading(m_Buffer, rd.m_nPayloadBytes, 0, rd.m_nPayloadBytes * 8);
 	return !buffer->IsOverflowed();
 }
 
@@ -571,6 +560,8 @@ bool NET_ScriptMessage::WriteToBuffer(bf_write* buffer)
 	return !buffer->IsOverflowed();
 }
 
+void PluginNet_OfferBits(bf_read* in, CClient* pClient);
+
 bool NET_ScriptMessage::Process(void)
 {
 	if (m_bIsTyped)
@@ -583,14 +574,30 @@ bool NET_ScriptMessage::Process(void)
 				Warning(eDLL_T::SERVER, "NET_ScriptMessage: failed to process message\n");
 		}
 	}
-	else
+	else if (m_DataIn.GetNumBitsLeft() >= 32)
 	{
-		if (m_DataIn.GetNumBitsLeft() >= 48)
+		const int nFrameBits = m_DataIn.GetNumBitsLeft();
+		const uint32_t magic = m_DataIn.ReadUBitLong(32);
+		if (magic == BRIDGE_C2S_SCRIPTREMOTE_MAGIC)
 		{
-			const uint32_t magic = m_DataIn.ReadUBitLong(32);
-			const unsigned nRttMs = m_DataIn.ReadUBitLong(16);
-			if (magic == 0x31545242u && nRttMs <= 2000 && m_pMessageHandler)
-				BridgeLatency_OnClientReport(static_cast<CClient*>(m_pMessageHandler), nRttMs);
+			// Name-carried client->server call (S30 client bridge); the frame is m_Buffer from byte 0.
+			if (m_pMessageHandler && !ScriptRemoteServer_ProcessNamedMessage(static_cast<CClient*>(m_pMessageHandler),
+				this, reinterpret_cast<const uint8_t*>(m_Buffer), nFrameBits / 8))
+				Warning(eDLL_T::SERVER, "NET_ScriptMessage: named call not processed\n");
+		}
+		else if (magic == 0x31545242u)
+		{
+			if (m_DataIn.GetNumBitsLeft() >= 16)
+			{
+				const unsigned nRttMs = m_DataIn.ReadUBitLong(16);
+				if (nRttMs <= 2000 && m_pMessageHandler)
+					BridgeLatency_OnClientReport(static_cast<CClient*>(m_pMessageHandler), nRttMs);
+			}
+		}
+		else if (magic == 0x31474C50u)
+		{
+			CClient* pClient = m_pMessageHandler ? static_cast<CClient*>(m_pMessageHandler) : NULL;
+			PluginNet_OfferBits(&m_DataIn, pClient);
 		}
 	}
 	return true;
@@ -623,35 +630,29 @@ bool CLC_SetPlaylistVarOverride::WriteToBufferImpl(CLC_SetPlaylistVarOverride* t
 }
 
 static ConVar enable_CmdKeyValues("enable_CmdKeyValues", "0", FCVAR_DEVELOPMENTONLY, "Toggle CmdKeyValues transmit and receive.");
+static ConVar sdk_block_cmdkeyvalues("sdk_block_cmdkeyvalues", "1", FCVAR_DEVELOPMENTONLY,
+	"Reject CLC/SVC_CmdKeyValues on arrival. 0 = follow enable_CmdKeyValues.");
 
 static bool CmdKeyValues_ReadGated(Base_CmdKeyValues* thisptr, bf_read* buffer,
 	bool (*orig)(Base_CmdKeyValues*, bf_read*))
 {
-	if (!buffer)
-		return false;
-
-	const ssize_t left = buffer->GetNumBitsLeft();
-	if (left < 32)
+	NetMsg_LiveRead in{ buffer };
+	const bool bAllow = !sdk_block_cmdkeyvalues.GetBool() && enable_CmdKeyValues.GetBool();
+	const NetMsg_CmdKvDecision_t d = NetMsg_CmdKeyValuesDecide(in, bAllow, orig != nullptr);
+	if (d.m_eAction != NETMSG_CMDKV_CALL)
 	{
-		if (left > 0)
-			buffer->SeekRelative(left);
+		static volatile LONG s_nBlocked = 0;
+		const LONG n = InterlockedIncrement(&s_nBlocked);
+		if (n <= 8)
+		{
+			Warning(eDLL_T::ENGINE,
+				"[CMDKV] rejected CmdKeyValues (skip %lld bits, allow=%d, #%ld)\n",
+				static_cast<long long>(d.m_nSkip), bAllow ? 1 : 0, n);
+		}
+		if (buffer && d.m_nSkip > 0)
+			buffer->SeekRelative(static_cast<ssize_t>(d.m_nSkip));
 		return false;
 	}
-
-	const unsigned nBits = buffer->PeekUBitLong(32);
-	unsigned nBytes = 0xFFFFFFFFu;
-	if (nBits <= (0xFFFFFFFFu - 7u))
-		nBytes = (nBits + 7u) / 8u;
-
-	const bool tooBig = nBytes > 65536u || static_cast<ssize_t>(nBits) > (left - 32);
-	if (!enable_CmdKeyValues.GetBool() || tooBig || !orig)
-	{
-		const ssize_t payload = (static_cast<ssize_t>(nBits) <= (left - 32))
-			? static_cast<ssize_t>(nBits) : (left - 32);
-		buffer->SeekRelative(32 + payload);
-		return false;
-	}
-
 	return orig(thisptr, buffer);
 }
 
@@ -744,12 +745,93 @@ bool CanReplayMessage(const CNetMessage* msg)
 	}
 }
 
+// The stock reader copies a 16-bit wire length into a 260-byte inline buffer
+// without a bound, and no client of ours sends this message; refuse it.
+static bool CLC_AntiCheat_ReadFromBufferImpl(void* thisptr, bf_read* buffer)
+{
+	(void)thisptr;
+	(void)buffer;
+
+	static volatile LONG s_nRejects = 0;
+	if (InterlockedIncrement(&s_nRejects) <= 16)
+		Warning(eDLL_T::ENGINE, "[NET] clc_AntiCheat rejected\n");
+
+	return false;
+}
+
+//-------------------------------------------------------------------------
+// CLC voice clamp
+//
+// CLC_VoiceData::Process copies m_nLength bits into a 0x1008-byte stack
+// buffer (saved RIP at buffer+0x1008). CLC_DurangoVoiceData uses a 0x1018
+// frame. m_nLength is the wire-controlled bit count at [msg+0x20]. Clamp
+// it to 0x8000 bits (4096 bytes), which stays below both saved RIPs, and
+// let the native Process/CClient path run unchanged.
+//-------------------------------------------------------------------------
+static constexpr int CLC_VOICE_MAX_BITS = 0x8000;
+
+static bool CLC_Voice_ClampLength(void* thisptr, bool(*pfnProcess)(void*), const char* pszName)
+{
+	if (!thisptr || !pfnProcess)
+		return false;
+
+	int* const pLength = reinterpret_cast<int*>(reinterpret_cast<uint8_t*>(thisptr) + 0x20);
+	const int nBits = *pLength;
+
+	if (nBits > CLC_VOICE_MAX_BITS)
+	{
+		*pLength = CLC_VOICE_MAX_BITS;
+
+		static volatile LONG s_nClamps = 0;
+		if (InterlockedIncrement(&s_nClamps) <= 16)
+		{
+			Warning(eDLL_T::ENGINE,
+				"[NET] %s m_nLength clamped %d -> %d bits\n",
+				pszName, nBits, CLC_VOICE_MAX_BITS);
+		}
+	}
+
+	return pfnProcess(thisptr);
+}
+
+static bool CLC_VoiceData_ProcessImpl(void* thisptr)
+{
+	return CLC_Voice_ClampLength(thisptr, CLC_VoiceData_Process, "clc_VoiceData");
+}
+
+static bool CLC_DurangoVoiceData_ProcessImpl(void* thisptr)
+{
+	return CLC_Voice_ClampLength(thisptr, CLC_DurangoVoiceData_Process, "clc_DurangoVoiceData");
+}
+
 void V_NetMessages::Detour(const bool bAttach) const
 {
 	if (bAttach)
 	{
-		CMemory::HookVirtualMethod((uintptr_t)g_pBase_CmdKeyValues_VFTable, (LPVOID*)&Base_CmdKeyValues::ReadFromBufferImpl, NetMessageVtbl::ReadFromBuffer, (LPVOID*)&Base_CmdKeyValues_ReadFromBuffer);
-		CMemory::HookVirtualMethod((uintptr_t)g_pBase_CmdKeyValues_VFTable, (LPVOID*)&Base_CmdKeyValues::WriteToBufferImpl, NetMessageVtbl::WriteToBuffer, (LPVOID*)&Base_CmdKeyValues_WriteToBuffer);
+		if (g_pCLC_AntiCheat_VFTable)
+			CMemory::HookVirtualMethod((uintptr_t)g_pCLC_AntiCheat_VFTable, (LPVOID)CLC_AntiCheat_ReadFromBufferImpl, NetMessageVtbl::ReadFromBuffer, (LPVOID*)&CLC_AntiCheat_ReadFromBuffer);
+		else
+			Warning(eDLL_T::ENGINE, "[NET] CLC_AntiCheat vtable unresolved -- type 63 reader unbounded\n");
+
+		if (g_pCLC_VoiceData_VFTable)
+			CMemory::HookVirtualMethod((uintptr_t)g_pCLC_VoiceData_VFTable, (LPVOID)CLC_VoiceData_ProcessImpl, NetMessageVtbl::Process, (LPVOID*)&CLC_VoiceData_Process);
+		else
+			Warning(eDLL_T::ENGINE, "[NET] CLC_VoiceData vtable unresolved -- type 47 stack copy unbounded\n");
+
+		if (g_pCLC_DurangoVoiceData_VFTable)
+			CMemory::HookVirtualMethod((uintptr_t)g_pCLC_DurangoVoiceData_VFTable, (LPVOID)CLC_DurangoVoiceData_ProcessImpl, NetMessageVtbl::Process, (LPVOID*)&CLC_DurangoVoiceData_Process);
+		else
+			Warning(eDLL_T::ENGINE, "[NET] CLC_DurangoVoiceData vtable unresolved -- type 48 stack copy unbounded\n");
+
+		if (g_pBase_CmdKeyValues_VFTable)
+		{
+			CMemory::HookVirtualMethod((uintptr_t)g_pBase_CmdKeyValues_VFTable, (LPVOID*)&Base_CmdKeyValues::ReadFromBufferImpl, NetMessageVtbl::ReadFromBuffer, (LPVOID*)&Base_CmdKeyValues_ReadFromBuffer);
+			CMemory::HookVirtualMethod((uintptr_t)g_pBase_CmdKeyValues_VFTable, (LPVOID*)&Base_CmdKeyValues::WriteToBufferImpl, NetMessageVtbl::WriteToBuffer, (LPVOID*)&Base_CmdKeyValues_WriteToBuffer);
+		}
+		else
+		{
+			Warning(eDLL_T::ENGINE, "[NET] Base_CmdKeyValues vtable unresolved -- CmdKeyValues RFB unhooked\n");
+		}
 		if (g_pCLC_CmdKeyValues_VFTable)
 		{
 			CMemory::HookVirtualMethod((uintptr_t)g_pCLC_CmdKeyValues_VFTable, (LPVOID)CLC_CmdKeyValues_ReadFromBufferImpl, NetMessageVtbl::ReadFromBuffer, (LPVOID*)&CLC_CmdKeyValues_ReadFromBuffer);
@@ -770,8 +852,17 @@ void V_NetMessages::Detour(const bool bAttach) const
 	else
 	{
 		void* hkRestore = nullptr;
-		CMemory::HookVirtualMethod((uintptr_t)g_pBase_CmdKeyValues_VFTable, (LPVOID)Base_CmdKeyValues_ReadFromBuffer, NetMessageVtbl::ReadFromBuffer, (LPVOID*)&hkRestore);
-		CMemory::HookVirtualMethod((uintptr_t)g_pBase_CmdKeyValues_VFTable, (LPVOID)Base_CmdKeyValues_WriteToBuffer, NetMessageVtbl::WriteToBuffer, (LPVOID*)&hkRestore);
+		if (g_pCLC_AntiCheat_VFTable && CLC_AntiCheat_ReadFromBuffer)
+			CMemory::HookVirtualMethod((uintptr_t)g_pCLC_AntiCheat_VFTable, (LPVOID)CLC_AntiCheat_ReadFromBuffer, NetMessageVtbl::ReadFromBuffer, (LPVOID*)&hkRestore);
+		if (g_pCLC_VoiceData_VFTable && CLC_VoiceData_Process)
+			CMemory::HookVirtualMethod((uintptr_t)g_pCLC_VoiceData_VFTable, (LPVOID)CLC_VoiceData_Process, NetMessageVtbl::Process, (LPVOID*)&hkRestore);
+		if (g_pCLC_DurangoVoiceData_VFTable && CLC_DurangoVoiceData_Process)
+			CMemory::HookVirtualMethod((uintptr_t)g_pCLC_DurangoVoiceData_VFTable, (LPVOID)CLC_DurangoVoiceData_Process, NetMessageVtbl::Process, (LPVOID*)&hkRestore);
+		if (g_pBase_CmdKeyValues_VFTable)
+		{
+			CMemory::HookVirtualMethod((uintptr_t)g_pBase_CmdKeyValues_VFTable, (LPVOID)Base_CmdKeyValues_ReadFromBuffer, NetMessageVtbl::ReadFromBuffer, (LPVOID*)&hkRestore);
+			CMemory::HookVirtualMethod((uintptr_t)g_pBase_CmdKeyValues_VFTable, (LPVOID)Base_CmdKeyValues_WriteToBuffer, NetMessageVtbl::WriteToBuffer, (LPVOID*)&hkRestore);
+		}
 		if (g_pCLC_CmdKeyValues_VFTable && CLC_CmdKeyValues_ReadFromBuffer)
 			CMemory::HookVirtualMethod((uintptr_t)g_pCLC_CmdKeyValues_VFTable, (LPVOID)CLC_CmdKeyValues_ReadFromBuffer, NetMessageVtbl::ReadFromBuffer, (LPVOID*)&hkRestore);
 		if (g_pCLC_CmdKeyValues_VFTable && CLC_CmdKeyValues_WriteToBuffer)

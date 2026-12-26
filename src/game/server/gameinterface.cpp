@@ -7,9 +7,12 @@
 
 #include "core/stdafx.h"
 #include "game/server/cmd_recorder.h"
+#include "slop/aimtrainer/server/aimtrainer_record.h"
+#include "slop/aimtrainer/server/aimtrainer_strafe.h"
 #include "engine/server/demo_record_sv.h"
-#include "game/server/mapedit_paks.h"
+#include "slop/mapedit/server/mapedit_paks.h"
 #include "game/server/bot_cmd.h"
+#include "game/server/bots/bot_manager.h"
 #include "game/server/vscript_server_placement.h"
 #include <atomic>
 #include <cstdio>
@@ -32,15 +35,18 @@
 #include "tier1/cmd.h"
 #include "game/shared/usercmd.h"
 #include "game/server/util_server.h"
-#include "pluginsystem/pluginsystem.h"
+#include "pluginsystem/pluginhost.h"
 #include "game/server/recipientfilter.h"
 #include "game/shared/weapon_script_vars.h"
+#include "game/server/weapon_kv_s21_ext.h"
+#include "game/server/weapon_mods_wire.h"
+#include "game/server/offhand_jump_toggle.h"
 #include "game/shared/weapon_heat.h"
 #if defined(SDK_WIP)
-#include "game/server/portal/prop_portal.h"
-#include "game/server/halo_vehicle/halo_vehicle.h"
-#include "game/server/portal/weapon_portalgun.h"
-#include "game/server/portal/portal_teleport.h"
+#include "slop/portal/server/prop_portal.h"
+#include "slop/vehicle_pack/vehicle_pack.h"
+#include "slop/portal/server/weapon_portalgun.h"
+#include "slop/portal/server/portal_teleport.h"
 #endif // SDK_WIP
 #include "game/server/weapon_ammo_pool_mod.h"
 #include "game/shared/offhand_slots_ext.h"
@@ -53,12 +59,18 @@
 #include "game/shared/highlight_context.h"
 #include "game/shared/sdk_entity_state.h"
 #include "game/server/chatbuilder.h"
+#include "game/server/flowstate_chat.h"
+#include "pluginsystem/chat_ui_api.h"
 #include "game/server/jetdrive.h"
+#include "game/server/hover_vehicle.h"
+#include "game/server/hover_vehicle_physics.h"
 #include "game/server/player_launch.h"
 #include "game/server/trigger_gravity.h"
 #include "game/server/trigger_updraft.h"
 #include "game/server/jetpack.h"
+#include "game/server/mantle_boost.h"
 #include "game/server/glide.h"
+#include "game/server/slide_physics.h"
 #include "game/server/armored_leap.h"
 #include "game/server/script_mover_traversal.h"
 #include "game/server/titan_diag.h"
@@ -73,12 +85,18 @@
 #include "game/server/extended_range_use.h"
 #include "game/server/vscript_server.h"
 #include "game/server/vscript_server_natives.h"
+#include "vscript/mod_script_natives.h"
 #include "game/client/vscript_player.h"
 #include "game/shared/vscript_remotefunctions_sdk.h"
 #include "game/shared/scriptremotefunctions.h"
 #include "game/shared/scriptremotefunctions_server.h"
 #include "game/shared/vscript_remotefunctions_sdk.h"
 #include "game/client/scriptnetdata_client.h"
+#include "engine/server/server_bench.h"
+#include "game/server/parallel_postthink.h"
+#include "game/server/breachable_glass.h"
+#include "game/server/spike_strip_info.h"
+#include "game/server/cover_wall_charge_tracker.h"
 
 //-----------------------------------------------------------------------------
 // Purpose: retrieves the index of the client that issued the last command
@@ -115,7 +133,7 @@ CPlayer* UTIL_GetCommandClient(void)
 bool CServerGameDLL::DLLInit(CServerGameDLL* thisptr, CreateInterfaceFn appSystemFactory, CreateInterfaceFn physicsFactory,
 	CreateInterfaceFn fileSystemFactory, CGlobalVars* pGlobals)
 {
-	gpGlobals = pGlobals;
+	g_pEngineGlobals = pGlobals;
 	return CServerGameDLL__DLLInit(thisptr, appSystemFactory, physicsFactory, fileSystemFactory, pGlobals);
 }
 
@@ -158,19 +176,27 @@ void ServerGameDLL_RunSdkLevelReset(const char* pszReason)
 	WeaponScriptVars_PhaseShift_LevelShutdown();
 	WeaponScriptVars_WeaponLockedSet_LevelShutdown();
 	WeaponScriptVars_InfiniteAmmo_LevelShutdown();
+	WeaponKVS21Ext_LevelShutdown();
 	JetDrive_Wire_LevelShutdown();
 	PlayerLaunch_LevelShutdown();
 	PlayerExtend_LevelShutdown();
+	BreachableGlass_LevelShutdown();
+	SpikeStripInfo_LevelShutdown();
+	CoverWallChargeTracker_LevelShutdown();
 	TriggerGravity_Wire_LevelShutdown();
 	UpdraftBridge_Wire_LevelShutdown();
 	Jetpack_LevelShutdown();
+	MantleBoost_LevelReset();
 	Glide_LevelShutdown();
+	SlidePhysics_LevelShutdown();
 	ArmoredLeap_LevelShutdown();
 	ScriptMoverTraversal_LevelShutdown();
 	SkywardBridge_LevelShutdown();
 	WeaponHeat_LevelShutdown();
 	WeaponAmmoPoolMod_LevelShutdown();
+	WeaponModsWire_LevelShutdown();
 	OffhandSlotsExt_LevelShutdown();
+	OffhandJump_LevelShutdown();
 	EnergizeBridge_LevelShutdown();
 	AkimboBridge_LevelShutdown();
 	GlobalNonRewind_LevelShutdown();
@@ -181,9 +207,10 @@ void ServerGameDLL_RunSdkLevelReset(const char* pszReason)
 	Portal_LevelShutdown();
 	PortalGun_LevelShutdown();
 	PortalTeleport_LevelShutdown();
-	HaloVehicle_LevelShutdown();
+	VehiclePack_LevelShutdown();
 #endif // SDK_WIP
 	WeaponCustomAct_LevelShutdown();
+	HoverVehicle_LevelShutdown();
 	ServerScript_PlacementLevelShutdown();
 	BreachTrace_LevelShutdown();
 	PrecacheNativesDedi_LevelShutdown();
@@ -198,8 +225,13 @@ void ServerGameDLL_RunSdkLevelReset(const char* pszReason)
 	// a stale map-1 ptr in the set.
 	SnapshotDiag_LevelShutdown();
 	BotCmd_LevelShutdown();
+	BotManager_LevelShutdown();
+	BenchPlayers_LevelShutdown();
 	CmdRecorder_LevelShutdown();
+	AimTRecord_LevelShutdown();
+	AimTStrafe_LevelShutdown();
 	DemoSv_LevelShutdown();
+	LoopbackName_LevelShutdown();
 	MapEditPaks_LevelShutdown();
 	// Clear the SkinNames inject guard; string tables are recreated per-map.
 	SkinNamesInject_LevelShutdown();
@@ -290,42 +322,6 @@ static ConVar chat_debug("chat_debug", "0", FCVAR_DEVELOPMENTONLY, "Enables chat
 static ConVar sv_chat_commands("sv_chat_commands", "1", FCVAR_RELEASE,
 	"Treat chat lines starting with '!' as client commands (not broadcast).");
 
-static bool Chat_CommandVerbDenied(const char* const pszVerb)
-{
-	if (!pszVerb || !pszVerb[0])
-		return true;
-
-	static const char* const kDeny[] = {
-		"script", "script_client", "script_ui",
-		"bind", "unbind", "unbindall",
-		"exec", "alias", "quit",
-		"_setClassVarClient",
-		"net_setkey", "net_generatekey", "net_getkey", "sv_netkey",
-		"net_tracePayload", "net_dumpWire", "net_useRandomKey",
-		"spawnbots",
-		"chat_announce",
-		"launchplaylist",
-		"language",
-		"fs_guardLiveMapUnmount",
-		"sdk_splitpacket_recv_clamp",
-		"bridge_akimbo",
-		"akimbo_weapon_can_zoom",
-		"bridge_pose_param_ext",
-		"bridge_pose_moveyaw",
-	};
-
-	for (size_t i = 0; i < SDK_ARRAYSIZE(kDeny); i++)
-	{
-		if (!_stricmp(pszVerb, kDeny[i]))
-			return true;
-	}
-
-	if (pszVerb[0] == '+' || pszVerb[0] == '-')
-		return true;
-
-	return false;
-}
-
 // Returns true if the line was a '!' command and must not be broadcast.
 static bool Chat_TryRunBangCommand(CClient* const pSenderClient, const char* text)
 {
@@ -353,7 +349,7 @@ static bool Chat_TryRunBangCommand(CClient* const pSenderClient, const char* tex
 		return true;
 	}
 
-	if (Chat_CommandVerbDenied(args.Arg(0)))
+	if (FlowstateChat_VerbDenied(args.Arg(0)))
 	{
 		Warning(eDLL_T::SERVER, "[CHAT-CMD] drop '%s' from slot=%i\n",
 			args.Arg(0), pSenderClient->GetUserID());
@@ -473,6 +469,82 @@ static bool SV_ContainsBlockedIcons(const char* text)
 	return false;
 }
 
+void Chat_DeliverPlayerMessage(const CPlayer* const pSenderPlayer, const char* text, const bool bIsTeamChat)
+{
+	if (!pSenderPlayer || !g_pServer)
+		return;
+	const int nMaxClients = gpGlobals->maxClients;
+	const bool bShouldApplyGlobalCommsMutes = SV_ShouldApplyTextChatGlobalMutes();
+	const bool bSenderDeadAndCanOnlyTalkToDead = hudchat_dead_can_only_talk_to_other_dead->GetBool() && pSenderPlayer->GetLifeState();
+
+	for (int nRecipientIndex = 1; nRecipientIndex <= nMaxClients; nRecipientIndex++)
+	{
+		const CPlayer* const pRecipientPlayer = UTIL_PlayerByIndex(nRecipientIndex);
+		CClient* const pRecipientClient = g_pServer->GetClient(nRecipientIndex - 1);
+
+		//Are we all there
+		if (!pRecipientPlayer || !pRecipientClient || !pRecipientPlayer->IsConnected())
+			continue;
+
+		//If our recipient is banned and the host doesnt want banned people to see others chat skip them
+		if (bShouldApplyGlobalCommsMutes && pRecipientClient->GetClientExtended()->IsClientCommsBanned() && !sv_commsBannedClientsCanReceiveComms.GetBool())
+			continue;
+
+		//If we are only allowed to talk to the dead make sure the recipient is dead
+		if (bSenderDeadAndCanOnlyTalkToDead && !pRecipientPlayer->GetLifeState())
+			continue;
+
+		//If we arent the recipient
+		if (pRecipientPlayer != pSenderPlayer &&
+			//If the chat is limited to one team we must check the sender and recipient are on the same team
+			bIsTeamChat && pSenderPlayer->GetTeamNum() != pRecipientPlayer->GetTeamNum()
+		)
+			continue;
+
+		if (chat_debug.GetBool())
+			Msg(eDLL_T::SERVER, "[BRIDGE-CHAT] -> sending SayText to recipient idx=%d edict=%d (maxClients=%d, team=%d, unreliable=%d, bridgeRender=%d)\n",
+				nRecipientIndex, pSenderPlayer->GetEdict(), nMaxClients, (int)bIsTeamChat,
+				(int)bridge_chat_unreliable.GetBool(), (int)bridge_chat_bridge_render.GetBool());
+
+		if (bridge_chat_bridge_render.GetBool())
+		{
+			ChatBuilder_SendPlayerChat(pRecipientClient,
+				pSenderPlayer->GetEdict(), pSenderPlayer->GetNetName(), text ? text : "",
+				bIsTeamChat, !bridge_chat_unreliable.GetBool());
+			continue;
+		}
+
+		CSingleUserRecipientFilter filter(pRecipientPlayer);
+		if (!bridge_chat_unreliable.GetBool())
+			filter.MakeReliable();
+
+		v_UserMessageBegin(&filter, "SayText", 2);
+
+		MessageWriteByte(pSenderPlayer->GetEdict());
+		MessageWriteString(text ? text : "");
+		MessageWriteBool(bIsTeamChat);
+
+		MessageEnd();
+	}
+}
+
+bool FlowstateChat_SendAs(CPlayer* const pSender, const char* pszText, const bool bIsTeam)
+{
+	if (!pSender || !pSender->IsConnected() || !pszText)
+		return false;
+	std::string checked;
+	const char* pszWhy = "";
+	if (!ChatUi_ValidateChatText(pszText, strlen(pszText), sv_allowIconsInChat.GetBool(), 255, checked, &pszWhy))
+	{
+		Warning(eDLL_T::SERVER, "[FLOWSTATE] ChatSendAs refused: %s\n", pszWhy[0] ? pszWhy : "invalid text");
+		return false;
+	}
+	if (checked.empty())
+		return false;
+	Chat_DeliverPlayerMessage(pSender, checked.c_str(), bIsTeam);
+	return true;
+}
+
 void CServerGameDLL::OnReceivedSayTextMessage(CServerGameDLL* thisptr, int senderId, const char* text, bool isTeamChat)
 {
 	CPlayer* const pSenderPlayer = UTIL_PlayerByIndex(senderId);
@@ -563,7 +635,6 @@ void CServerGameDLL::OnReceivedSayTextMessage(CServerGameDLL* thisptr, int sende
 			}
 		}
 	}
-	const int nMaxClients = gpGlobals->maxClients;
 	const bool bShouldApplyGlobalCommsMutes = SV_ShouldApplyTextChatGlobalMutes();
 
 	pSenderPlayer->UpdateLastActiveTime(gpGlobals->curTime);
@@ -589,77 +660,34 @@ void CServerGameDLL::OnReceivedSayTextMessage(CServerGameDLL* thisptr, int sende
 		return;
 	}
 
-	for (auto& cb : !PluginSystem()->GetChatMessageCallbacks())
-	{
-		if (!cb.Function()(pSenderPlayer, text ? text : "", sv_forceChatToTeamOnly->GetBool()))
-		{
-			if (chat_debug.GetBool())
-			{
-				char moduleName[MAX_PATH] = {};
+	if (!PluginHost_OnChat(senderId - 1, bIsTeamChat ? 1 : 0, text ? text : ""))
+		return;
 
-				V_UnicodeToUTF8(V_UnqualifiedFileName(cb.ModuleName()), moduleName, MAX_PATH);
+	if (FlowstateChat_HasAny() && !FlowstateChat_FloodAllows(senderId - 1, pSenderPlayer))
+		return;
 
-				Msg(eDLL_T::SERVER, "[%s] Plugin blocked chat message from '%s' (%llu): \"%s\"\n", moduleName, pSenderPlayer->GetNetName(), pSenderPlayer->GetPlatformUserId(), text ? text : "");
-			}
-
-			return;
-		}
-	}
+	if (FlowstateChat_TryRunScriptCommand(pSenderPlayer, pSenderClient, text ? text : ""))
+		return;
 
 	if (Chat_TryRunBangCommand(pSenderClient, text))
 		return;
 
-	const bool bSenderDeadAndCanOnlyTalkToDead = hudchat_dead_can_only_talk_to_other_dead->GetBool() && pSenderPlayer->GetLifeState();
-
-	for (int nRecipientIndex = 1; nRecipientIndex <= nMaxClients; nRecipientIndex++)
+	if (FlowstateChat_HasMessageHook())
 	{
-		const CPlayer* const pRecipientPlayer = UTIL_PlayerByIndex(nRecipientIndex);
-		CClient* const pRecipientClient = g_pServer->GetClient(nRecipientIndex - 1);
-
-		//Are we all there
-		if (!pRecipientPlayer || !pRecipientClient || !pRecipientPlayer->IsConnected())
-			continue;
-
-		//If our recipient is banned and the host doesnt want banned people to see others chat skip them
-		if (bShouldApplyGlobalCommsMutes && pRecipientClient->GetClientExtended()->IsClientCommsBanned() && !sv_commsBannedClientsCanReceiveComms.GetBool())
-			continue;
-
-		//If we are only allowed to talk to the dead make sure the recipient is dead
-		if (bSenderDeadAndCanOnlyTalkToDead && !pRecipientPlayer->GetLifeState())
-			continue;
-
-		//If we arent the recipient
-		if (pRecipientPlayer != pSenderPlayer &&
-			//If the chat is limited to one team we must check the sender and recipient are on the same team
-			bIsTeamChat && pSenderPlayer->GetTeamNum() != pRecipientPlayer->GetTeamNum()
-		)
-			continue;
-
-		if (chat_debug.GetBool())
-			Msg(eDLL_T::SERVER, "[BRIDGE-CHAT] -> sending SayText to recipient idx=%d edict=%d (maxClients=%d, team=%d, unreliable=%d, bridgeRender=%d)\n",
-				nRecipientIndex, pSenderPlayer->GetEdict(), nMaxClients, (int)bIsTeamChat,
-				(int)bridge_chat_unreliable.GetBool(), (int)bridge_chat_bridge_render.GetBool());
-
-		if (bridge_chat_bridge_render.GetBool())
-		{
-			ChatBuilder_SendPlayerChat(pRecipientClient,
-				pSenderPlayer->GetEdict(), pSenderPlayer->GetNetName(), text ? text : "",
-				bIsTeamChat, !bridge_chat_unreliable.GetBool());
-			continue;
-		}
-
-		CSingleUserRecipientFilter filter(pRecipientPlayer);
-		if (!bridge_chat_unreliable.GetBool())
-			filter.MakeReliable();
-
-		v_UserMessageBegin(&filter, "SayText", 2);
-
-		MessageWriteByte(pSenderPlayer->GetEdict());
-		MessageWriteString(text ? text : "");
-		MessageWriteBool(bIsTeamChat);
-
-		MessageEnd();
+		std::string edited;
+		bool bDrop = false;
+		FlowstateChat_OnChatMessage(pSenderPlayer, text ? text : "", bIsTeamChat, edited, bDrop);
+		CPlayer* const pPostPlayer = UTIL_PlayerByIndex(senderId);
+		CClient* const pPostClient = g_pServer->GetClient(senderId - 1);
+		if (!pPostPlayer || !pPostClient || !pPostPlayer->IsConnected())
+			return;
+		if (bDrop)
+			return;
+		Chat_DeliverPlayerMessage(pPostPlayer, edited.c_str(), bIsTeamChat);
+		return;
 	}
+
+	Chat_DeliverPlayerMessage(pSenderPlayer, text, bIsTeamChat);
 }
 
 static void DrawServerHitbox(int iEntity)
@@ -709,13 +737,18 @@ static void DrawGeometryOverlays()
 	}
 }
 
+static ConVar sv_debug_entity_overlays("sv_debug_entity_overlays", "0", FCVAR_RELEASE,
+	"Draw per-entity debug overlays (ent_text, ent_bbox, ...). Walks the whole entity list "
+	"every server frame, so it stays off unless an overlay is being looked at.");
+
 static void DrawAllDebugOverlays()
 {
 	if (!developer->GetBool())
 		return;
 
 	DrawServerHitboxes();
-	DrawGeometryOverlays();
+	if (sv_debug_entity_overlays.GetBool())
+		DrawGeometryOverlays();
 }
 
 void CServerGameClients::_ProcessUserCmds(CServerGameClients* thisp, edict_t edict,
@@ -838,6 +871,8 @@ static float s_flFreezeCurTime = 0.0f;
 
 __int64 CServerGameDLL::GameFrame(void* thisptr, unsigned char simulating)
 {
+	PluginHost_BeginFrame();
+	const CBenchScope bench(BENCH_GAMEFRAME);
 	float flSavedFrame = 0.0f;
 	const float flScale = GameTimescale_WorldScale();
 	const bool bFreeze = (gpGlobals != nullptr) && (flScale < 1.0f);
@@ -857,7 +892,9 @@ __int64 CServerGameDLL::GameFrame(void* thisptr, unsigned char simulating)
 	else
 		s_bFreezeCurLatched = false;
 
+	HoverPhysics_Frame();
 	const __int64 nRet = CServerGameDLL__GameFrame(thisptr, simulating);
+	HoverPhysics_Frame();
 	if (bFreeze)
 	{
 		gpGlobals->frameTime = flSavedFrame;
@@ -867,12 +904,18 @@ __int64 CServerGameDLL::GameFrame(void* thisptr, unsigned char simulating)
 	if (simulating)
 	{
 		ScriptMoverTraversal_Frame();
+		AimTStrafe_Frame();
+		AimTRecord_Frame();
 		TitanDiag_Frame();
+		HoverVehicle_ThinkEmptyCars();
 #if defined(SDK_WIP)
 		PortalEntity_Frame();
-		HaloVehicle_Frame();
+		VehiclePack_Frame();
 #endif // SDK_WIP
 	}
+	ParallelPostThink_AfterGameFrame();
+	PluginHost_OnFrame();
+	ModScriptNatives_DrainServer();
 	return nRet;
 }
 
@@ -929,6 +972,3 @@ CServerGameDLL* g_pServerGameDLL = nullptr;
 CServerGameClients* g_pServerGameClients = nullptr;
 CServerGameEnts* g_pServerGameEntities = nullptr;
 CServerRandomStream* g_randomStream = nullptr;
-
-// Holds global variables shared between engine and game.
-CGlobalVars* gpGlobals = nullptr;

@@ -9,9 +9,12 @@
 #include "game/shared/scriptnetdata_limits.h"
 #include "engine/server/server.h"
 #include "engine/server/sv_main.h"
+#include "engine/net.h"
 #include "engine/host_state.h"
 #include "engine/debugoverlay.h"
 #include "pluginsystem/pluginsystem.h"
+#include "pluginsystem/engine_mod_host.h"
+#include "engine/server/mod_policy_gate.h"
 #include "vscript/vscript.h"
 #include "vscript/languages/squirrel_re/include/sqvm.h"
 
@@ -32,10 +35,11 @@
 
 #include "vscript_server.h"
 #include "vscript_server_natives.h"
+#include "game/server/script_error_guard.h"
 #if defined(SDK_WIP)
-#include "game/server/portal/prop_portal.h"
-#include "game/server/halo_vehicle/halo_vehicle.h"
-#include "game/server/portal/weapon_portalgun.h"
+#include "slop/portal/server/prop_portal.h"
+#include "slop/vehicle_pack/vehicle_pack.h"
+#include "slop/portal/server/weapon_portalgun.h"
 #endif // SDK_WIP
 #include "classvar_natives.h"
 #include "vscript_server_placement.h"
@@ -45,6 +49,7 @@
 #include "detour_impl.h"
 #include "game/shared/weapon_script_vars.h"
 #include "game/server/jetdrive.h"
+#include "game/server/hover_vehicle.h"
 #include "game/server/track_entity.h"
 #include "game/server/player_fov.h"
 #include "game/server/trigger_updraft.h"
@@ -60,6 +65,7 @@
 #include "engine/enginetrace.h"
 #include "engine/modelloader.h"
 #include "engine/server/precache_natives.h"
+#include "engine/server/server_bench.h"
 #include "public/bspflags.h"
 #include "tier1/keyvalues.h"
 #include "tier1/convar.h"
@@ -69,6 +75,10 @@
 #include "game/server/sound.h"
 #include "game/server/realm_adopt.h"
 #include "vscript/languages/squirrel_re/include/sqarray.h"
+#include "game/server/breachable_glass.h"
+#include "game/server/arsenal_prop.h"
+#include "game/server/spike_strip_info.h"
+#include "game/server/cover_wall_charge_tracker.h"
 
 #include <atomic>
 #include <cfloat>
@@ -288,6 +298,28 @@ static SQRESULT Script_SetCanBeMeleedByOwner(HSQUIRRELVM v)
 
 static constexpr int kNetworkedFlagsSendOff = 0xD8; // DT_BaseEntity::m_networkedFlags
 
+static int ServerScript_NetworkedFlagsOffset(void* pEnt)
+{
+	int nOff = DTExtend_FindNativePropOffset(pEnt, "m_networkedFlags");
+	if (nOff > 0)
+		nOff &= 0xFFFFF;
+	if (nOff < 4 || nOff > 0x200 || (nOff & 3))
+		nOff = kNetworkedFlagsSendOff;
+	return nOff;
+}
+
+static SQRESULT Script_CanBeMeleedByOwner(HSQUIRRELVM v)
+{
+	void* pEnt = nullptr;
+	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pEnt)) || !pEnt)
+		return SQ_ERROR;
+
+	const int nFlags = *reinterpret_cast<const int*>(
+		reinterpret_cast<const uint8_t*>(pEnt) + static_cast<unsigned>(ServerScript_NetworkedFlagsOffset(pEnt)));
+	sq_pushbool(v, (nFlags & BENF_CAN_BE_MELEED_BY_OWNER) != 0);
+	SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+}
+
 static void ServerScript_SetAimAssistAllowedBit(void* pEnt, bool bAllowed)
 {
 	if (!pEnt)
@@ -446,6 +478,11 @@ static SQRESULT Script_IsSlipping(HSQUIRRELVM v)
 	void* pPlayer = nullptr;
 	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)) || !pPlayer)
 		return SQ_ERROR;
+	if (!ServerScript_EntityIsPlayer(pPlayer))
+	{
+		sq_pushbool(v, false);
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	}
 
 	const int nCount = *reinterpret_cast<const int*>(
 		reinterpret_cast<const uint8_t*>(pPlayer) + S3_CPLAYER_SLIP_TRIGGER_COUNT);
@@ -739,6 +776,26 @@ void ServerNatives_SetAbsOrigin(CBaseEntity* pEntity, const float xyz[3])
 	}
 
 	v_CBaseEntity_SetAbsOrigin(pEntity, xyz);
+}
+
+bool ServerNatives_PutEntityInSafeSpot(CBaseEntity* pEntity, CBaseEntity* pReferenceEnt,
+	CBaseEntity* pGroundEnt, const float* pSafeStartPos, const float* pEndPos)
+{
+	if (!pEntity || !pSafeStartPos || !pEndPos)
+		return false;
+
+	ServerScript_ResolveSafeSpotFns();
+	if (!v_PutEntityInSafeSpot)
+	{
+		static bool s_bWarned = false;
+		if (!s_bWarned)
+		{
+			s_bWarned = true;
+			Warning(eDLL_T::SERVER, "[SAFESPOT] PutEntityInSafeSpot unresolved -- ServerNatives_PutEntityInSafeSpot no-op\n");
+		}
+		return false;
+	}
+	return v_PutEntityInSafeSpot(pEntity, pReferenceEnt, pGroundEnt, pSafeStartPos, pEndPos);
 }
 
 bool ServerNatives_SetAbsOriginResolved(void)
@@ -1099,7 +1156,14 @@ static void __fastcall Hook_EngineTraceRayFiltered(
 		*reinterpret_cast<int*>(reinterpret_cast<uint8_t*>(pRay) + kRayOffDetailLevel) =
 			s_scriptHullDetailOverride;
 	}
+	if (!g_bBenchTraces.load(std::memory_order_relaxed))
+	{
+		v_EngineTraceRayFiltered(pThis, pRay, mask, pFilter, pTrace);
+		return;
+	}
+	const uint64_t nStart = __rdtsc();
 	v_EngineTraceRayFiltered(pThis, pRay, mask, pFilter, pTrace);
+	BenchTraces_Record(pRay, mask, pFilter, _ReturnAddress(), __rdtsc() - nStart);
 }
 
 // S21 binds TraceHullHighDetail natively. dedi only has ScriptTraceHull (NORMAL).
@@ -1179,8 +1243,10 @@ static void TraceFilter_PatchGetTraceTypeSlot(void** vtable)
 
 static void TraceFilter_EnsureGetTraceTypeHooks(void)
 {
-	if (s_filterGetTraceTypePatched)
+	static bool s_bTried = false;
+	if (s_filterGetTraceTypePatched || s_bTried)
 		return;
+	s_bTried = true;
 
 	// CTraceFilterSimple vtable -- lea in UTIL_TraceLine_IgnoreEntity (0x140C41E00).
 	const CMemory utilIgnore = Module_FindPattern(g_GameDll,
@@ -1438,7 +1504,16 @@ bool BreachTrace_CallBoolCallback(const HSCRIPT hFunc, const ScriptVariant_t& ar
 	ret.m_flags = 0;
 	ret.m_type = FIELD_BOOLEAN;
 
-	g_pServerScript->ExecuteFunction(hFunc, &arg, 1, &ret, nullptr);
+	ScriptErrorGuard_s guard;
+	ScriptErrorGuard_Begin(guard);
+	const bool bStatusError = g_pServerScript->ExecuteFunction(hFunc, &arg, 1, &ret, nullptr) == SCRIPT_ERROR;
+	const bool bPendingCleared = ScriptErrorGuard_End(guard);
+	if (bStatusError || bPendingCleared)
+	{
+		Warning(eDLL_T::SERVER, "[BREACH] script callback error -- ignored\n");
+		ret.m_flags = 0;
+		return false;
+	}
 
 	const bool result = (ret.m_type == FIELD_BOOLEAN) && ret.m_bool;
 	ret.m_flags = 0;
@@ -1646,9 +1721,7 @@ static SQRESULT ServerScript_BreachTrace(HSQUIRRELVM v)
 
 static const matrix3x4_t* ServerScript_GetEntityToWorld(CBaseEntity* const pEnt)
 {
-	if (!pEnt || !v_CBaseEntity_EntityToWorldTransform)
-		return nullptr;
-	return v_CBaseEntity_EntityToWorldTransform(pEnt);
+	return CBaseEntity_EntityToWorld(pEnt);
 }
 
 static void ServerScript_PushVector3(HSQUIRRELVM v, const Vector3D& vec)
@@ -1657,18 +1730,31 @@ static void ServerScript_PushVector3(HSQUIRRELVM v, const Vector3D& vec)
 	sq_pushvector(v, &out);
 }
 
+// Free function: the entity is argument 2 and the vector argument 3.
+static bool ServerScript_ReadCalcArgs(HSQUIRRELVM v, CBaseEntity** ppEnt, const SQVector3D** ppVec)
+{
+	*ppEnt = reinterpret_cast<CBaseEntity*>(ServerScript_EntityPtrFromStackIdx(v, 2));
+	*ppVec = nullptr;
+	if (SQ_SUCCEEDED(sq_getvector(v, 3, ppVec)) && *ppVec)
+		return true;
+
+	static bool s_bWarned = false;
+	if (!s_bWarned)
+	{
+		s_bWarned = true;
+		Warning(eDLL_T::SERVER, "[XFORM] Calc*_Entity called without a vector argument\n");
+	}
+	sq_pushnull(v);
+	return false;
+}
+
 // CalcLocalToWorldOrigin_Entity(entity, localPos) -> vector
 static SQRESULT ServerScript_CalcLocalToWorldOrigin_Entity(HSQUIRRELVM v)
 {
 	CBaseEntity* pEnt = nullptr;
 	const SQVector3D* pLocal = nullptr;
-	v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pEnt));
-	sq_getvector(v, 2, &pLocal);
-	if (!pLocal)
-	{
-		sq_pushnull(v);
+	if (!ServerScript_ReadCalcArgs(v, &pEnt, &pLocal))
 		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
-	}
 
 	const Vector3D local(pLocal->x, pLocal->y, pLocal->z);
 	Vector3D world = local;
@@ -1685,13 +1771,8 @@ static SQRESULT ServerScript_CalcWorldToLocalOrigin_Entity(HSQUIRRELVM v)
 {
 	CBaseEntity* pEnt = nullptr;
 	const SQVector3D* pWorld = nullptr;
-	v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pEnt));
-	sq_getvector(v, 2, &pWorld);
-	if (!pWorld)
-	{
-		sq_pushnull(v);
+	if (!ServerScript_ReadCalcArgs(v, &pEnt, &pWorld))
 		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
-	}
 
 	const Vector3D world(pWorld->x, pWorld->y, pWorld->z);
 	Vector3D local = world;
@@ -1708,13 +1789,8 @@ static SQRESULT ServerScript_CalcLocalToWorldAngles_Entity(HSQUIRRELVM v)
 {
 	CBaseEntity* pEnt = nullptr;
 	const SQVector3D* pLocal = nullptr;
-	v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pEnt));
-	sq_getvector(v, 2, &pLocal);
-	if (!pLocal)
-	{
-		sq_pushnull(v);
+	if (!ServerScript_ReadCalcArgs(v, &pEnt, &pLocal))
 		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
-	}
 
 	const QAngle localAngles(pLocal->x, pLocal->y, pLocal->z);
 	QAngle worldAngles = localAngles;
@@ -1731,13 +1807,8 @@ static SQRESULT ServerScript_CalcWorldToLocalAngles_Entity(HSQUIRRELVM v)
 {
 	CBaseEntity* pEnt = nullptr;
 	const SQVector3D* pWorld = nullptr;
-	v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pEnt));
-	sq_getvector(v, 2, &pWorld);
-	if (!pWorld)
-	{
-		sq_pushnull(v);
+	if (!ServerScript_ReadCalcArgs(v, &pEnt, &pWorld))
 		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
-	}
 
 	const QAngle worldAngles(pWorld->x, pWorld->y, pWorld->z);
 	QAngle localAngles = worldAngles;
@@ -1912,12 +1983,30 @@ static uint64_t CafePrefs_Fnv1a64(const char* psz, size_t nLen)
 	return nHash;
 }
 
+static CClient* ServerScript_ClientFromPlayer(void* pPlayer)
+{
+	if (!pPlayer || !g_pServer || !ServerScript_EntityIsPlayer(pPlayer))
+		return nullptr;
+
+	int nSlot = reinterpret_cast<CBaseEntity*>(pPlayer)->GetEdict() - 1;
+	if (nSlot < 0)
+		nSlot = 0;
+	else if (nSlot >= MAX_PLAYERS)
+		nSlot = MAX_PLAYERS - 1;
+	return g_pServer->GetClient(nSlot);
+}
+
 static bool CafePrefs_ResolveDir(CPlayer* pPlayer, char* pszOut, size_t nOutLen)
 {
 	if (!pPlayer || !pszOut || nOutLen == 0 || !g_pServer)
 		return false;
+	if (!ServerScript_EntityIsPlayer(pPlayer))
+	{
+		Warning(eDLL_T::SERVER, "[FR-PREFS] refused: receiver is not a player\n");
+		return false;
+	}
 
-	CClient* const pClient = g_pServer->GetClient(pPlayer->GetEdict() - 1);
+	CClient* const pClient = ServerScript_ClientFromPlayer(pPlayer);
 	if (!pClient)
 		return false;
 
@@ -2017,6 +2106,12 @@ static SQRESULT ServerScript_CafePlayerPrefs_Write(HSQUIRRELVM v)
 
 	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)))
 		return SQ_ERROR;
+	if (!pPlayer || !ServerScript_EntityIsPlayer(pPlayer))
+	{
+		Warning(eDLL_T::SERVER, "[FR-PREFS] Cafe_PlayerPrefs_Write refused: not a player\n");
+		sq_pushbool(v, false);
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	}
 
 	sq_getstring(v, 2, &pszKey);
 	sq_getstring(v, 3, &pszPayload);
@@ -2152,11 +2247,17 @@ static SQRESULT ServerScript_CafeIsIdentityVerified(HSQUIRRELVM v)
 	CPlayer* pPlayer = nullptr;
 	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)))
 		return SQ_ERROR;
+	if (!pPlayer || !ServerScript_EntityIsPlayer(pPlayer))
+	{
+		Warning(eDLL_T::SERVER, "[FR-PREFS] Cafe_IsIdentityVerified refused: not a player\n");
+		sq_pushbool(v, false);
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	}
 
 	bool bVerified = false;
-	if (pPlayer && g_pServer)
+	if (g_pServer)
 	{
-		CClient* const pClient = g_pServer->GetClient(pPlayer->GetEdict() - 1);
+		CClient* const pClient = ServerScript_ClientFromPlayer(pPlayer);
 		bVerified = pClient && pClient->GetClientExtended()->IsIdentityVerified();
 	}
 
@@ -2170,16 +2271,35 @@ static SQRESULT ServerScript_CafeIsLocalHostAdmin(HSQUIRRELVM v)
 	CPlayer* pPlayer = nullptr;
 	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)))
 		return SQ_ERROR;
+	if (!pPlayer || !ServerScript_EntityIsPlayer(pPlayer))
+	{
+		Warning(eDLL_T::SERVER, "[FR-PREFS] Cafe_IsLocalHostAdmin refused: not a player\n");
+		sq_pushbool(v, false);
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	}
 
 	bool bHost = false;
-	if (sv_local_host_admin.GetBool() && pPlayer && g_pServer)
+	if (sv_local_host_admin.GetBool() && g_pServer)
 	{
-		CClient* const pClient = g_pServer->GetClient(pPlayer->GetEdict() - 1);
+		CClient* const pClient = ServerScript_ClientFromPlayer(pPlayer);
 		bHost = pClient && pClient->GetClientExtended()->IsLocalHost();
 	}
 
 	sq_pushbool(v, bHost);
 	SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+}
+
+bool ServerNatives_IsLocalHostAdminClient(const int nClientIndex)
+{
+	if (!sv_local_host_admin.GetBool() || !g_pServer || nClientIndex < 0 || nClientIndex >= MAX_PLAYERS)
+		return false;
+
+	CClient* const pClient = g_pServer->GetClient(nClientIndex);
+	if (!pClient || !pClient->IsConnected() || pClient->IsFakeClient() || !pClient->GetNetChan())
+		return false;
+
+	return pClient->GetClientExtended()->IsLocalHost()
+		&& NET_IsAddressLoopback(pClient->GetNetChan()->GetRemoteAddress());
 }
 
 static SQRESULT ServerScript_CafePlayerPrefs_Read(HSQUIRRELVM v)
@@ -2189,6 +2309,12 @@ static SQRESULT ServerScript_CafePlayerPrefs_Read(HSQUIRRELVM v)
 
 	if (!v_sq_getentity(v, reinterpret_cast<SQEntity*>(&pPlayer)))
 		return SQ_ERROR;
+	if (!pPlayer || !ServerScript_EntityIsPlayer(pPlayer))
+	{
+		Warning(eDLL_T::SERVER, "[FR-PREFS] Cafe_PlayerPrefs_Read refused: not a player\n");
+		sq_pushstring(v, "", -1);
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	}
 
 	sq_getstring(v, 2, &pszKey);
 
@@ -2290,6 +2416,32 @@ static bool FsHttp_HasCrLf(const char* psz)
 	return false;
 }
 
+static bool FsHttp_TailOk(const char* const pszTail)
+{
+    if (!pszTail || strchr(pszTail, '@') || strchr(pszTail, '\\'))
+        return false;
+
+    const char c = *pszTail;
+    if (c == '\0' || c == '/' || c == '?' || c == '#')
+        return true;
+    if (c != ':')
+        return false;
+
+    const char* p = pszTail + 1;
+    if (*p < '0' || *p > '9')
+        return false;
+
+    int nPort = 0;
+    while (*p >= '0' && *p <= '9')
+    {
+        nPort = nPort * 10 + (*p - '0');
+        if (nPort > 65535)
+            return false;
+        ++p;
+    }
+    return *p == '\0' || *p == '/' || *p == '?' || *p == '#';
+}
+
 static bool FsHttp_UrlOk(const char* pszUrl)
 {
 	if (!pszUrl)
@@ -2314,8 +2466,7 @@ static bool FsHttp_UrlOk(const char* pszUrl)
 		const char* const pszHttpsHost = pszUrl + 8;
 		if (V_strnicmp(pszHttpsHost, s_szStatsHost, nStatsHost) != 0)
 			return false;
-		const char cAfter = pszHttpsHost[nStatsHost];
-		return cAfter == '\0' || cAfter == '/' || cAfter == ':' || cAfter == '?' || cAfter == '#';
+		return FsHttp_TailOk(pszHttpsHost + nStatsHost);
 	}
 
 	if (V_strnicmp(pszUrl, "http://", 7) != 0)
@@ -2330,8 +2481,7 @@ static bool FsHttp_UrlOk(const char* pszUrl)
 	else
 		return false;
 
-	const char cNext = pszHost[nHost];
-	return cNext == '\0' || cNext == '/' || cNext == ':' || cNext == '?' || cNext == '#';
+	return FsHttp_TailOk(pszHost + nHost);
 }
 
 
@@ -2446,6 +2596,17 @@ SQRESULT ServerScript_FS_StatsIngest(HSQUIRRELVM v)
 {
 	const SQChar* pszBody = nullptr;
 	sq_getstring(v, 2, &pszBody);
+	if (EngineMods_HasLoaded() || ModPolicyGate_EngineModSeen())
+	{
+		static bool s_bEngineLogged = false;
+		if (!s_bEngineLogged)
+		{
+			s_bEngineLogged = true;
+			Warning(eDLL_T::SERVER, "[ENGINE] stats ingest off: an engine mod is in use here\n");
+		}
+		sq_pushbool(v, false);
+		SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
+	}
 
 	const char* pszUrl = fs_stats_url.GetString();
 	const char* pszKey = fs_stats_host_key.GetString();
@@ -2629,7 +2790,7 @@ void Script_RegisterDedicatedS21ServerNatives(CSquirrelVM* s)
 	Script_RegisterClassVarNatives(s);
 #if defined(SDK_WIP)
 	Portal_RegisterServerNatives(s);
-	HaloVehicle_RegisterServerNatives(s);
+	VehiclePack_RegisterServerNatives(s);
 #endif // SDK_WIP
 
 	// dedi parity with S21 native TraceHullHighDetail (ray.m_detailLevel = HIGH).
@@ -2651,8 +2812,8 @@ void Script_RegisterDedicatedS21ServerNatives(CSquirrelVM* s)
 		true,
 		ServerScript_BreachTrace);
 
-	// Calc*Entity: EntityToWorldTransform + mathlib (dedi has no natives).
-	if (v_CBaseEntity_EntityToWorldTransform)
+	// Calc*Entity: entity coordinate frame + mathlib (dedi has no natives).
+	if (v_CBaseEntity_GetAbsOrigin)
 	{
 		Script_RegisterFuncNamed(s, "CalcLocalToWorldOrigin_Entity",
 			"Server_Script_CalcLocalToWorldOrigin_Entity",
@@ -2679,7 +2840,7 @@ void Script_RegisterDedicatedS21ServerNatives(CSquirrelVM* s)
 	else
 	{
 		Warning(eDLL_T::SERVER,
-			"[XFORM] EntityToWorldTransform unresolved -- Calc*Origin/Angles_Entity not registered\n");
+			"[XFORM] GetAbsOrigin unresolved -- Calc*Origin/Angles_Entity not registered\n");
 	}
 
     Script_RegisterFuncNamed(s, "ObjectPlacementSpecial_TraceForMoverBlocking",
@@ -2825,6 +2986,10 @@ void Script_RegisterDedicatedEntityNatives(ScriptClassDescriptor_t* entityStruct
 	if (!entityStruct)
 		return;
 
+	ArsenalProp_RegisterScriptFunctions(entityStruct);
+	SpikeStripInfo_RegisterScriptFunctions(entityStruct);
+	CoverWallChargeTracker_RegisterScriptFunctions(entityStruct);
+
     entityStruct->AddFunction(
         "Zipline_IsCurvedZipline",
         "Script_Zipline_IsCurvedZipline",
@@ -2867,6 +3032,94 @@ void Script_RegisterDedicatedEntityNatives(ScriptClassDescriptor_t* entityStruct
         "int index, bool used",
         false,
         Script_SetUseStateByIndex);
+    entityStruct->AddFunction(
+        "GetCooldownTimeByIndex",
+        "Script_GetCooldownTimeByIndex",
+        "Returns a prop_void_nexus cooldown end time for a squad slot.",
+        "float",
+        "int index",
+        false,
+        Script_GetCooldownTimeByIndex);
+    entityStruct->AddFunction(
+        "SetCooldownTimeByIndex",
+        "Script_SetCooldownTimeByIndex",
+        "Sets a prop_void_nexus cooldown end time for a squad slot.",
+        "void",
+        "int index, float endTime",
+        false,
+        Script_SetCooldownTimeByIndex);
+    entityStruct->AddFunction(
+        "RegisterBreachableGlassManager",
+        "Script_RegisterBreachableGlassManager",
+        "Registers this breachable_glass_manager as manager idx (0..7); it then networks 100 pane healths.",
+        "void",
+        "int idx",
+        false,
+        Script_RegisterBreachableGlassManager);
+    entityStruct->AddFunction(
+        "IsBreachableGlassPane",
+        "Script_IsBreachableGlassPane",
+        "Returns true if this entity is a map breachable glass pane.",
+        "bool",
+        "",
+        false,
+        Script_IsBreachableGlassPane);
+    entityStruct->AddFunction(
+        "IsBreachableGlass",
+        "Script_IsBreachableGlass",
+        "Returns true if this entity is a breachable glass pane or dynamic breachable glass.",
+        "bool",
+        "",
+        false,
+        Script_IsBreachableGlass);
+    entityStruct->AddFunction(
+        "IsDynamicBreachableGlass",
+        "Script_IsDynamicBreachableGlass",
+        "Returns true if this entity is dynamic breachable glass.",
+        "bool",
+        "",
+        false,
+        Script_IsDynamicBreachableGlass);
+    entityStruct->AddFunction(
+        "GetBreachGlassShape",
+        "Script_GetBreachGlassShape",
+        "Returns the breach glass dimensions of this pane; zero vector when unset.",
+        "vector",
+        "",
+        false,
+        Script_GetBreachGlassShape);
+    entityStruct->AddFunction(
+        "GetBreachGlassOriginalAngles",
+        "Script_GetBreachGlassOriginalAngles",
+        "Returns the map angles of this pane; zero vector when unset.",
+        "vector",
+        "",
+        false,
+        Script_GetBreachGlassOriginalAngles);
+    entityStruct->AddFunction(
+        "GetBreachGlassNormal",
+        "Script_GetBreachGlassNormal",
+        "Returns the face normal of this pane; zero vector when unset.",
+        "vector",
+        "",
+        false,
+        Script_GetBreachGlassNormal);
+    entityStruct->AddFunction(
+        "GetDynamicBreachGlassShape",
+        "Script_GetDynamicBreachGlassShape",
+        "Returns the breach shape of this dynamic breachable glass; zero vector when unset.",
+        "vector",
+        "",
+        false,
+        Script_GetDynamicBreachGlassShape);
+    entityStruct->AddFunction(
+        "GetDynamicBreachGlassNormal",
+        "Script_GetDynamicBreachGlassNormal",
+        "Returns the face normal of this dynamic breachable glass; zero vector when unset.",
+        "vector",
+        "",
+        false,
+        Script_GetDynamicBreachGlassNormal);
     entityStruct->AddFunction(
         "IsMoverOrChildOfMover",
         "Script_IsMoverOrChildOfMover",
@@ -3008,6 +3261,14 @@ void Script_RegisterDedicatedEntityNatives(ScriptClassDescriptor_t* entityStruct
         false,
         Script_SetCanBeMeleedByOwner);
     entityStruct->AddFunction(
+        "CanBeMeleedByOwner",
+        "Script_CanBeMeleedByOwner",
+        "True when this entity can be meleed by its own owner.",
+        "bool",
+        "",
+        false,
+        Script_CanBeMeleedByOwner);
+    entityStruct->AddFunction(
         "DisallowObjectPlacement",
         "Script_DisallowObjectPlacement",
         "Blocks players placing deployables on or against this entity (networked).",
@@ -3033,6 +3294,8 @@ void Script_RegisterDedicatedEntityNatives(ScriptClassDescriptor_t* entityStruct
         Script_Anim_EnableRelativeToGround);
 	// Engine already registers this method. The detour is the one body.
 	// If the pattern missed, last-wins AddFunction still installs ours.
+	HoverVehicle_RegisterScriptFunctions(entityStruct);
+
 	if (!v_ScriptSetAimAssistAllowed)
 	{
 		entityStruct->AddFunction(
@@ -3118,6 +3381,7 @@ void Script_DedicatedTraceDetour(const bool bAttach)
 	{
 		if (bAttach)
 		{
+			TraceFilter_EnsureGetTraceTypeHooks();
 			if (!v_EngineTraceRayFiltered)
 			{
 				CMemory::HookVirtualMethod(

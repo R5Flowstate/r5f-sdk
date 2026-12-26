@@ -2,13 +2,14 @@
 //
 // Purpose: Jump-pad parity on the dedi. The dedi launch pass is reshaped into
 // the S21 launch the client predicts: per-command swept touch, air launch, one
-// launch per pass, relaunch debounce, ducked vertical scale, the pad's live
-// tick and launch line, and the launch state the pad scripts set (slow-mo,
+// launch per pass, relaunch debounce, ducked vertical scale, the pad's launch
+// line, and the launch state the pad scripts set (slow-mo,
 // relaunch ground reset, double-jump grant) moved onto the command it happens
 // on. The client half is game/client/jumppad_predict.cpp.
 //
 //=============================================================================//
 #include "core/stdafx.h"
+#include "game/server/parallel_movement.h"
 
 
 #include "jumppad_parity.h"
@@ -16,20 +17,28 @@
 #include "trigger_gravity.h"
 #include "trigger_updraft.h"
 #include "glide.h"
+#include "slide_gate_launch.h"
+#include "realm_adopt.h"
 #include "entitylist.h" // g_serverEntityList
+#include "slip_touch_wire.h"
+#include "trigger_slip_diag.h"
 #include "util_server.h"
 #include "player.h"
 #include "engine/enginetrace.h"
 #include "engine/host_state.h"
+#include "engine/server/server.h"
+#include "engine/client/client.h"
+#include "engine/server/snapshot_diag.h"
 #include "engine/server/snapshot_send.h"
 #include "public/cmodel.h"
 #include "public/engine/IEngineTrace.h"
 #include "baseentity.h"
 #include "vscript_server_natives.h"
-#include "game/shared/dt_extend.h"
 #include "game/shared/player_extend_sidecar.h"
 #include "game/shared/edict_dirty.h"
 #include "game/shared/sdk_entity_state.h"
+#include "game/shared/dt_extend.h"
+#include "mathlib/mathlib.h"
 #include "public/tier0/memory_patch.h"
 #include "vscript/languages/squirrel_re/include/sqvm.h"
 #include "vscript/languages/squirrel_re/vsquirrel.h"
@@ -42,6 +51,7 @@
 // Raw layout -- movement ctx, player, trigger.
 //-----------------------------------------------------------------------------
 static constexpr ptrdiff_t JP_CTX_OFF_PLAYER = 8; // CPlayer*
+static constexpr ptrdiff_t JP_CTX_OFF_MOVEDATA = 16; // CMoveData*
 
 static constexpr ptrdiff_t JP_PLAYER_OFF_DUCKSTATE     = 26096; // int m_duckState
 static constexpr ptrdiff_t JP_PLAYER_OFF_TOUCHED_TRIG  = 27096; // EHANDLE array start
@@ -55,8 +65,12 @@ static constexpr ptrdiff_t JP_TRIG_OFF_VERTOVERRIDE = 3364; // float m_vertOverr
 static constexpr ptrdiff_t JP_TRIG_OFF_TRIGGERTYPE  = 3384; // int m_triggerType; 1 = jump pad
 static constexpr ptrdiff_t JP_TRIG_OFF_LAUNCHDIR    = 3416; // float[3] m_launchDir
 
+static constexpr ptrdiff_t JP_TRIG_OFF_RADIUS      = 3344; // float m_radius
+static constexpr ptrdiff_t JP_TRIG_OFF_ABOVEHEIGHT = 3348; // float m_aboveHeight
+
 static constexpr int JP_TOUCHED_CAP = 16;
 static constexpr int JP_TRIGGER_TYPE_JUMPPAD = 1;
+static constexpr int JP_TRIGGER_TYPE_GRAVITY_LIFT = 4;
 
 // The client multiplies a ducking or ducked player's pad m_vertOverride by its
 // jumppad_vert_override_ducked_scalar, which its boot cfg sets to 0.5.
@@ -70,18 +84,27 @@ static ConVar superjump_jumppad_enable_time(
 	"superjump_jumppad_enable_time", "0.1", FCVAR_RELEASE,
 	"Seconds after a jump pad launch before the pad's double jump is granted.");
 
-// One restore loop for both mutation kinds.
+// One restore loop for every mutation kind.
 struct JumpPadMutation_t
 {
 	void* pEnt;
 	float flVertOriginal;
 	int   nTypeOriginal;
+	float vDirOriginal[3];
 	bool  bScaledVert;
 	bool  bSuppressedType;
+	bool  bWorldDir;
 };
+
+// The client takes a pad's m_launchDir as world space once SetLaunchTargetLocation
+// has solved a flight time, and as pad-local otherwise; this engine always rotates
+// it by the pad's angles. Same threshold as the client's test.
+static constexpr float JP_SOLVED_FLIGHT_MIN = 0.001f;
+static int s_nLaunchFlightTimeOff = 0;
 
 static constexpr ptrdiff_t JP_ENT_OFF_EDICT            = 0x58; // uint16 edict index
 static constexpr ptrdiff_t JP_ENT_OFF_ABS_ORIGIN       = 1104; // float[3]
+static constexpr ptrdiff_t JP_ENT_OFF_ABS_ANGLES       = 1116; // QAngle, what the launch pass rotates m_launchDir by
 static constexpr int       JP_VIDX_STARTTOUCH          = 129;
 static constexpr int       JP_VIDX_WORLDSPACECENTER    = 168; // Vector WorldSpaceCenter() const, returned via out pointer
 // Past either limit the previous command's origin is not a sweep start (teleport, idle).
@@ -89,6 +112,8 @@ static constexpr float     JP_SWEEP_MAX_DIST           = 256.0f;
 static constexpr float     JP_SWEEP_MAX_AGE            = 0.5f;
 // Well past any pad cylinder plus one command's sweep; farther players skip the sweep.
 static constexpr float     JP_PAD_NEAR_DIST            = 1024.0f;
+// Margin around a lift column (radius, base to aboveHeight) inside which the sweep runs.
+static constexpr float     JP_LIFT_NEAR_MARGIN         = 512.0f;
 
 static void* s_pfnTriggerHeavyStartTouch = nullptr;
 static void* s_pfnEntityWorldSpaceCenter = nullptr; // CBaseEntity's; the pad trigger does not override it
@@ -101,6 +126,18 @@ static uint8_t s_groundGateOrig[5];
 static bool s_bGroundGateLifted = false;
 // Rebuilt before every frame's snapshots (JumpPad_RegisterPads).
 static std::vector<uint32_t> s_padHandles;
+static std::vector<uint32_t> s_liftHandles;
+
+// Slip triggers are static map volumes; cache edict + origin so the per-command
+// sweep can mark a fast pass through them (the client predicts that touch).
+struct JumpPadSlip_t
+{
+	uint16_t nEdict;
+	uint32_t hEntity;
+	float vOrigin[3];
+};
+static std::vector<JumpPadSlip_t> s_slipTouches;
+static constexpr int JP_SLIP_NEAR_CAP = 32;
 
 // Engine solid-moved pieces: the touch-link enumerator builds the mover's swept capsule
 // and clips it against each trigger in the partition, exactly as the client's does.
@@ -124,6 +161,11 @@ struct JumpPadSweep_t
 };
 static SDKEntityMap<JumpPadSweep_t> s_sweepMap(ESide::Server, "jumppad.sweep");
 
+// Last pad whose m_airControlMoveSpeed > 0 launched this player.
+static SDKEntityMap<uint32_t> s_airControlPad(ESide::Server, "jumppad.aircontrol");
+static constexpr ptrdiff_t JP_MV_OFF_VELOCITY = 304;
+static constexpr ptrdiff_t JP_MV_OFF_MOVEDIR2D = 120;
+
 //-----------------------------------------------------------------------------
 // Purpose: a launch off a pad with m_enableDoubleJump schedules the double-jump
 // grant; the client predicts the same time from the same networked field.
@@ -138,7 +180,40 @@ static void JumpPad_ArmDoubleJump(void* pPlayer, const void* pPad)
 	MarkEntityEdictDirty(pPlayer);
 }
 
-static void JumpPad_ArmLimitedAirLocks(void* pPlayer)
+// Snapshot tick that first carried each pad's trigger.
+static SDKEntityMap<int> s_padFirstTick(ESide::Server, "jumppad.firsttick");
+// Players in flight off a pad their client had not received yet.
+static SDKEntityMap<bool> s_unseenLaunch(ESide::Server, "jumppad.unseenlaunch");
+static constexpr ptrdiff_t JP_PLAYER_OFF_LANDINGTYPE = 26560; // int m_landingType; 1 = jump pad
+static int s_nLaunchSeenLogs = 32;
+
+// A pad launches from the frame it is planted, a round trip before its owner's client has it.
+// The command's own base snapshot decides: the client's newest ack can already cover the pad
+// while commands made before it arrived are still being run.
+static bool JumpPad_ClientHasPad(const void* pPlayer, void* pPad)
+{
+	const int nSlot = static_cast<int>(static_cast<const CBaseEntity*>(pPlayer)->GetEdict()) - 1;
+	if (nSlot < 0 || nSlot >= MAX_PLAYERS)
+		return true;
+	const CClient* const pClient = g_pServer->GetClient(nSlot);
+	if (!pClient || pClient->IsFakeClient())
+		return true;
+
+	const int* const pFirstTick = s_padFirstTick.Find(pPad);
+	const CUserCmd* const pCmd = static_cast<const CPlayer*>(pPlayer)->GetCurrentUserCommand();
+	const int nBase = pCmd ? pCmd->tick_count : pClient->GetDeltaTick();
+	const bool bHas = pFirstTick && nBase >= *pFirstTick;
+	if (s_nLaunchSeenLogs > 0)
+	{
+		--s_nLaunchSeenLogs;
+		Warning(eDLL_T::SERVER, "[JP-SEEN] cmd=%d slot=%d client has the pad=%d: base=%d ack=%d first=%d now=%d\n",
+			pCmd ? pCmd->command_number : -1, nSlot, bHas ? 1 : 0, nBase, pClient->GetDeltaTick(),
+			pFirstTick ? *pFirstTick : -1, Bridge_GetWireSnapshotTick());
+	}
+	return bHas;
+}
+
+static void JumpPad_ArmLaunchState(void* pPlayer)
 {
 	if (!pPlayer || !g_serverEntityList)
 		return;
@@ -168,7 +243,20 @@ static void JumpPad_ArmLimitedAirLocks(void* pPlayer)
 			continue;
 
 		TriggerCannon_OnJumpPadLaunched(pPlayer, pEnt);
+		s_unseenLaunch[pPlayer] = !JumpPad_ClientHasPad(pPlayer, pEnt);
 		JumpPad_ArmDoubleJump(pPlayer, pEnt);
+
+		// Retail's ApplyJumpPadLaunch raises the launcher air-control flag for any
+		// pad carrying m_airControlMoveSpeed > 0 (the FULL-air-control pads).
+		float flAirSpeed = 0.0f;
+		float flAirAccel = 0.0f;
+		if (TriggerCannon_GetAirControlParams(pEnt, &flAirSpeed, &flAirAccel)
+			&& std::isfinite(flAirSpeed) && flAirSpeed > 0.0f)
+		{
+			PlayerExtend_SetI32(pPlayer, offsetof(PlayerExtendWire, m_launcherAirControlActive), 1);
+			s_airControlPad[pPlayer] = SDKEntityState_GetHandle(pEnt).Raw();
+			MarkEntityEdictDirty(pPlayer);
+		}
 	}
 }
 
@@ -221,10 +309,91 @@ static void JumpPad_ResetAirStateOnRelaunch(void* pPlayer, const float flDebounc
 	MarkEntityEdictDirty(pPlayer);
 }
 
-static int64_t JumpPad_OrigAndArm(void* pCtx, void* pPlayer)
+// Replicated pad fields go back before anything else reads them.
+static void JumpPad_RestoreMutations(const JumpPadMutation_t* pMut, const int nMut)
+{
+	for (int i = 0; i < nMut; ++i)
+	{
+		uint8_t* const pEntBytes = static_cast<uint8_t*>(pMut[i].pEnt);
+		if (pMut[i].bScaledVert)
+			*reinterpret_cast<float*>(pEntBytes + JP_TRIG_OFF_VERTOVERRIDE) = pMut[i].flVertOriginal;
+		if (pMut[i].bSuppressedType)
+			*reinterpret_cast<int*>(pEntBytes + JP_TRIG_OFF_TRIGGERTYPE) = pMut[i].nTypeOriginal;
+		if (pMut[i].bWorldDir)
+		{
+			float* const pDir = reinterpret_cast<float*>(pEntBytes + JP_TRIG_OFF_LAUNCHDIR);
+			pDir[0] = pMut[i].vDirOriginal[0];
+			pDir[1] = pMut[i].vDirOriginal[1];
+			pDir[2] = pMut[i].vDirOriginal[2];
+		}
+	}
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: a pad whose launch was solved to a landing point keeps its direction
+// in world space. Pre-rotate it by the inverse of the pad's angles for this pass
+// so the engine's own rotation lands on the solved direction.
+//-----------------------------------------------------------------------------
+static bool JumpPad_PrepareWorldDir(void* pEnt, JumpPadMutation_t* pMut)
+{
+	if (s_nLaunchFlightTimeOff == 0)
+	{
+		const int nOff = DTExtend_GetOffset("DT_TriggerCylinderHeavy", "m_launchFlightTime");
+		s_nLaunchFlightTimeOff = nOff > 0 ? nOff : -1;
+		if (nOff <= 0)
+			Warning(eDLL_T::SERVER, "[JUMPPAD] m_launchFlightTime offset unresolved -- "
+				"target-solved pads launch along the pad-rotated direction\n");
+	}
+	if (s_nLaunchFlightTimeOff <= 0)
+		return false;
+
+	uint8_t* const pEntBytes = static_cast<uint8_t*>(pEnt);
+	const float flFlight = *reinterpret_cast<const float*>(pEntBytes + s_nLaunchFlightTimeOff);
+	if (!std::isfinite(flFlight) || flFlight <= JP_SOLVED_FLIGHT_MIN)
+		return false;
+
+	float* const pDir = reinterpret_cast<float*>(pEntBytes + JP_TRIG_OFF_LAUNCHDIR);
+	if (!std::isfinite(pDir[0]) || !std::isfinite(pDir[1]) || !std::isfinite(pDir[2]))
+		return false;
+
+	// The engine refreshes the abs transform before it rotates; match the angles it will read.
+	TriggerPass_EnsureAbsOrigin(pEnt);
+	const float* const pAbsAngles = reinterpret_cast<const float*>(pEntBytes + JP_ENT_OFF_ABS_ANGLES);
+	const QAngle angles(pAbsAngles[0], pAbsAngles[1], pAbsAngles[2]);
+	matrix3x4_t mat;
+	AngleMatrix(angles, mat);
+
+	const Vector3D vWorld(pDir[0], pDir[1], pDir[2]);
+	Vector3D vLocal;
+	VectorIRotate(vWorld, mat, vLocal);
+	if (!std::isfinite(vLocal.x) || !std::isfinite(vLocal.y) || !std::isfinite(vLocal.z))
+		return false;
+
+	pMut->pEnt = pEnt;
+	pMut->flVertOriginal = 0.0f;
+	pMut->nTypeOriginal = 0;
+	pMut->vDirOriginal[0] = pDir[0];
+	pMut->vDirOriginal[1] = pDir[1];
+	pMut->vDirOriginal[2] = pDir[2];
+	pMut->bScaledVert = false;
+	pMut->bSuppressedType = false;
+	pMut->bWorldDir = true;
+
+	pDir[0] = vLocal.x;
+	pDir[1] = vLocal.y;
+	pDir[2] = vLocal.z;
+	return true;
+}
+
+static int64_t JumpPad_OrigAndArm(void* pCtx, void* pPlayer,
+	const JumpPadMutation_t* pMut = nullptr, const int nMut = 0)
 {
 	if (!pPlayer)
-		return JumpPad__ApplyLaunchPass(pCtx);
+	{
+		const int64_t nResult = JumpPad__ApplyLaunchPass(pCtx);
+		JumpPad_RestoreMutations(pMut, nMut);
+		return nResult;
+	}
 
 	uint8_t* const pPlayerBytes = static_cast<uint8_t*>(pPlayer);
 	const int nBefore = *reinterpret_cast<int*>(pPlayerBytes + JP_PLAYER_OFF_LAUNCHCOUNT);
@@ -232,6 +401,7 @@ static int64_t JumpPad_OrigAndArm(void* pCtx, void* pPlayer)
 	const float flLastGrounded = *reinterpret_cast<const float*>(pPlayerBytes + JP_PLAYER_OFF_LAST_GROUNDED);
 
 	const int64_t nResult = JumpPad__ApplyLaunchPass(pCtx);
+	JumpPad_RestoreMutations(pMut, nMut);
 
 	if (*reinterpret_cast<int*>(pPlayerBytes + JP_PLAYER_OFF_LAUNCHCOUNT) > nBefore)
 	{
@@ -241,7 +411,7 @@ static int64_t JumpPad_OrigAndArm(void* pCtx, void* pPlayer)
 		*reinterpret_cast<uint8_t*>(pPlayerBytes + JP_PLAYER_OFF_HAS_JUMPED) = 1;
 		Glide_StopOnLaunch(pPlayer);
 		JumpPad_OnLauncherLaunched(pPlayer);
-		JumpPad_ArmLimitedAirLocks(pPlayer);
+		JumpPad_ArmLaunchState(pPlayer);
 	}
 
 	return nResult;
@@ -254,11 +424,22 @@ static void* JumpPad_Resolve(const uint32_t rawHandle)
 	return g_serverEntityList->LookupEntity(CBaseHandle::UnsafeFromIndex(static_cast<int>(rawHandle)));
 }
 
+// Jump pads and slide gates: predicted launchers that get the per-command touch, wire grid and live tick.
 static bool JumpPad_IsPad(const void* pEnt)
 {
 	const void* const* const vtbl = *reinterpret_cast<const void* const* const*>(pEnt);
-	return vtbl && vtbl[JP_VIDX_STARTTOUCH] == s_pfnTriggerHeavyStartTouch
-		&& *reinterpret_cast<const int*>(static_cast<const uint8_t*>(pEnt) + JP_TRIG_OFF_TRIGGERTYPE) == JP_TRIGGER_TYPE_JUMPPAD;
+	if (!vtbl || vtbl[JP_VIDX_STARTTOUCH] != s_pfnTriggerHeavyStartTouch)
+		return false;
+	const int nType = *reinterpret_cast<const int*>(static_cast<const uint8_t*>(pEnt) + JP_TRIG_OFF_TRIGGERTYPE);
+	return nType == JP_TRIGGER_TYPE_JUMPPAD || nType == TRIGGER_TYPE_SLIDE_GATE;
+}
+
+static bool JumpPad_IsLift(const void* pEnt)
+{
+	const void* const* const vtbl = *reinterpret_cast<const void* const* const*>(pEnt);
+	if (!vtbl || vtbl[JP_VIDX_STARTTOUCH] != s_pfnTriggerHeavyStartTouch)
+		return false;
+	return *reinterpret_cast<const int*>(static_cast<const uint8_t*>(pEnt) + JP_TRIG_OFF_TRIGGERTYPE) == JP_TRIGGER_TYPE_GRAVITY_LIFT;
 }
 
 //-----------------------------------------------------------------------------
@@ -322,86 +503,102 @@ static void JumpPad_SnapPadToWireGrid(void* pTrigger)
 	JumpPad_SnapEntityToWireGrid(pTrig);
 }
 
-// m_nextLaunchTime, unused by the pad launch on either engine: for a pad it holds
-// the time of the first snapshot that carries it.
-static int s_nPadLiveTimeOff = 0;
-
-static float* JumpPad_LiveTimeField(void* pPad)
-{
-	if (s_nPadLiveTimeOff == 0)
-	{
-		const int nOff = DTExtend_GetOffset("DT_TriggerCylinderHeavy", "m_nextLaunchTime");
-		s_nPadLiveTimeOff = nOff > 0 ? nOff : -1;
-		if (s_nPadLiveTimeOff < 0)
-			Warning(eDLL_T::SERVER, "[JP-PARITY] m_nextLaunchTime offset unresolved -- a new jump pad can "
-				"launch a player before the client has it\n");
-	}
-	return s_nPadLiveTimeOff > 0 ? reinterpret_cast<float*>(static_cast<uint8_t*>(pPad) + s_nPadLiveTimeOff) : nullptr;
-}
-
 //-----------------------------------------------------------------------------
 // Purpose: runs just before each frame's snapshots, so a pad created this frame
-// leaves in its first snapshot already on the wire grid and carrying the time
-// that snapshot was built.
+// leaves in its first snapshot already on the wire grid.
 //-----------------------------------------------------------------------------
-static bool s_bPadRegistryRunning = false;
+
+// Ticks left to rescan the whole entity list after a trigger-cylinder spawn; the
+// spawning script may set the pad trigger type a moment after DispatchSpawn.
+static constexpr float JP_RESCAN_SECONDS = 1.0f;
+static int s_nPadRescanTicks = 0;
+static bool s_bPadRescanAll = true;
+
+void JumpPad_OnEntitySpawned(void* pEnt)
+{
+	if (!pEnt || !s_pfnTriggerHeavyStartTouch)
+		return;
+	const void* const* const vtbl = *reinterpret_cast<const void* const* const*>(pEnt);
+	if (vtbl && vtbl[JP_VIDX_STARTTOUCH] == s_pfnTriggerHeavyStartTouch)
+		s_bPadRescanAll = true;
+}
 
 static void JumpPad_RegisterPads(void)
 {
 	if (!g_serverEntityList || !gpGlobals || !s_pfnTriggerHeavyStartTouch)
 		return;
 
-	s_bPadRegistryRunning = true;
-	s_padHandles.clear();
-	const float flSnapshotTime = static_cast<float>(gpGlobals->tickCount) * gpGlobals->tickInterval;
-
-	for (const CEntInfo* pInfo = g_serverEntityList->FirstEntInfo(); pInfo; pInfo = pInfo->m_pNext)
+	if (s_bPadRescanAll)
 	{
-		void* const pEnt = pInfo->m_pEntity;
+		s_bPadRescanAll = false;
+		s_nPadRescanTicks = Max(1, static_cast<int>(JP_RESCAN_SECONDS / gpGlobals->tickInterval));
+	}
+
+	// A full pass over a big map's entity list every tick is the cost being avoided:
+	// between pad spawns only the pads already found are serviced.
+	if (s_nPadRescanTicks > 0)
+	{
+		--s_nPadRescanTicks;
+		s_padHandles.clear();
+		s_liftHandles.clear();
+		s_slipTouches.clear();
+		for (const CEntInfo* pInfo = g_serverEntityList->FirstEntInfo(); pInfo; pInfo = pInfo->m_pNext)
+		{
+			void* const pEnt = pInfo->m_pEntity;
+			if (!pEnt)
+				continue;
+
+			if (SlipTouchWire_IsSlipTriggerEntity(pEnt))
+			{
+				JumpPadSlip_t slip;
+				slip.nEdict = *reinterpret_cast<const uint16_t*>(static_cast<uint8_t*>(pEnt) + JP_ENT_OFF_EDICT);
+				slip.hEntity = SDKEntityState_GetHandle(pEnt).Raw();
+				TriggerPass_EnsureAbsOrigin(pEnt);
+				const float* const pSlipOrigin = reinterpret_cast<const float*>(
+					static_cast<uint8_t*>(pEnt) + JP_ENT_OFF_ABS_ORIGIN);
+				slip.vOrigin[0] = pSlipOrigin[0];
+				slip.vOrigin[1] = pSlipOrigin[1];
+				slip.vOrigin[2] = pSlipOrigin[2];
+				s_slipTouches.push_back(slip);
+				continue;
+			}
+
+			if (JumpPad_IsLift(pEnt))
+			{
+				s_liftHandles.push_back(SDKEntityState_GetHandle(pEnt).Raw());
+				continue;
+			}
+			if (!JumpPad_IsPad(pEnt))
+				continue;
+
+			s_padHandles.push_back(SDKEntityState_GetHandle(pEnt).Raw());
+			if (!s_padFirstTick.Find(pEnt))
+				s_padFirstTick[pEnt] = Bridge_GetWireSnapshotTick();
+			JumpPad_SnapPadToWireGrid(pEnt);
+		}
+		if (s_nPadRescanTicks == 0)
+		{
+			Msg(eDLL_T::SERVER, "[JP-PARITY] rescan done pads=%zu lifts=%zu slips=%zu\n",
+				s_padHandles.size(), s_liftHandles.size(), s_slipTouches.size());
+		}
+		return;
+	}
+
+	size_t nKept = 0;
+	for (const uint32_t hPad : s_padHandles)
+	{
+		void* const pEnt = JumpPad_Resolve(hPad);
 		if (!pEnt || !JumpPad_IsPad(pEnt))
 			continue;
-
-		s_padHandles.push_back(SDKEntityState_GetHandle(pEnt).Raw());
+		s_padHandles[nKept++] = hPad;
 		JumpPad_SnapPadToWireGrid(pEnt);
-
-		float* const pLiveTime = JumpPad_LiveTimeField(pEnt);
-		if (pLiveTime && !(*pLiveTime > 0.0f))
-		{
-			*pLiveTime = flSnapshotTime;
-			MarkEntityEdictDirty(pEnt);
-		}
 	}
-}
-
-// The live time is a whole tick; half a tick absorbs float error in the networked copy.
-static constexpr float JP_LIVE_TICK_MARGIN = 0.5f;
-
-//-----------------------------------------------------------------------------
-// Purpose: the client launches off a pad only once it has it, and a usercmd
-// carries the tick of the snapshot its prediction interpolated from. A pad is
-// live for a command whose base snapshot is newer than the pad's first one; the
-// client gates on the same command field, so both open it on the same command.
-//-----------------------------------------------------------------------------
-static bool JumpPad_IsLiveForCommand(void* pPlayer, void* pPad)
-{
-	if (!gpGlobals || !s_bPadRegistryRunning || !(gpGlobals->tickInterval > 0.0f))
-		return true;
-
-	const float* const pLiveTime = JumpPad_LiveTimeField(pPad);
-	if (!pLiveTime)
-		return true;
-	if (!(*pLiveTime > 0.0f))
-		return false; // created this frame: no snapshot has carried it yet
-
-	const CUserCmd* const pCmd = static_cast<CPlayer*>(pPlayer)->GetCurrentUserCommand();
-	if (!pCmd)
-		return true;
-
-	return static_cast<float>(pCmd->tick_count) > *pLiveTime / gpGlobals->tickInterval + JP_LIVE_TICK_MARGIN;
+	s_padHandles.resize(nKept);
 }
 
 // Solid, window, grate, physics clip, moveable, monster.
 static constexpr unsigned int JP_LAUNCH_LINE_MASK = 0x200420B;
+static constexpr unsigned int JP_SLIDE_GATE_LINE_MASK = 0x200400B;
 static constexpr int JP_TRACE_DETAIL_HIGH = 2;
 
 static Vector3D JumpPad_WorldSpaceCenter(void* pEnt)
@@ -457,14 +654,63 @@ static inline uint16_t JumpPad_Edict(const void* pEnt)
 	return *reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(pEnt) + JP_ENT_OFF_EDICT);
 }
 
+static constexpr ptrdiff_t JP_ENT_OFF_UP_X = 1032; // matrix3x4 third column
+static constexpr ptrdiff_t JP_ENT_OFF_UP_Y = 1048;
+static constexpr ptrdiff_t JP_ENT_OFF_UP_Z = 1064;
+
+// Inside the lift column (radius around the up axis, base to aboveHeight) plus a margin.
+static bool JumpPad_NearLift(void* pLift, const float* pOrigin)
+{
+	TriggerPass_EnsureAbsOrigin(pLift);
+	const uint8_t* const p = static_cast<const uint8_t*>(pLift);
+	const float* const pBase = reinterpret_cast<const float*>(p + JP_ENT_OFF_ABS_ORIGIN);
+	const float up[3] = {
+		*reinterpret_cast<const float*>(p + JP_ENT_OFF_UP_X),
+		*reinterpret_cast<const float*>(p + JP_ENT_OFF_UP_Y),
+		*reinterpret_cast<const float*>(p + JP_ENT_OFF_UP_Z) };
+	const float flRadius = *reinterpret_cast<const float*>(p + JP_TRIG_OFF_RADIUS);
+	const float flAbove = *reinterpret_cast<const float*>(p + JP_TRIG_OFF_ABOVEHEIGHT);
+	if (!std::isfinite(flRadius) || !std::isfinite(flAbove))
+		return false;
+
+	const float d[3] = { pOrigin[0] - pBase[0], pOrigin[1] - pBase[1], pOrigin[2] - pBase[2] };
+	const float h = d[0] * up[0] + d[1] * up[1] + d[2] * up[2];
+	if (h < -JP_LIFT_NEAR_MARGIN || h > flAbove + JP_LIFT_NEAR_MARGIN)
+		return false;
+	const float r[3] = { d[0] - up[0] * h, d[1] - up[1] * h, d[2] - up[2] * h };
+	const float flReach = flRadius + JP_LIFT_NEAR_MARGIN;
+	return r[0] * r[0] + r[1] * r[1] + r[2] * r[2] <= flReach * flReach;
+}
+
+static bool JumpPad_PlayerTouches(const void* pPlayer, const uint32_t hTrigger)
+{
+	const uint8_t* const p = static_cast<const uint8_t*>(pPlayer);
+	int64_t nCount = *reinterpret_cast<const int64_t*>(p + JP_PLAYER_OFF_TOUCHED_COUNT);
+	if (nCount > JP_TOUCHED_CAP)
+		nCount = JP_TOUCHED_CAP;
+	for (int i = 0; i < static_cast<int>(nCount); ++i)
+	{
+		if (*reinterpret_cast<const uint32_t*>(p + JP_PLAYER_OFF_TOUCHED_TRIG + 4 * i) == hTrigger)
+			return true;
+	}
+	return false;
+}
+
+static int s_nLiftSweepLogs = 0;
+static constexpr int JP_LIFT_SWEEP_LOG_CAP = 32;
+static float s_flSlipLogTime = -10.0f;
+static float s_flSlipLinkLogTime = -10.0f;
+
 //-----------------------------------------------------------------------------
 // Purpose: the client touches triggers after every command by sweeping the
 // player's capsule from the command's start origin to its end. The dedi only
 // touches from a once-per-frame player think with a static capsule, so a pad
 // was entered up to a frame late, or missed when the sweep crossed it. Run the
 // engine's own sweep for the previous command here, ahead of this command's
-// launch pass (the client runs its pass right after the same touch), and link
-// only the jump pads it hits; every other trigger keeps its frame touch.
+// launch pass (the client runs its pass right after the same touch). Jump pads
+// it hits are linked; gravity lifts follow the sweep both ways, since the lift
+// pass reads leaving the column as the eject. Every other trigger keeps its
+// frame touch.
 //-----------------------------------------------------------------------------
 static void JumpPad_CmdTouch(void* pPlayer)
 {
@@ -510,7 +756,39 @@ static void JumpPad_CmdTouch(void* pPlayer)
 			break;
 		}
 	}
-	if (!bNearPad)
+
+	bool bNearLift = false;
+	for (const uint32_t hLift : s_liftHandles)
+	{
+		void* const pLift = JumpPad_Resolve(hLift);
+		if (pLift && (JumpPad_PlayerTouches(pPlayer, hLift) || JumpPad_NearLift(pLift, pOrigin)))
+		{
+			bNearLift = true;
+			break;
+		}
+	}
+
+	int vNearSlipIdx[JP_SLIP_NEAR_CAP];
+	int nNearSlips = 0;
+	// Slip volumes only need the swept touch on a fast airborne pass; a grounded
+	// player is covered by the engine's frame touch.
+	if (!(reinterpret_cast<CBaseEntity*>(pPlayer)->GetFlags() & FL_ONGROUND))
+	{
+		for (int i = 0; i < static_cast<int>(s_slipTouches.size()); ++i)
+		{
+			if (nNearSlips >= JP_SLIP_NEAR_CAP)
+				break;
+			const JumpPadSlip_t& slip = s_slipTouches[i];
+			const float dx = pOrigin[0] - slip.vOrigin[0];
+			const float dy = pOrigin[1] - slip.vOrigin[1];
+			const float dz = pOrigin[2] - slip.vOrigin[2];
+			if (dx * dx + dy * dy + dz * dz <= JP_PAD_NEAR_DIST * JP_PAD_NEAR_DIST)
+				vNearSlipIdx[nNearSlips++] = i;
+		}
+	}
+	const bool bNearSlip = nNearSlips > 0;
+
+	if (!bNearPad && !bNearLift && !bNearSlip)
 		return;
 
 	const uint16_t nPlayerEdict = JumpPad_Edict(pPlayer);
@@ -546,6 +824,110 @@ static void JumpPad_CmdTouch(void* pPlayer)
 		if (bHit)
 			fnMarkTouching(pEnts, nPadEdict, nPlayerEdict);
 	}
+
+	if (bNearSlip)
+	{
+		if (gpGlobals->curTime - s_flSlipLogTime >= 1.0f)
+		{
+			s_flSlipLogTime = gpGlobals->curTime;
+			Msg(eDLL_T::SERVER, "[SLIP-SWEEP] near=%d hits=%u t=%.3f\n",
+				nNearSlips, nHits, gpGlobals->curTime);
+		}
+
+		for (int s = 0; s < nNearSlips; ++s)
+		{
+			// Resolve first: a recycled edict in the cache must never be marked.
+			void* const pSlip = JumpPad_Resolve(s_slipTouches[vNearSlipIdx[s]].hEntity);
+			if (!pSlip || !SlipTouchWire_IsSlipTriggerEntity(pSlip))
+				continue;
+
+			const uint16_t nSlipEdict = JumpPad_Edict(pSlip);
+			bool bHit = false;
+			for (uint32_t i = 0; i < nHits && !bHit; ++i)
+				bHit = pHits[i] == nSlipEdict;
+			if (!bHit)
+				continue;
+
+			fnMarkTouching(pEnts, nSlipEdict, nPlayerEdict);
+
+			// MarkTouching only flags the link; the slip array is filled by StartTouch,
+			// which would otherwise dispatch after the fast pass has left the volume.
+			TriggerSlip_StartTouchNow(pSlip, pPlayer);
+
+			if (gpGlobals->curTime - s_flSlipLinkLogTime >= 1.0f)
+			{
+				s_flSlipLinkLogTime = gpGlobals->curTime;
+				Msg(eDLL_T::SERVER, "[SLIP-SWEEP] link edict=%d t=%.3f\n",
+					static_cast<int>(nSlipEdict), gpGlobals->curTime);
+			}
+		}
+	}
+
+	if (!bNearLift)
+		return;
+
+	// StartTouch and EndTouch are called directly: an engine touch link left from
+	// the frame touch would make MarkTouching skip StartTouch after a sweep unlink.
+	using StartTouchFn_t = void(__fastcall*)(void*, void*);
+	const StartTouchFn_t fnStartTouch = reinterpret_cast<StartTouchFn_t>(s_pfnTriggerHeavyStartTouch);
+
+	for (const uint32_t hLift : s_liftHandles)
+	{
+		void* const pLift = JumpPad_Resolve(hLift);
+		if (!pLift || !JumpPad_IsLift(pLift))
+			continue;
+
+		const uint16_t nLiftEdict = JumpPad_Edict(pLift);
+		bool bHit = false;
+		for (uint32_t i = 0; i < nHits && !bHit; ++i)
+			bHit = pHits[i] == nLiftEdict;
+		const bool bTouching = JumpPad_PlayerTouches(pPlayer, hLift);
+		if (bHit == bTouching)
+			continue;
+
+		if (bHit)
+			fnStartTouch(pLift, pPlayer);
+		else
+			TriggerPass_CylinderEndTouch(pLift, pPlayer);
+
+		if (s_nLiftSweepLogs < JP_LIFT_SWEEP_LOG_CAP)
+		{
+			++s_nLiftSweepLogs;
+			Msg(eDLL_T::SERVER, "[TRIG-GRAV] sweep %s edict=%d t=%.3f listed=%d\n", bHit ? "link" : "unlink",
+				static_cast<int>(nLiftEdict), gpGlobals->curTime, JumpPad_PlayerTouches(pPlayer, hLift) ? 1 : 0);
+		}
+	}
+}
+
+bool JumpPad_IsHeavyCylinder(const void* pEnt)
+{
+	if (!pEnt || !s_pfnTriggerHeavyStartTouch)
+		return false;
+	const void* const* const vtbl = *reinterpret_cast<const void* const* const*>(pEnt);
+	return vtbl && vtbl[JP_VIDX_STARTTOUCH] == s_pfnTriggerHeavyStartTouch;
+}
+
+int JumpPad_OverlappedTriggers(void* pMover, uint16_t* pOut, const int nMax)
+{
+	if (!pMover || !pOut || nMax <= 0 || !v_TouchLinks_Init)
+		return -1;
+
+	const uint16_t nEdict = JumpPad_Edict(pMover);
+	if (nEdict == 0xFFFF)
+		return -1;
+
+	alignas(16) uint8_t links[JP_TOUCHLINKS_SIZE];
+	v_TouchLinks_Init(links, nEdict, nullptr);
+	void* pRay = links + JP_TOUCHLINKS_OFF_RAY;
+	v_Partition_EnumerateAlongRay(s_pServerPartition, JP_PARTITION_TRIGGERS, &pRay, 0, links);
+
+	uint32_t nHits = *reinterpret_cast<const uint32_t*>(links + JP_TOUCHLINKS_OFF_COUNT);
+	if (nHits > JP_TOUCHLINKS_MAX_HITS)
+		nHits = JP_TOUCHLINKS_MAX_HITS;
+	if (nHits > static_cast<uint32_t>(nMax))
+		nHits = static_cast<uint32_t>(nMax);
+	memcpy(pOut, links + JP_TOUCHLINKS_OFF_HITS, nHits * sizeof(uint16_t));
+	return static_cast<int>(nHits);
 }
 
 static void JumpPad_LiftGroundGate(const bool bLift)
@@ -560,7 +942,7 @@ static void JumpPad_LiftGroundGate(const bool bLift)
 
 //-----------------------------------------------------------------------------
 // Purpose: JumpPad launch pass -- relaunch debounce, one launch per pass, the
-// pad's live tick and launch line, and the ducked vert scale. The S21 launch
+// pad's launch line, and the ducked vert scale. The S21 launch
 // arms the debounce, which turns away every later pad in the same pass; the dedi
 // pass launches off each touched pad in turn.
 //-----------------------------------------------------------------------------
@@ -582,6 +964,13 @@ static int64_t JumpPad_ApplyLaunchPassInner(void* pCtx, void* pPlayer)
 	JumpPadMutation_t mut[JP_TOUCHED_CAP];
 	int nMut = 0;
 	bool bPadTaken = false;
+
+	// With nothing touched the engine pass skips its trigger loop and pokes no pad.
+	if (*reinterpret_cast<const int64_t*>(pPlayerBytes + JP_PLAYER_OFF_TOUCHED_COUNT) <= 0)
+		return JumpPad_OrigAndArm(pCtx, pPlayer);
+
+	// Pads are shared entities poked for this pass only; no other player may run meanwhile.
+	ParallelMove_LockEnter();
 
 	int64_t nCount = *reinterpret_cast<int64_t*>(pPlayerBytes + JP_PLAYER_OFF_TOUCHED_COUNT);
 	if (nCount < 0)
@@ -607,14 +996,14 @@ static int64_t JumpPad_ApplyLaunchPassInner(void* pCtx, void* pPlayer)
 			continue;
 
 		// Poke the type so the engine skips this pad; restored after the pass.
-		if (bDebounced || bPadTaken || !JumpPad_IsLiveForCommand(pPlayer, pEnt)
-			|| !JumpPad_LaunchLineClear(pPlayer, pEnt))
+		if (bDebounced || bPadTaken || !JumpPad_LaunchLineClear(pPlayer, pEnt))
 		{
 			mut[nMut].pEnt = pEnt;
 			mut[nMut].flVertOriginal = 0.0f;
 			mut[nMut].nTypeOriginal = *pType;
 			mut[nMut].bScaledVert = false;
 			mut[nMut].bSuppressedType = true;
+			mut[nMut].bWorldDir = false;
 			++nMut;
 
 			*pType = 0;
@@ -622,13 +1011,18 @@ static int64_t JumpPad_ApplyLaunchPassInner(void* pCtx, void* pPlayer)
 		}
 
 		bPadTaken = true;
-		if (!bDuckScale)
-			continue;
 
 		// Engine only takes the vert-override path when launch dir is unset.
 		const float* const pLaunchDir = reinterpret_cast<const float*>(
 			pEntBytes + JP_TRIG_OFF_LAUNCHDIR);
 		if (pLaunchDir[0] != 0.0f || pLaunchDir[1] != 0.0f || pLaunchDir[2] != 0.0f)
+		{
+			if (JumpPad_PrepareWorldDir(pEnt, &mut[nMut]))
+				++nMut;
+			continue;
+		}
+
+		if (!bDuckScale)
 			continue;
 
 		float* const pVert = reinterpret_cast<float*>(pEntBytes + JP_TRIG_OFF_VERTOVERRIDE);
@@ -638,6 +1032,7 @@ static int64_t JumpPad_ApplyLaunchPassInner(void* pCtx, void* pPlayer)
 		mut[nMut].nTypeOriginal = 0;
 		mut[nMut].bScaledVert = true;
 		mut[nMut].bSuppressedType = false;
+		mut[nMut].bWorldDir = false;
 		++nMut;
 
 		*pVert *= flDuckScalar;
@@ -645,17 +1040,9 @@ static int64_t JumpPad_ApplyLaunchPassInner(void* pCtx, void* pPlayer)
 
 	const int nLaunchBefore = *reinterpret_cast<int*>(pPlayerBytes + JP_PLAYER_OFF_LAUNCHCOUNT);
 
-	const int64_t nResult = JumpPad_OrigAndArm(pCtx, pPlayer);
-
-	// Restore before any further work -- these fields are replicated.
-	for (int i = 0; i < nMut; ++i)
-	{
-		uint8_t* const pEntBytes = static_cast<uint8_t*>(mut[i].pEnt);
-		if (mut[i].bScaledVert)
-			*reinterpret_cast<float*>(pEntBytes + JP_TRIG_OFF_VERTOVERRIDE) = mut[i].flVertOriginal;
-		if (mut[i].bSuppressedType)
-			*reinterpret_cast<int*>(pEntBytes + JP_TRIG_OFF_TRIGGERTYPE) = mut[i].nTypeOriginal;
-	}
+	// Restores the pads right after the engine pass, before the launch arming reads them.
+	const int64_t nResult = JumpPad_OrigAndArm(pCtx, pPlayer, mut, nMut);
+	ParallelMove_LockLeave();
 
 	if (*reinterpret_cast<int*>(pPlayerBytes + JP_PLAYER_OFF_LAUNCHCOUNT) > nLaunchBefore)
 	{
@@ -667,15 +1054,201 @@ static int64_t JumpPad_ApplyLaunchPassInner(void* pCtx, void* pPlayer)
 	return nResult;
 }
 
+// The launch pass's own entry gate (same test on both engines).
+static constexpr ptrdiff_t JP_PLAYER_OFF_PASS_SKIP_BYTE   = 0x499;
+static constexpr ptrdiff_t JP_PLAYER_OFF_PASS_BLOCK_START = 0x15B4;
+static constexpr ptrdiff_t JP_PLAYER_OFF_PASS_BLOCK_END   = 0x15B8;
+
+// The engine pass reads its window against the command clock at gpGlobals+0x28.
+static constexpr ptrdiff_t JP_GLOBALS_OFF_CMD_TIME = 0x28;
+
+static bool JumpPad_PassOpen(const void* pPlayer)
+{
+	const uint8_t* const p = static_cast<const uint8_t*>(pPlayer);
+	const float flNow = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(gpGlobals) + JP_GLOBALS_OFF_CMD_TIME);
+	return p[JP_PLAYER_OFF_PASS_SKIP_BYTE]
+		|| flNow < *reinterpret_cast<const float*>(p + JP_PLAYER_OFF_PASS_BLOCK_START)
+		|| *reinterpret_cast<const float*>(p + JP_PLAYER_OFF_PASS_BLOCK_END) < flNow;
+}
+
+// The client traces from the gate trigger's origin to the player's center.
+static bool JumpPad_SlideGateLineClear(void* pPlayer, void* pTrigger)
+{
+	if (!g_pEngineTraceServer || !s_pfnEntityWorldSpaceCenter)
+		return true;
+
+	TriggerPass_EnsureAbsOrigin(pTrigger);
+	const Vector3D vStart = static_cast<CBaseEntity*>(pTrigger)->Diag_AbsOrigin();
+	const Vector3D vEnd = JumpPad_WorldSpaceCenter(pPlayer);
+
+	Ray_t ray(vStart, vEnd);
+	ray.m_nDetailLevel = JP_TRACE_DETAIL_HIGH;
+	trace_t tr;
+	g_pEngineTraceServer->TraceRay(ray, JP_SLIDE_GATE_LINE_MASK, &tr);
+	return tr.fraction >= 1.0f;
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: slide gates (TT_SLIDE_GATE), which the engine pass has no case for.
+// Each touched gate the player shares a realm with launches once the line from
+// it is clear; the launch arms the debounce that turns away the rest.
+//-----------------------------------------------------------------------------
+static void JumpPad_ApplySlideGates(void* pCtx, void* pPlayer)
+{
+	if (!pPlayer || !g_serverEntityList || !gpGlobals || !JumpPad_PassOpen(pPlayer))
+		return;
+
+	uint8_t* const pPlayerBytes = static_cast<uint8_t*>(pPlayer);
+	int64_t nCount = *reinterpret_cast<int64_t*>(pPlayerBytes + JP_PLAYER_OFF_TOUCHED_COUNT);
+	if (nCount > JP_TOUCHED_CAP)
+		nCount = JP_TOUCHED_CAP;
+
+	for (int i = 0; i < static_cast<int>(nCount); ++i)
+	{
+		const uint32_t rawHandle = *reinterpret_cast<uint32_t*>(pPlayerBytes + JP_PLAYER_OFF_TOUCHED_TRIG + 4 * i);
+		if (rawHandle == 0xFFFFFFFFu)
+			continue;
+		void* const pEnt = g_serverEntityList->LookupEntity(CBaseHandle::UnsafeFromIndex(static_cast<int>(rawHandle)));
+		if (!pEnt || *reinterpret_cast<const int*>(static_cast<uint8_t*>(pEnt) + JP_TRIG_OFF_TRIGGERTYPE) != TRIGGER_TYPE_SLIDE_GATE)
+			continue;
+		if (!(RealmAdopt_GetRealmsBitMask(pPlayer) & RealmAdopt_GetRealmsBitMask(pEnt)))
+			continue;
+		if (!JumpPad_SlideGateLineClear(pPlayer, pEnt))
+			continue;
+		SlideGateLaunch_Launch(pCtx, pPlayer, pEnt);
+	}
+}
+
 // The player in PlayerMove right now and whether it began the command airborne.
-static void* s_pMovePlayer = nullptr;
-static bool s_bMoveStartedAirborne = false;
+static thread_local void* s_pMovePlayer = nullptr;
+static thread_local bool s_bMoveStartedAirborne = false;
+
+// The pad landing state holds the climb reference height at the launch apex. A client that
+// never predicted the launch lacks the state and lowers the height every command, so between
+// moves the server drops it too; the move itself still sees it, for the landing effect.
+static void JumpPad_ShowLandingType(void* pPlayer, const bool bInMove)
+{
+	bool* const pUnseen = pPlayer ? s_unseenLaunch.Find(pPlayer) : nullptr;
+	if (!pUnseen || !*pUnseen)
+		return;
+
+	int* const pLandingType = reinterpret_cast<int*>(static_cast<uint8_t*>(pPlayer) + JP_PLAYER_OFF_LANDINGTYPE);
+	if (bInMove)
+		*pLandingType = 1;
+	else if (*pLandingType == 1)
+		*pLandingType = 0;
+	else
+		*pUnseen = false;
+}
 
 void JumpPad_OnPlayerMoveBegin(void* pCtx)
 {
 	s_pMovePlayer = pCtx ? *reinterpret_cast<void**>(static_cast<uint8_t*>(pCtx) + JP_CTX_OFF_PLAYER) : nullptr;
 	s_bMoveStartedAirborne = s_pMovePlayer
 		&& !(reinterpret_cast<CBaseEntity*>(s_pMovePlayer)->GetFlags() & FL_ONGROUND);
+	JumpPad_ShowLandingType(s_pMovePlayer, true);
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: retail PostLaunchAirControl. While a FULL-air-control pad launch is
+// active and the player is airborne, steer the horizontal velocity toward the
+// input at the trigger's authored air-control speed/accel. Mirrors the S30
+// client's predicted tick so the dedi does not correct the authored steering.
+//-----------------------------------------------------------------------------
+static void JumpPad_PostLaunchAirControl(void* pCtx, void* pPlayer)
+{
+	if (!pCtx || !pPlayer || !gpGlobals)
+		return;
+
+	if (PlayerExtend_GetI32(pPlayer, offsetof(PlayerExtendWire, m_launcherAirControlActive)) == 0)
+		return;
+
+	if (reinterpret_cast<CBaseEntity*>(pPlayer)->GetFlags() & FL_ONGROUND)
+	{
+		PlayerExtend_SetI32(pPlayer, offsetof(PlayerExtendWire, m_launcherAirControlActive), 0);
+		MarkEntityEdictDirty(pPlayer);
+		return;
+	}
+
+	uint8_t* const pPlayerBytes = static_cast<uint8_t*>(pPlayer);
+	const float flLastGround = *reinterpret_cast<const float*>(pPlayerBytes + JP_PLAYER_OFF_LAST_GROUNDED);
+	if (flLastGround + superjump_jumppad_enable_time.GetFloat() > gpGlobals->curTime)
+		return;
+
+	void* const pPad = JumpPad_Resolve(s_airControlPad[pPlayer]);
+	if (!pPad || *reinterpret_cast<const int*>(static_cast<uint8_t*>(pPad) + JP_TRIG_OFF_TRIGGERTYPE) != JP_TRIGGER_TYPE_JUMPPAD)
+	{
+		PlayerExtend_SetI32(pPlayer, offsetof(PlayerExtendWire, m_launcherAirControlActive), 0);
+		MarkEntityEdictDirty(pPlayer);
+		return;
+	}
+
+	float flSpeed = 0.0f;
+	float flAccel = 0.0f;
+	if (!TriggerCannon_GetAirControlParams(pPad, &flSpeed, &flAccel)
+		|| !std::isfinite(flSpeed) || !std::isfinite(flAccel) || flSpeed <= 0.0f)
+	{
+		PlayerExtend_SetI32(pPlayer, offsetof(PlayerExtendWire, m_launcherAirControlActive), 0);
+		MarkEntityEdictDirty(pPlayer);
+		return;
+	}
+
+	uint8_t* const pMove = *reinterpret_cast<uint8_t**>(static_cast<uint8_t*>(pCtx) + JP_CTX_OFF_MOVEDATA);
+	if (!pMove)
+		return;
+
+	float* const pVel = reinterpret_cast<float*>(pMove + JP_MV_OFF_VELOCITY);
+	const float* const pDir = reinterpret_cast<const float*>(pMove + JP_MV_OFF_MOVEDIR2D);
+	const float flFrame = gpGlobals->frameTime;
+	const float flCurX = pVel[0];
+	const float flCurY = pVel[1];
+	const float flCurZ = pVel[2];
+
+	const float flDirLenSq = pDir[0] * pDir[0] + pDir[1] * pDir[1] + pDir[2] * pDir[2];
+	float flDesiredX = 0.0f;
+	float flDesiredY = 0.0f;
+	float flDesiredZ = 0.0f;
+	if (flDirLenSq > 0.0f)
+	{
+		const float flHori = std::sqrt(flCurX * flCurX + flCurY * flCurY);
+		const float flWant = flHori > flSpeed ? flHori : flSpeed;
+		const float flLen = std::sqrt(flDirLenSq);
+		const float flInv = 1.0f / (flLen > FLT_MIN ? flLen : FLT_MIN);
+		flDesiredX = pDir[0] * flInv * flWant;
+		flDesiredY = pDir[1] * flInv * flWant;
+		flDesiredZ = pDir[2] * flInv * flWant;
+	}
+
+	if (flAccel > 0.0f)
+	{
+		const float flDesiredLenSq = flDesiredX * flDesiredX + flDesiredY * flDesiredY + flDesiredZ * flDesiredZ;
+		const float flHoriSq = flCurX * flCurX + flCurY * flCurY;
+		const float flClampSq = flHoriSq > flDesiredLenSq ? flHoriSq : flDesiredLenSq;
+		const float flDesiredLen = std::sqrt(flDesiredLenSq);
+		const float flStep = flDesiredLen > FLT_MIN ? flFrame * flAccel / flDesiredLen : 0.0f;
+
+		float flNewX = flCurX + flDesiredX * flStep;
+		float flNewY = flCurY + flDesiredY * flStep;
+		float flNewZ = flDesiredZ * flStep;
+		const float flNewLenSq = flNewX * flNewX + flNewY * flNewY + flNewZ * flNewZ;
+		if (flNewLenSq > flClampSq && flNewLenSq > 0.0f)
+		{
+			const float flScale = std::sqrt(flClampSq / flNewLenSq);
+			flNewX *= flScale;
+			flNewY *= flScale;
+			flNewZ *= flScale;
+		}
+
+		pVel[0] = flNewX;
+		pVel[1] = flNewY;
+		pVel[2] = flCurZ + flNewZ;
+	}
+	else
+	{
+		pVel[0] = flDesiredX;
+		pVel[1] = flDesiredY;
+		pVel[2] = flCurZ + flDesiredZ;
+	}
 }
 
 //-----------------------------------------------------------------------------
@@ -690,6 +1263,8 @@ static int64_t Hook_JumpPad_ApplyLaunchPass(void* pCtx)
 		JumpPad_CmdTouch(pPlayer);
 
 	const int64_t nResult = JumpPad_ApplyLaunchPassInner(pCtx, pPlayer);
+	JumpPad_PostLaunchAirControl(pCtx, pPlayer);
+	JumpPad_ApplySlideGates(pCtx, pPlayer);
 	TriggerCannon_ApplyPass(pCtx);
 	TriggerGravity_ApplyPass(pCtx);
 	UpdraftBridge_ApplyPass(pCtx);
@@ -729,8 +1304,16 @@ void JumpPad_OnPlayerMoveEnd(void* pCtx)
 	const bool bLanded = pPlayer == s_pMovePlayer && s_bMoveStartedAirborne
 		&& (reinterpret_cast<CBaseEntity*>(pPlayer)->GetFlags() & FL_ONGROUND);
 	s_pMovePlayer = nullptr;
+	JumpPad_ShowLandingType(pPlayer, false);
 	if (bLanded)
+	{
 		JumpPad_SetSlowMo(pPlayer, false);
+		if (PlayerExtend_GetI32(pPlayer, offsetof(PlayerExtendWire, m_launcherAirControlActive)) != 0)
+		{
+			PlayerExtend_SetI32(pPlayer, offsetof(PlayerExtendWire, m_launcherAirControlActive), 0);
+			MarkEntityEdictDirty(pPlayer);
+		}
+	}
 
 	if (!gpGlobals || !g_pServerScript)
 		return;

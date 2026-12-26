@@ -11,6 +11,7 @@
 #include "snapshot_diag.h"
 #include "snapshot_ring.h"
 #include "snapshot_dump.h"
+#include "netmode.h"
 
 #include <cstdint>
 #include <climits>
@@ -30,6 +31,13 @@ static constexpr ptrdiff_t SNAPMGR_OFF_DEPTH    = 0x08;
 static constexpr ptrdiff_t SNAPMGR_OFF_TICKS    = 0x18;
 static constexpr ptrdiff_t SNAPMGR_OFF_RINGBASE = 0x110B40;
 static constexpr ptrdiff_t SNAPMGR_OFF_RINGMOD  = 0x08;
+
+// maxTempents is the per-slot prop-data dword pool (sv_max_prop_data_dwords_*).
+static constexpr float SNAPRING_OVERHAULED_SECONDS = 4.0f;
+// 4x the stock non-huge multiplayer pools (sv_max_props_multiplayer 100000,
+// sv_max_prop_data_dwords_multiplayer 150500).
+static constexpr int SNAPRING_MIN_PROPS       = 400000;
+static constexpr int SNAPRING_MIN_PROP_DWORDS = 602000;
 
 uintptr_t SnapshotRing_Mgr(void)
 {
@@ -84,8 +92,24 @@ static int64_t Hook_Snapshot_Initialize(int64_t mgr, uint8_t replaySupport,
 	uint8_t replayPredSmooth, int maxClients, int maxSnapshots, int maxProps, int maxTempents)
 {
 	const int nWant = sdk_bridge_snapshot_ring.GetInt();
-	const int nUse  = (nWant > maxSnapshots) ? nWant : maxSnapshots;
+	int nUse = (nWant > maxSnapshots) ? nWant : maxSnapshots;
 
+	// A full update on a big map takes over a second to round-trip; at 120Hz the
+	// stock 160 snapshots are 1.33 s, so the baseline is evicted before the ack
+	// lands and every tick forces another full update. Keep the history in seconds
+	// and shrink each slot's pools by the same factor so total commit stays stock
+	// (the huge-map pools are ~100x what a snapshot uses).
+	if (NetMode_Overhauled() && maxSnapshots > 0)
+	{
+		const int nTimeSlots = static_cast<int>(SNAPRING_OVERHAULED_SECONDS / NetMode_TickInterval() + 0.5f);
+		if (nTimeSlots > nUse)
+		{
+			const double flScale = static_cast<double>(maxSnapshots) / nTimeSlots;
+			maxProps = Max(static_cast<int>(maxProps * flScale), SNAPRING_MIN_PROPS);
+			maxTempents = Max(static_cast<int>(maxTempents * flScale), SNAPRING_MIN_PROP_DWORDS);
+			nUse = nTimeSlots;
+		}
+	}
 	static std::atomic<uint32_t> s_initCount{ 0 };
 	const uint32_t n = s_initCount.fetch_add(1, std::memory_order_relaxed) + 1;
 

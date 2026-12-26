@@ -25,6 +25,7 @@
 #include "DetourCrowd/Include/DetourCrowd.h"
 #include "DebugUtils/Include/RecastDebugDraw.h"
 #include "DebugUtils/Include/DetourDebugDraw.h"
+#include "NavEditor/Include/MeshLoaderBsp.h"
 #include "NavEditor/Include/InputGeom.h"
 #include "NavEditor/Include/Editor.h"
 #include "NavEditor/Include/PerfTimer.h"
@@ -762,7 +763,8 @@ static const float TRAVERSE_LINK_TRIPPLE_TRACE_THRESH = 100.f;
 
 static bool raycastMesh(const InputGeom* geom, const rdVec3D* src, const rdVec3D* dst)
 {
-	return geom->raycastMesh(src, dst, TRAVERSE_LINK_TRACE_MASK);
+	return geom->raycastMesh(src, dst, TRAVERSE_LINK_TRACE_MASK) ||
+		rcMeshLoaderBsp::raycastProps(&src->x, &dst->x);
 }
 
 static bool traverseLinkOffsetIntersectsGeom(const InputGeom* geom, const rdVec3D* basePos, const rdVec3D* offsetPos)

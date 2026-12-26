@@ -264,9 +264,146 @@ static void SignonBufferGrow_InstallDiag(uintptr_t actualBase)
 		target, tramp, (void*)&DataBlockSendDiag);
 }
 
+//-----------------------------------------------------------------------------
+// SV_CreateBaseline writes every SendTable into one buffer it sizes with
+// EnsureCapacity(0x40000). The S30 class set fills that to the last few bits
+// (Host_Error "WriteSendTables overflow" on one more class), so the capacity
+// is raised; the bits then go into the signon buffer grown below.
+//-----------------------------------------------------------------------------
+static constexpr uint32_t kSendTablesStockBytes = 0x40000;
+static constexpr uint32_t kSendTablesBytes = 0x100000;
+
+static void SignonBufferGrow_SendTables(void)
+{
+	// call [rax+60h]; mov edx, 40000h; lea rcx, [buffer]; mov r14, rax; call EnsureCapacity
+	CMemory site = Module_FindPattern(g_GameDll, "FF 50 60 BA 00 00 04 00 48 8D 0D ?? ?? ?? ?? 4C 8B F0 E8");
+	if (!site)
+	{
+		Warning(eDLL_T::ENGINE, "[signon-buffer] SendTables capacity site not found -- stock 256 KiB kept\n");
+		return;
+	}
+	uint8_t* const pImm = site.Offset(4).RCast<uint8_t*>();
+	if (*reinterpret_cast<const uint32_t*>(pImm) != kSendTablesStockBytes)
+	{
+		Warning(eDLL_T::ENGINE, "[signon-buffer] SendTables capacity immediate is 0x%X, not stock -- left alone\n",
+			*reinterpret_cast<const uint32_t*>(pImm));
+		return;
+	}
+	if (WriteBytes(pImm, &kSendTablesBytes, sizeof(kSendTablesBytes)))
+		Msg(eDLL_T::ENGINE, "[signon-buffer] SendTables capacity 0x%X -> 0x%X\n", kSendTablesStockBytes, kSendTablesBytes);
+}
+
+//-----------------------------------------------------------------------------
+// SendSignonData packs the SendTables and the signon buffer into a 256 KiB
+// stack bf_write, which the S30 class set outgrew (Host_Error "GetSignonData
+// data block overflowed"). The writer is moved to a heap buffer sized to the
+// per-client DataBlock send buffer (0xC0000 + 1 flag byte), the real ceiling
+// for what this function hands on.
+//-----------------------------------------------------------------------------
+static constexpr uint32_t kSignonDataStockBytes = 0x40000;
+static constexpr uint32_t kSignonDataBytes = 0xC0000;
+
+static uint8_t* s_pSignonDataBuffer = nullptr;
+
+static void* SignonBufferGrow_AllocNear(const uintptr_t target, const SIZE_T size, const DWORD prot)
+{
+	const intptr_t window = 0x7FFFFFFFLL - static_cast<intptr_t>(size);
+	const SIZE_T stride = 64ull * 1024ull * 1024ull;
+	for (intptr_t off = stride; off <= window; off += stride)
+	{
+		for (int sign = 0; sign < 2; ++sign)
+		{
+			const uintptr_t hint = (target + (sign ? -off : off)) & ~static_cast<uintptr_t>(0xFFFF);
+			void* const p = VirtualAlloc(reinterpret_cast<LPVOID>(hint), size, MEM_RESERVE | MEM_COMMIT, prot);
+			if (!p)
+				continue;
+			const intptr_t lo = static_cast<intptr_t>(reinterpret_cast<uintptr_t>(p)) - static_cast<intptr_t>(target);
+			if (lo >= INT32_MIN && lo + static_cast<intptr_t>(size) <= INT32_MAX)
+				return p;
+			VirtualFree(p, 0, MEM_RELEASE);
+		}
+	}
+	return nullptr;
+}
+
+static void SignonBufferGrow_SignonDataWriter(void)
+{
+	// lea rcx,[rbp+40h]; mov word [rsp+34h],100h; mov [rsp+20h],rcx; lea edi,[r15+20h];
+	// mov dword [rsp+28h],40000h (bytes); lea esi,[rdi-19h]; mov qword [rsp+2Ch],200000h (bits)
+	CMemory site = Module_FindPattern(g_GameDll,
+		"48 8D 4D 40 66 C7 44 24 34 00 01 48 89 4C 24 20 41 8D 7F 20 "
+		"C7 44 24 28 00 00 04 00 8D 77 E7 48 C7 44 24 2C 00 00 20 00 39 83 94 03 00 00");
+	if (!site)
+	{
+		Warning(eDLL_T::ENGINE, "[signon-buffer] SignonData writer site not found -- stock 256 KiB kept\n");
+		return;
+	}
+
+	uint8_t* const pSite = site.RCast<uint8_t*>();
+	uint8_t* const pBytesImm = pSite + 0x18;
+	uint8_t* const pBitsImm = pSite + 0x24;
+	if (*reinterpret_cast<const uint32_t*>(pBytesImm) != kSignonDataStockBytes
+		|| *reinterpret_cast<const uint32_t*>(pBitsImm) != kSignonDataStockBytes * 8)
+	{
+		Warning(eDLL_T::ENGINE, "[signon-buffer] SignonData writer immediates not stock -- left alone\n");
+		return;
+	}
+
+	if (!s_pSignonDataBuffer)
+	{
+		s_pSignonDataBuffer = static_cast<uint8_t*>(VirtualAlloc(nullptr,
+			kSignonDataBytes + HeapCanary::kTailBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+		if (!s_pSignonDataBuffer)
+		{
+			Warning(eDLL_T::ENGINE, "[signon-buffer] SignonData writer buffer alloc failed -- stock 256 KiB kept\n");
+			return;
+		}
+		HeapCanary::RegisterTail("signon-data-writer", s_pSignonDataBuffer, kSignonDataBytes);
+	}
+
+	uint8_t* const pStub = static_cast<uint8_t*>(SignonBufferGrow_AllocNear(
+		reinterpret_cast<uintptr_t>(pSite), 4096, PAGE_EXECUTE_READWRITE));
+	if (!pStub)
+	{
+		Warning(eDLL_T::ENGINE, "[signon-buffer] SignonData writer stub alloc failed -- stock 256 KiB kept\n");
+		return;
+	}
+
+	// mov rcx, imm64; mov word [rsp+34h],100h; mov [rsp+20h],rcx; jmp site+16
+	uint8_t* p = pStub;
+	*p++ = 0x48; *p++ = 0xB9;
+	*reinterpret_cast<uint64_t*>(p) = reinterpret_cast<uint64_t>(s_pSignonDataBuffer); p += 8;
+	static const uint8_t kTail[] = { 0x66, 0xC7, 0x44, 0x24, 0x34, 0x00, 0x01, 0x48, 0x89, 0x4C, 0x24, 0x20, 0xE9 };
+	memcpy(p, kTail, sizeof(kTail)); p += sizeof(kTail);
+	*reinterpret_cast<int32_t*>(p) = static_cast<int32_t>((pSite + 16) - (p + 4)); p += 4;
+	FlushInstructionCache(GetCurrentProcess(), pStub, static_cast<SIZE_T>(p - pStub));
+
+	uint8_t entry[16];
+	memset(entry, 0x90, sizeof(entry));
+	entry[0] = 0xE9;
+	*reinterpret_cast<int32_t*>(entry + 1) = static_cast<int32_t>(pStub - (pSite + 5));
+
+	const uint32_t nBits = kSignonDataBytes * 8;
+	if (!WriteBytes(pBytesImm, &kSignonDataBytes, sizeof(kSignonDataBytes))
+		|| !WriteBytes(pBitsImm, &nBits, sizeof(nBits))
+		|| !WriteBytes(pSite, entry, sizeof(entry)))
+	{
+		WriteBytes(pBytesImm, &kSignonDataStockBytes, sizeof(kSignonDataStockBytes));
+		const uint32_t nStockBits = kSignonDataStockBytes * 8;
+		WriteBytes(pBitsImm, &nStockBits, sizeof(nStockBits));
+		Warning(eDLL_T::ENGINE, "[signon-buffer] SignonData writer patch failed -- stock 256 KiB restored\n");
+		return;
+	}
+	Msg(eDLL_T::ENGINE, "[signon-buffer] SignonData writer 0x%X -> 0x%X @ %p\n",
+		kSignonDataStockBytes, kSignonDataBytes, s_pSignonDataBuffer);
+}
+
 void VSignonBufferGrow::Detour(const bool bAttach) const
 {
 	if (!bAttach) return;
+
+	SignonBufferGrow_SendTables();
+	SignonBufferGrow_SignonDataWriter();
 
 	const int targetBytes = sdk_signon_buffer_size.GetInt();
 	if (targetBytes < (int)kStockBytes || targetBytes > 0x3FFFFF)
